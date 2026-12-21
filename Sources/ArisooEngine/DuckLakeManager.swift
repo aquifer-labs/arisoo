@@ -277,7 +277,10 @@ public struct DuckLakeManager: Sendable {
 
     let alias = identifier(lake.alias)
     statements.append("ATTACH \(quote(dsn)) AS \(alias) (\(options.joined(separator: ", ")))")
-    if setTimeZone { statements.append("SET TimeZone = \(quote(lake.timezone))") }
+    if setTimeZone {
+      statements.append("USE \(alias)")
+      statements.append("SET TimeZone = \(quote(lake.timezone))")
+    }
     return statements
   }
 
