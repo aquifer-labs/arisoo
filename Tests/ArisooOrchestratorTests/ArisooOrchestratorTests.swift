@@ -305,6 +305,30 @@ struct ArisooOrchestratorTests {
     #expect(Set(attempts.map(\.runID)).count == 2)
   }
 
+  @Test func schedulerInvokesOnRunFinishedCallback() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let collector = FinishedCollector()
+    let spec = nativeSpec("callback-job", pool: .fast)
+    let probe = JobProbe()
+    await probe.releaseAll()
+    let scheduler = try Scheduler(
+      jobs: [spec], configDir: directory.path, stateDir: directory.path,
+      secrets: TestSecrets(value: "native-secret"),
+      swiftJobs: [NativeJob(id: spec.id, probe: probe)],
+      onRunFinished: { record, jobSpec in
+        await collector.append((record.jobID, record.status, jobSpec.kind))
+      }
+    )
+    let run = try await scheduler.trigger(jobID: spec.id)
+    #expect(run.status == .succeeded)
+    let events = await collector.items
+    #expect(events.count == 1)
+    #expect(events[0].0 == spec.id)
+    #expect(events[0].1 == .succeeded)
+    #expect(events[0].2 == .swift)
+  }
+
   private func nativeSpec(_ id: String, pool: PoolName, schedule: String? = nil) -> JobSpec {
     JobSpec(
       id: id, kind: .swift, schedule: schedule, pool: pool, command: id, timeoutSeconds: 10,
@@ -346,6 +370,11 @@ private struct NativeJob: ArisooJob {
     try await probe.enter(id)
     return JobExecutionResult(ok: valid, exitCode: valid ? 0 : 1, summary: "native result")
   }
+}
+
+private actor FinishedCollector {
+  var items: [(String, JobRunStatus, JobKind)] = []
+  func append(_ item: (String, JobRunStatus, JobKind)) { items.append(item) }
 }
 
 private actor JobProbe {

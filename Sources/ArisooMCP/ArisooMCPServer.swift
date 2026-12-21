@@ -101,7 +101,7 @@ public struct ArisooMCPServer: Sendable {
       result = .object([
         "protocolVersion": .string(version),
         "capabilities": .object(["tools": .object([:])]),
-        "serverInfo": .object(["name": .string("arisoo"), "version": .string("0.1.0")]),
+        "serverInfo": .object(["name": .string("arisoo"), "version": .string("0.1.1")]),
       ])
     case "ping":
       result = .object([:])

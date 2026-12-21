@@ -132,7 +132,7 @@ struct LiveMCPBackend: ArisooMCPBackend {
       )
     }
     let ledgerPath = URL(fileURLWithPath: config.resolvedPath(stateDir))
-      .appendingPathComponent("runs.sqlite").path
+      .appendingPathComponent("runs.sqlite3").path
     guard FileManager.default.fileExists(atPath: ledgerPath) else { return [] }
     let ledger = try RunLedger(path: ledgerPath)
     return try await ledger.recentRuns(
@@ -248,7 +248,7 @@ struct LiveWebBackend: ArisooWebBackend {
       return try await scheduler.recentRuns(limit: limit)
     }
     let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
-      .appendingPathComponent("runs.sqlite").path
+      .appendingPathComponent("runs.sqlite3").path
     guard FileManager.default.fileExists(atPath: ledgerPath) else { return [] }
     let ledger = try RunLedger(path: ledgerPath)
     return try await ledger.recentRuns(limit: limit)

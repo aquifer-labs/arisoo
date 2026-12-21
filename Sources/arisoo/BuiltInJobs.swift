@@ -1,0 +1,288 @@
+import ArisooCore
+import ArisooEngine
+import ArisooPolyglot
+import Foundation
+
+/// Shared PostgreSQL CLI helper that works via local libpq binaries or `docker exec <container>`.
+enum PostgresCLI {
+  struct Connection: Sendable {
+    let host: String
+    let port: String
+    let dbname: String
+    let user: String
+    let container: String?
+
+    static func parse(dsn: String, container: String?) -> Connection {
+      let raw = dsn.hasPrefix("ducklake:") ? String(dsn.dropFirst("ducklake:".count)) : dsn
+      let body = raw.hasPrefix("postgres:") ? String(raw.dropFirst("postgres:".count)) : raw
+      var kv: [String: String] = [:]
+      for part in body.split(whereSeparator: { $0.isWhitespace }) {
+        let pair = part.split(separator: "=", maxSplits: 1)
+        if pair.count == 2 {
+          kv[String(pair[0])] = String(pair[1])
+        }
+      }
+      return Connection(
+        host: kv["host"] ?? "127.0.0.1",
+        port: kv["port"] ?? "5432",
+        dbname: kv["dbname"] ?? "postgres",
+        user: kv["user"] ?? "postgres",
+        container: container?.isEmpty == false ? container : nil
+      )
+    }
+  }
+
+  static func findDocker() -> String? {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let candidates = [
+      "\(home)/.orbstack/bin/docker",
+      "/opt/homebrew/bin/docker",
+      "/usr/local/bin/docker",
+      "/usr/bin/docker",
+    ]
+    return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+  }
+
+  static func findTool(_ name: String) -> String? {
+    let candidates = [
+      "/opt/homebrew/opt/libpq/bin/\(name)",
+      "/opt/homebrew/bin/\(name)",
+      "/usr/local/bin/\(name)",
+      "/usr/bin/\(name)",
+    ]
+    return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+  }
+
+  static func run(
+    tool: String,
+    args: [String],
+    conn: Connection,
+    password: String?,
+    pgOptions: String? = nil,
+    stdoutToFile: URL? = nil,
+    stdinFile: URL? = nil
+  ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+    let proc = Process()
+    var env = ProcessInfo.processInfo.environment
+    if let password { env["PGPASSWORD"] = password }
+    if let pgOptions { env["PGOPTIONS"] = pgOptions }
+
+    if let container = conn.container {
+      guard let docker = findDocker() else {
+        throw ArisooError.executionFailed("docker executable not found for container '\(container)'.")
+      }
+      proc.executableURL = URL(fileURLWithPath: docker)
+      var execArgs = ["exec"]
+      if stdinFile != nil { execArgs.append("-i") }
+      if let pgOptions {
+        execArgs += ["-e", "PGOPTIONS=\(pgOptions)"]
+      }
+      if let password {
+        execArgs += ["-e", "PGPASSWORD=\(password)"]
+      }
+      execArgs += [container, tool] + args
+      proc.arguments = execArgs
+    } else {
+      guard let bin = findTool(tool) else {
+        throw ArisooError.executionFailed(
+          "\(tool) not found locally and no --pg-container / ARISOO_PG_CONTAINER specified."
+        )
+      }
+      proc.executableURL = URL(fileURLWithPath: bin)
+      proc.arguments = args
+    }
+    proc.environment = env
+
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    var fileOutHandle: FileHandle?
+    if let stdoutToFile {
+      FileManager.default.createFile(atPath: stdoutToFile.path, contents: nil)
+      fileOutHandle = try FileHandle(forWritingTo: stdoutToFile)
+      proc.standardOutput = fileOutHandle
+    } else {
+      proc.standardOutput = outPipe
+    }
+    if let stdinFile {
+      proc.standardInput = try FileHandle(forReadingFrom: stdinFile)
+    }
+    proc.standardError = errPipe
+
+    try proc.run()
+    let outData = stdoutToFile == nil ? outPipe.fileHandleForReading.readDataToEndOfFile() : Data()
+    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    try? fileOutHandle?.close()
+    return (
+      proc.terminationStatus,
+      String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
+      String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    )
+  }
+
+  static func queryScalar(
+    _ sql: String,
+    conn: Connection,
+    password: String?,
+    dbnameOverride: String? = nil,
+    pgOptions: String? = "-c lock_timeout=3000 -c statement_timeout=120000"
+  ) throws -> String {
+    let db = dbnameOverride ?? conn.dbname
+    var args = ["-v", "ON_ERROR_STOP=1", "-qtAX", "-U", conn.user, "-d", db, "-c", sql]
+    if conn.container == nil {
+      args = ["-h", conn.host, "-p", conn.port] + args
+    }
+    let res = try run(tool: "psql", args: args, conn: conn, password: password, pgOptions: pgOptions)
+    guard res.exitCode == 0 else {
+      throw ArisooError.executionFailed("psql failed (rc=\(res.exitCode)): \(res.stderr.prefix(300))")
+    }
+    return res.stdout
+  }
+}
+
+/// Built-in Swift job: runs DuckLake flush, compaction, snapshot expiration, and cleanup.
+struct MaintenanceJob: ArisooJob {
+  let id = "arisoo:maintenance"
+  let makeEngine: @Sendable (Bool) throws -> ArisooEngine
+  let alias: String
+
+  func run(context: JobContext, secrets: any SecretProvider) async throws -> JobExecutionResult {
+    let start = ContinuousClock.now
+    let threshold = context.params["delete_threshold"].flatMap(Double.init) ?? 0.25
+    let expireDays = context.params["expire_days"].flatMap(Int.init) ?? 2
+    let engine = try makeEngine(false)
+    let report: MaintenanceReport
+    do {
+      report = try await DuckLakeManager.runMaintenance(
+        engine: engine,
+        alias: alias,
+        deleteThreshold: threshold,
+        expireDays: expireDays
+      )
+    } catch {
+      await engine.close()
+      throw error
+    }
+    await engine.close()
+    let elapsed = start.duration(to: .now).components
+    let ms = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+    return JobExecutionResult(
+      ok: true,
+      exitCode: 0,
+      summary: "maintenance(\(report.alias)): \(report.completedSteps.map(\.rawValue).joined(separator: ","))",
+      durationMs: ms
+    )
+  }
+}
+
+/// Built-in Swift job: vacuums DuckLake PostgreSQL metadata catalog tables safely.
+struct CatalogVacuumJob: ArisooJob {
+  let id = "arisoo:catalog_vacuum"
+  let catalogDSN: String
+  let passwordSecret: String?
+  let defaultContainer: String?
+
+  func run(context: JobContext, secrets: any SecretProvider) async throws -> JobExecutionResult {
+    let start = ContinuousClock.now
+    let container = context.params["pg_container"]
+      ?? ProcessInfo.processInfo.environment["ARISOO_PG_CONTAINER"]
+      ?? defaultContainer
+    let conn = PostgresCLI.Connection.parse(dsn: catalogDSN, container: container)
+    let password = try passwordSecret.flatMap { try secrets.secret(named: $0) }
+      ?? (try? secrets.secret(named: "PGPASSWORD"))
+
+    let beforeStr = try PostgresCLI.queryScalar(
+      "SELECT pg_database_size(current_database());", conn: conn, password: password
+    )
+    guard let beforeBytes = Int64(beforeStr) else {
+      throw ArisooError.executionFailed("Invalid catalog size returned: '\(beforeStr)'")
+    }
+
+    let tables = [
+      "ducklake_snapshot",
+      "ducklake_snapshot_changes",
+      "ducklake_files_scheduled_for_deletion",
+    ]
+    for table in tables {
+      _ = try PostgresCLI.queryScalar(
+        "VACUUM (ANALYZE) \(table);", conn: conn, password: password
+      )
+    }
+
+    let bloatedRaw = try PostgresCLI.queryScalar(
+      """
+      SELECT relname FROM pg_stat_user_tables
+      WHERE n_dead_tup > 100000 AND n_dead_tup > n_live_tup / 5
+        AND relname IN ('ducklake_snapshot', 'ducklake_snapshot_changes', 'ducklake_files_scheduled_for_deletion');
+      """,
+      conn: conn,
+      password: password
+    )
+    let bloated = bloatedRaw.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
+    for table in bloated {
+      guard tables.contains(table) else { continue }
+      _ = try PostgresCLI.queryScalar(
+        "VACUUM (FULL, ANALYZE) \(table);", conn: conn, password: password
+      )
+    }
+
+    let afterStr = try PostgresCLI.queryScalar(
+      "SELECT pg_database_size(current_database());", conn: conn, password: password
+    )
+    let snapsStr = try PostgresCLI.queryScalar(
+      "SELECT count(*) FROM ducklake_snapshot;", conn: conn, password: password
+    )
+    let afterBytes = Int64(afterStr) ?? beforeBytes
+    let freedMB = Double(beforeBytes - afterBytes) / 1_048_576.0
+    let afterMB = Double(afterBytes) / 1_048_576.0
+    let elapsed = start.duration(to: .now).components
+    let ms = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+    let fullNote = bloated.isEmpty ? "none" : bloated.joined(separator: ",")
+    return JobExecutionResult(
+      ok: true,
+      exitCode: 0,
+      summary: String(
+        format: "vacuum ok freed=%.1fMB catalog=%.1fMB snapshots=%@ full=%@",
+        freedMB, afterMB, snapsStr, fullNote
+      ),
+      rowsProcessed: Int(snapsStr),
+      durationMs: ms
+    )
+  }
+}
+
+/// Best-effort mirroring of completed native SQL/Swift runs into `<alias>.ops.job__runs`.
+func mirrorJobRunToLake(
+  record: JobRunRecord,
+  config: ArisooConfig,
+  makeEngine: @Sendable (Bool) throws -> ArisooEngine
+) async {
+  let status: String
+  switch record.status {
+  case .succeeded: status = "ok"
+  case .failed, .timedOut: status = "error"
+  case .skipped: status = "skipped"
+  case .running: return
+  }
+  let q = ArisooEngine.sqlSingleQuoted
+  let alias = ArisooEngine.sqlIdentifier(config.lake.alias)
+  let detail = (record.summary ?? record.errorDetail ?? "").prefix(400)
+  let ts = record.startedAt.ISO8601Format()
+  let durationMs = Int64(record.durationMs ?? 0)
+  let sql = """
+    INSERT INTO \(alias).ops.job__runs (ts, job, status, rows_out, duration_ms, detail)
+    VALUES (TIMESTAMPTZ \(q(ts)), \(q(record.jobID)), \(q(status)), 0, \(durationMs), \(q(String(detail))))
+    """
+  do {
+    let engine = try makeEngine(false)
+    do {
+      try await engine.execute(sql)
+    } catch {
+      await engine.close()
+      throw error
+    }
+    await engine.close()
+  } catch {
+    fputs("Warning: failed to mirror job run '\(record.jobID)' to ops.job__runs: \(error.localizedDescription)\n", stderr)
+  }
+}

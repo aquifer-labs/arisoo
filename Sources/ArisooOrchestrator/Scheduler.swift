@@ -33,6 +33,7 @@ public actor Scheduler {
   private let sqlHandler: SQLHandler?
   private let runner: PolyglotRunner
   private let caps: [PoolName: Int]
+  private let onRunFinished: (@Sendable (JobRunRecord, JobSpec) async -> Void)?
   private var jobs: [String: Job] = [:]
   private var runs: [String: Task<JobRunRecord, any Error>] = [:]
   private var slots: [PoolName: Int] = [:]
@@ -54,7 +55,8 @@ public actor Scheduler {
     swiftJobs: [any ArisooJob] = [],
     sqlHandler: SQLHandler? = nil,
     poolConcurrency: [PoolName: Int] = [:],
-    runner: PolyglotRunner = PolyglotRunner()
+    runner: PolyglotRunner = PolyglotRunner(),
+    onRunFinished: (@Sendable (JobRunRecord, JobSpec) async -> Void)? = nil
   ) throws {
     guard poolConcurrency.values.allSatisfy({ $0 > 0 }) else {
       throw ArisooError.invalidConfig("Pool concurrency must be positive")
@@ -89,6 +91,7 @@ public actor Scheduler {
     self.sqlHandler = sqlHandler
     self.runner = runner
     caps = poolConcurrency
+    self.onRunFinished = onRunFinished
   }
 
   /// Registers a new job and optionally associates an in-process handler with it.
@@ -338,6 +341,9 @@ public actor Scheduler {
         attempt: attempt, exitCode: result?.exitCode, summary: result?.summary, errorDetail: detail
       )
       try await ledger.recordFinish(record)
+      if let onRunFinished {
+        await onRunFinished(record, spec)
+      }
       if status == .succeeded || attempt > spec.maxRetries || attempt == Int.max
         || Task.isCancelled
       {
