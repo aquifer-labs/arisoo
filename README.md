@@ -1,0 +1,50 @@
+# Arisoo (아리수)
+
+**A single native Swift 6.4 binary for personal & small-team AI-era Data Lakehouses on Apple Silicon.**
+
+Arisoo replaces the heavyweight stack of **Airflow / Dagster / Windmill** + **dbt / SQLMesh** + **ad-hoc MCP wrappers** with one fast, low-memory macOS-first engine built directly on **DuckDB 2.0** and **DuckLake 1.1**.
+
+The name comes from **Arisoo (아리수)** — the modern Korean apple cultivar famous for resisting browning (fresh data), and **Arisu**, the historic name of the Han River in Seoul (clean flowing water).
+
+## Quick Start
+
+```bash
+brew install aquifer-labs/tap/arisoo
+arisoo init my-lake && cd my-lake
+arisoo sql apply
+arisoo ui              # http://127.0.0.1:8780
+arisoo mcp --stdio     # native Swift MCP server for AI agents
+```
+
+## CLI Overview
+
+| Command | Purpose |
+| --- | --- |
+| `arisoo init [dir]` | Scaffold config, sample SQL model, audit, local DuckLake, and MCP snippets |
+| `arisoo run <job-id\|--all>` | Run one job or the full dependency DAG immediately |
+| `arisoo sql <plan\|apply\|audit\|freshness\|lineage\|query>` | Manage SQL models, seeds, incremental watermarks, and audits |
+| `arisoo mcp [--stdio \| --http 127.0.0.1:8781] [--tenant id] [--mode readonly\|author]` | Fast, token-budgeted native Swift MCP server |
+| `arisoo ui [--bind 127.0.0.1:8780]` | Embedded local Web UI (DAG, runs, freshness SLAs, SQL explorer) |
+| `arisoo daemon [--config path]` | Combined scheduler + Web UI + optional HTTP MCP under `launchd` |
+| `arisoo backup [--verify-hashes] [--dest dir]` | Verified DuckLake backup comparing pinned-snapshot row hashes |
+| `arisoo maintenance [--delete-threshold 0.25] [--expire-days 2]` | Flush, compact, merge, expire snapshots, and clean orphan Parquet files |
+| `arisoo tenant <list\|verify\|init>` | Verify POSIX `0700` dirs, Postgres roles, and tenant isolation |
+| `arisoo doctor` | Check DuckDB/DuckLake versions, disk headroom, secrets, and freshness |
+| `arisoo migrate-sqlmesh --from dir --to dir` | Import SQLMesh models, seeds, incremental tables, and audits |
+
+## Architecture & Positioning
+
+- [docs/POSITIONING.md](docs/POSITIONING.md) — Why Arisoo outperforms dbt, SQLMesh, Airflow, and Dagster for AI-agent personal lakehouses.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module layout, DuckDB C API zero-copy engine, multi-tenancy, polyglot workers, and MCP security model.
+
+## Build From Source (macOS 15+, Swift 6.4, DuckDB)
+
+```bash
+export ARISOO_DUCKDB_PREFIX=/opt/homebrew/opt/duckdb
+swift build --scratch-path /path/to/external-build-cache
+swift test  --scratch-path /path/to/external-build-cache
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

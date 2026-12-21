@@ -1,0 +1,305 @@
+import Foundation
+
+/// Scheduling pool separating lightweight collectors from memory-heavy workloads.
+public enum PoolName: String, Sendable, Codable, CaseIterable {
+  case fast
+  case io
+  case heavy
+  case backup
+
+  public var defaultConcurrency: Int {
+    switch self {
+    case .fast: 4
+    case .io: 3
+    case .heavy: 1
+    case .backup: 1
+    }
+  }
+
+  public var qosClass: QualityOfService {
+    switch self {
+    case .fast, .io: .utility
+    case .heavy, .backup: .background
+    }
+  }
+}
+
+/// Supported SQL model materialization strategies.
+public enum ModelKind: String, Sendable, Codable, CaseIterable {
+  case view
+  case table
+  case incremental
+  case seed
+}
+
+/// Parsed SQL model definition.
+public struct ModelSpec: Sendable, Codable, Equatable {
+  public let name: String
+  public let kind: ModelKind
+  public let scope: TenantScope
+  public let sourcePath: String
+  public let sqlBody: String
+  public let doc: String?
+  public let cron: String?
+  public let timeColumn: String?
+  public let lookbackDays: Int?
+  public let seedPath: String?
+  public let seedColumns: [ColumnMeta]
+  public let grain: [String]
+  public let audits: [String]
+  public let freshnessMaxAgeMinutes: Int?
+  public let dependencies: [String]
+
+  public init(
+    name: String,
+    kind: ModelKind,
+    scope: TenantScope = .shared,
+    sourcePath: String = "",
+    sqlBody: String = "",
+    doc: String? = nil,
+    cron: String? = nil,
+    timeColumn: String? = nil,
+    lookbackDays: Int? = nil,
+    seedPath: String? = nil,
+    seedColumns: [ColumnMeta] = [],
+    grain: [String] = [],
+    audits: [String] = [],
+    freshnessMaxAgeMinutes: Int? = nil,
+    dependencies: [String] = []
+  ) {
+    self.name = name
+    self.kind = kind
+    self.scope = scope
+    self.sourcePath = sourcePath
+    self.sqlBody = sqlBody
+    self.doc = doc
+    self.cron = cron
+    self.timeColumn = timeColumn
+    self.lookbackDays = lookbackDays
+    self.seedPath = seedPath
+    self.seedColumns = seedColumns
+    self.grain = grain
+    self.audits = audits
+    self.freshnessMaxAgeMinutes = freshnessMaxAgeMinutes
+    self.dependencies = dependencies
+  }
+
+  public var schemaName: String {
+    let parts = name.split(separator: ".")
+    return parts.count >= 2 ? String(parts[parts.count - 2]) : "main"
+  }
+
+  public var tableName: String {
+    let parts = name.split(separator: ".")
+    return parts.last.map(String.init) ?? name
+  }
+}
+
+/// Parsed SQL data-quality audit. A passing audit returns zero rows.
+public struct AuditSpec: Sendable, Codable, Equatable {
+  public let name: String
+  public let modelName: String?
+  public let sourcePath: String
+  public let sqlBody: String
+  public let doc: String?
+
+  public init(
+    name: String,
+    modelName: String? = nil,
+    sourcePath: String = "",
+    sqlBody: String,
+    doc: String? = nil
+  ) {
+    self.name = name
+    self.modelName = modelName
+    self.sourcePath = sourcePath
+    self.sqlBody = sqlBody
+    self.doc = doc
+  }
+}
+
+/// Freshness SLA evaluation outcome for a table or model.
+public struct FreshnessStatus: Sendable, Codable, Equatable {
+  public let model: String
+  public let latestTimestamp: String?
+  public let ageMinutes: Double?
+  public let maxAgeMinutes: Int?
+  public let isStale: Bool
+  public let detail: String?
+
+  public init(
+    model: String,
+    latestTimestamp: String?,
+    ageMinutes: Double?,
+    maxAgeMinutes: Int?,
+    isStale: Bool,
+    detail: String? = nil
+  ) {
+    self.model = model
+    self.latestTimestamp = latestTimestamp
+    self.ageMinutes = ageMinutes
+    self.maxAgeMinutes = maxAgeMinutes
+    self.isStale = isStale
+    self.detail = detail
+  }
+}
+
+/// Runtime flavor for a scheduled job.
+public enum JobKind: String, Sendable, Codable {
+  case swift
+  case sql
+  case python
+  case rust
+  case java
+  case exec
+}
+
+/// Declarative job entry loaded from `arisoo.toml`.
+public struct JobSpec: Sendable, Codable, Equatable {
+  public let id: String
+  public let kind: JobKind
+  public let schedule: String?
+  public let timezone: String
+  public let pool: PoolName
+  public let command: String
+  public let args: [String]
+  public let workingDirectory: String?
+  public let timeoutSeconds: Double
+  public let maxRetries: Int
+  public let retryBackoffSeconds: Double
+  public let jitterSeconds: Double
+  public let secretEnvMap: [String: String]
+  public let params: [String: String]
+  public let dependsOn: [String]
+  public let tenant: String?
+  public let enabled: Bool
+  public let minFreeMemoryMB: Int?
+
+  public init(
+    id: String,
+    kind: JobKind,
+    schedule: String? = nil,
+    timezone: String = "UTC",
+    pool: PoolName = .io,
+    command: String,
+    args: [String] = [],
+    workingDirectory: String? = nil,
+    timeoutSeconds: Double = 300,
+    maxRetries: Int = 1,
+    retryBackoffSeconds: Double = 5,
+    jitterSeconds: Double = 0,
+    secretEnvMap: [String: String] = [:],
+    params: [String: String] = [:],
+    dependsOn: [String] = [],
+    tenant: String? = nil,
+    enabled: Bool = true,
+    minFreeMemoryMB: Int? = nil
+  ) {
+    self.id = id
+    self.kind = kind
+    self.schedule = schedule
+    self.timezone = timezone
+    self.pool = pool
+    self.command = command
+    self.args = args
+    self.workingDirectory = workingDirectory
+    self.timeoutSeconds = timeoutSeconds
+    self.maxRetries = maxRetries
+    self.retryBackoffSeconds = retryBackoffSeconds
+    self.jitterSeconds = jitterSeconds
+    self.secretEnvMap = secretEnvMap
+    self.params = params
+    self.dependsOn = dependsOn
+    self.tenant = tenant
+    self.enabled = enabled
+    self.minFreeMemoryMB = minFreeMemoryMB
+  }
+}
+
+/// Terminal or in-flight status for a job run.
+public enum JobRunStatus: String, Sendable, Codable {
+  case running
+  case succeeded
+  case failed
+  case timedOut = "timed_out"
+  case skipped
+}
+
+/// Persistent ledger record for a single job execution.
+public struct JobRunRecord: Sendable, Codable, Equatable {
+  public let runID: String
+  public let jobID: String
+  public let pool: PoolName
+  public let trigger: String
+  public let status: JobRunStatus
+  public let startedAt: Date
+  public let finishedAt: Date?
+  public let durationMs: Double?
+  public let attempt: Int
+  public let exitCode: Int32?
+  public let summary: String?
+  public let errorDetail: String?
+
+  public init(
+    runID: String,
+    jobID: String,
+    pool: PoolName,
+    trigger: String,
+    status: JobRunStatus,
+    startedAt: Date,
+    finishedAt: Date? = nil,
+    durationMs: Double? = nil,
+    attempt: Int = 1,
+    exitCode: Int32? = nil,
+    summary: String? = nil,
+    errorDetail: String? = nil
+  ) {
+    self.runID = runID
+    self.jobID = jobID
+    self.pool = pool
+    self.trigger = trigger
+    self.status = status
+    self.startedAt = startedAt
+    self.finishedAt = finishedAt
+    self.durationMs = durationMs
+    self.attempt = attempt
+    self.exitCode = exitCode
+    self.summary = summary
+    self.errorDetail = errorDetail
+  }
+}
+
+/// Supported federated source backends (`dux`-inspired unified SQL).
+public enum FederationSourceKind: String, Sendable, Codable {
+  case postgres
+  case sqlite
+  case clickhouse
+  case ducklake
+  case parquet
+}
+
+/// External source attached read-only for cross-database DuckDB SQL federation.
+public struct FederationSource: Sendable, Codable, Equatable {
+  public let name: String
+  public let kind: FederationSourceKind
+  public let uri: String
+  public let readOnly: Bool
+  public let passwordSecret: String?
+  public let dataPath: String?
+
+  public init(
+    name: String,
+    kind: FederationSourceKind,
+    uri: String,
+    readOnly: Bool = true,
+    passwordSecret: String? = nil,
+    dataPath: String? = nil
+  ) {
+    self.name = name
+    self.kind = kind
+    self.uri = uri
+    self.readOnly = readOnly
+    self.passwordSecret = passwordSecret
+    self.dataPath = dataPath
+  }
+}

@@ -1,0 +1,107 @@
+import Foundation
+import Testing
+
+@testable import ArisooCore
+
+@Suite("ArisooCore Tests")
+struct ArisooCoreTests {
+  @Test("Parses complete arisoo.toml with tenants, sources, pools, and jobs")
+  func parseConfig() throws {
+    let toml = """
+      project_name = "demo-lake"
+
+      [lake]
+      alias = "lake_shared"
+      catalog_dsn = "postgres:dbname=lake host=127.0.0.1 port=5433 user=arisoo"
+      data_path = "/tmp/lake"
+      inlining_row_limit = 2000
+      timezone = "Europe/Moscow"
+      automatic_migration = true
+
+      [pools]
+      fast = 4
+      heavy = 1
+
+      [tenants.alice]
+      catalog_dsn = "postgres:dbname=lake_alice host=127.0.0.1 port=5433 user=alice"
+      data_path = "/tmp/alice"
+      expected_mode = "0700"
+
+      [sources.immich_pg]
+      kind = "postgres"
+      uri = "host=127.0.0.1 port=5432 dbname=immich"
+      read_only = true
+
+      [[jobs]]
+      id = "ops/host_metrics"
+      kind = "swift"
+      schedule = "0 * * * * *"
+      pool = "fast"
+      command = "host_metrics"
+      args = ["--compact"]
+      secrets = ["API_TOKEN=u/admin/api_token"]
+      params = ["mode=fast"]
+      enabled = true
+      """
+    let config = try ArisooConfig.parse(toml: toml, baseDirectory: "/tmp/proj")
+    #expect(config.projectName == "demo-lake")
+    #expect(config.lake.alias == "lake_shared")
+    #expect(config.lake.automaticMigration == true)
+    #expect(config.concurrencyLimit(for: .fast) == 4)
+    #expect(config.concurrencyLimit(for: .heavy) == 1)
+    #expect(config.tenants["alice"]?.catalogAlias == "lake_alice")
+    #expect(config.tenants["alice"]?.expectedMode == 0o700)
+    #expect(config.sources.first?.name == "immich_pg")
+    #expect(config.jobs.count == 1)
+    #expect(config.jobs[0].secretEnvMap["API_TOKEN"] == "u/admin/api_token")
+    #expect(config.jobs[0].params["mode"] == "fast")
+  }
+
+  @Test("Rejects invalid tenant identifiers")
+  func tenantValidation() {
+    #expect(TenantScope.isValidIdentifier("principalwater"))
+    #expect(TenantScope.isValidIdentifier("alice_2"))
+    #expect(!TenantScope.isValidIdentifier("../etc"))
+    #expect(!TenantScope.isValidIdentifier("Alice"))
+    #expect(!TenantScope.isValidIdentifier(""))
+  }
+
+  @Test("Verifies tenant directory POSIX 0700 enforcement")
+  func tenantDirectoryPermissions() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("arisoo-tenant-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+    let tenant = TenantConfig(id: "bob", catalogDSN: "local", dataPath: dir.path)
+    #expect(throws: ArisooError.self) {
+      try tenant.verifyDirectoryPermissions()
+    }
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+    try tenant.verifyDirectoryPermissions()
+  }
+
+  @Test("FileSecretProvider parses tfvars and env syntax")
+  func fileSecretProvider() throws {
+    let file = FileManager.default.temporaryDirectory
+      .appendingPathComponent("arisoo-secrets-\(UUID().uuidString).tfvars")
+    defer { try? FileManager.default.removeItem(at: file) }
+    try """
+      # comment
+      postgres_password = "super-secret-value"
+      plain_key = raw123
+      """.write(to: file, atomically: true, encoding: .utf8)
+    let provider = FileSecretProvider(path: file.path)
+    #expect(try provider.secret(named: "postgres_password") == "super-secret-value")
+    #expect(try provider.secret(named: "plain_key") == "raw123")
+    #expect(try provider.secret(named: "missing") == nil)
+  }
+
+  @Test("QueryBudget clamps MCP values to hard limits")
+  func queryBudgetClamping() {
+    let clamped = QueryBudget.clampedMCP(maxRows: 9999, maxBytes: 1_000_000, timeoutSeconds: 999)
+    #expect(clamped.maxRows == QueryBudget.mcpMaxRows)
+    #expect(clamped.maxBytes == QueryBudget.mcpMaxBytes)
+    #expect(clamped.timeoutSeconds == 60)
+  }
+}
