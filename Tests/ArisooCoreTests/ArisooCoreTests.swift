@@ -59,7 +59,7 @@ struct ArisooCoreTests {
 
   @Test("Rejects invalid tenant identifiers")
   func tenantValidation() {
-    #expect(TenantScope.isValidIdentifier("principalwater"))
+    #expect(TenantScope.isValidIdentifier("team_alpha"))
     #expect(TenantScope.isValidIdentifier("alice_2"))
     #expect(!TenantScope.isValidIdentifier("../etc"))
     #expect(!TenantScope.isValidIdentifier("Alice"))

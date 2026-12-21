@@ -1,0 +1,370 @@
+import ArisooCore
+import ArisooOrchestrator
+import ArisooPolyglot
+import Darwin
+import Foundation
+import Testing
+
+@Suite
+struct ArisooOrchestratorTests {
+  @Test func fiveFieldCronInMoscow() throws {
+    let cron = try CronSchedule("*/5 7-12 * * *", timezone: "Europe/Moscow")
+    let before = try date("2026-12-21T03:59:59Z")
+    let fire = try date("2026-12-21T04:00:00Z")
+    #expect(cron.nextFire(after: before) == fire)
+    #expect(cron.matches(fire))
+    #expect(!cron.matches(fire.addingTimeInterval(1)))
+    #expect(cron.nextFire(after: fire) == fire.addingTimeInterval(300))
+  }
+
+  @Test func sixFieldCronWithListsStepsAndSunday() throws {
+    let moscow = try CronSchedule("0 2,12,22,32,42,52 7-12 * * *", timezone: "Europe/Moscow")
+    let start = try date("2026-12-21T04:02:00Z")
+    #expect(moscow.nextFire(after: start) == start.addingTimeInterval(600))
+
+    let seconds = try CronSchedule("*/30 * * * * *", timezone: "UTC")
+    #expect(seconds.nextFire(after: start) == start.addingTimeInterval(30))
+    let range = try CronSchedule("2-59/10 0/10 * * * *")
+    #expect(range.nextFire(after: start) == (try date("2026-12-21T04:10:02Z")))
+    let everyFive = try CronSchedule("0 */5 * * * *")
+    #expect(everyFive.nextFire(after: start) == (try date("2026-12-21T04:05:00Z")))
+
+    let sunday = try CronSchedule("0 30 4 * * 7", timezone: "UTC")
+    let sundayFire = try date("2026-12-27T04:30:00Z")
+    #expect(sunday.nextFire(after: start) == sundayFire)
+    #expect(sunday.matches(sundayFire))
+    #expect(try CronSchedule("0 30 4 * * 0").matches(sundayFire))
+  }
+
+  @Test func cronSkipsDSTGapAndFindsBothRepeatedHours() throws {
+    let cron = try CronSchedule("30 2 * * *", timezone: "Europe/Berlin")
+    let spring = try date("2026-03-29T00:00:00Z")
+    #expect(cron.nextFire(after: spring) == (try date("2026-03-30T00:30:00Z")))
+    let autumn = try date("2026-10-25T00:00:00Z")
+    let first = try #require(cron.nextFire(after: autumn))
+    #expect(first == (try date("2026-10-25T00:30:00Z")))
+    #expect(cron.nextFire(after: first) == (try date("2026-10-25T01:30:00Z")))
+  }
+
+  @Test func cronValidatesFieldsAndStopsOnImpossibleDates() throws {
+    for expression in ["* * *", "*/0 * * * *", "9-2 * * * *", "1,,2 * * * *", "60 * * * *"] {
+      #expect(throws: ArisooError.self) { try CronSchedule(expression) }
+    }
+    #expect(throws: ArisooError.self) { try CronSchedule("* * * * *", timezone: "Unknown/Zone") }
+    let impossible = try CronSchedule("0 0 31 2 *")
+    #expect(impossible.nextFire(after: try date("2026-12-21T00:00:00Z")) == nil)
+  }
+
+  @Test func ledgerPersistsFiltersUpdatesAndPrunes() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let path = directory.appending(path: "ledger.sqlite3").path
+    let old = try date("2020-01-01T00:00:00Z")
+    let latest = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970))
+    let completed = JobRunRecord(
+      runID: "latest", jobID: "target", pool: .fast, trigger: "manual", status: .succeeded,
+      startedAt: latest, finishedAt: latest, durationMs: 42, attempt: 2, exitCode: 0,
+      summary: "loaded\0rows"
+    )
+    do {
+      let ledger = try RunLedger(path: path)
+      try await ledger.recordStart(JobRunRecord(
+        runID: "latest", jobID: "target", pool: .fast, trigger: "manual",
+        status: .running, startedAt: latest, attempt: 2
+      ))
+      #expect(try await ledger.lastRun(for: "target")?.status == .running)
+      try await ledger.recordFinish(completed)
+      try await ledger.recordFinish(JobRunRecord(
+        runID: "old", jobID: "target", pool: .fast, trigger: "schedule", status: .failed,
+        startedAt: old, finishedAt: old, errorDetail: "old failure"
+      ))
+      try await ledger.recordStart(JobRunRecord(
+        runID: "running", jobID: "other", pool: .heavy, trigger: "manual",
+        status: .running, startedAt: old
+      ))
+    }
+    let ledger = try RunLedger(path: path)
+    #expect(try await ledger.lastRun(for: "target") == completed)
+    #expect(try await ledger.recentRuns(jobID: "target", status: .succeeded) == [completed])
+    #expect(try await ledger.recentRuns(status: .failed).map(\.runID) == ["old"])
+    #expect(try await ledger.recentRuns(jobID: "other", status: .failed).isEmpty)
+    #expect(try await ledger.recentRuns(limit: 1) == [completed])
+    #expect(try await ledger.pruneOlderThan(days: 1) == 1)
+    #expect(try await ledger.recentRuns().map(\.runID) == ["latest", "running"])
+  }
+
+  @Test func machReportsSaneMemoryHeadroom() {
+    let megabytes = MemoryHeadroom.availableMemoryMB()
+    #expect(megabytes > 0)
+    #expect(UInt64(megabytes) <= ProcessInfo.processInfo.physicalMemory / 1_048_576)
+  }
+
+  @Test func pythonReceivesEnvOnlySecretsAndReturnsBoundedOutput() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let script = directory.appending(path: "worker.py")
+    try """
+      import os
+      from pathlib import Path
+      import sys
+      import wmill
+      from arisoo_sdk import emit_result, get_context, get_secret
+
+      context = get_context()
+      secret = get_secret("U_ADMIN_TEST_TOKEN")
+      assert secret and all(secret not in arg for arg in sys.argv)
+      assert secret not in os.environ["ARISOO_CONTEXT_JSON"]
+      assert wmill.get_variable("u/admin/test_token") == secret
+      assert context["job_id"] == "python" and context["args"] == ["argument"]
+      assert context["params"] == {"source": "test"}
+      assert Path.cwd().name == "working"
+      Path(context["output_path"]).write_bytes(b"rows")
+      print("x" * 1000000)
+      print("y" * 1000000, file=sys.stderr)
+      print(secret, file=sys.stderr)
+      emit_result(True, summary="loaded", rows_processed=2, error_detail=secret)
+      print(" " * 20000)
+      """.write(to: script, atomically: false, encoding: .utf8)
+    try FileManager.default.createDirectory(
+      at: directory.appending(path: "working"), withIntermediateDirectories: false
+    )
+    let secret = "sample-secret-\"with-escapes\""
+    let context = JobContext(
+      jobID: "python", runID: "python-test", configDir: directory.path,
+      params: ["source": "test"], args: ["argument"],
+      outputPath: directory.appending(path: "out").path
+    )
+    let sdkRoot = URL(filePath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().appending(path: "sdks")
+    let result = try await PolyglotRunner(sdkDirectory: sdkRoot.path).run(
+      JobSpec(
+        id: "python", kind: .python, command: script.path, args: context.args,
+        workingDirectory: "working", timeoutSeconds: 10,
+        secretEnvMap: ["U_ADMIN_TEST_TOKEN": "test/token"]
+      ),
+      context: context,
+      secrets: TestSecrets(value: secret)
+    )
+    #expect(result.ok)
+    #expect(result.exitCode == 0)
+    #expect(result.summary == "loaded")
+    #expect(result.rowsProcessed == 2)
+    #expect(result.outputBytes == 4)
+    #expect(result.errorDetail == "[REDACTED]")
+    #expect(result.stdoutTail.utf8.count <= 16_384)
+    #expect(result.stderrTail.utf8.count <= 16_384)
+    #expect(result.stderrTail.contains("[REDACTED]"))
+    #expect(!result.stderrTail.contains(secret))
+  }
+
+  @Test func timeoutKillsBackgroundChildThatIgnoresTERM() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let script = directory.appending(path: "timeout.py")
+    let pidFile = directory.appending(path: "child.pid")
+    try """
+      import subprocess
+      import sys
+      import time
+
+      child = '''
+      import os, signal, sys, time
+      signal.signal(signal.SIGTERM, signal.SIG_IGN)
+      with open(sys.argv[1], 'w') as f:
+          f.write(str(os.getpid()))
+      time.sleep(60)
+      '''
+      subprocess.Popen([sys.executable, "-c", child, sys.argv[1]])
+      time.sleep(60)
+      """.write(to: script, atomically: false, encoding: .utf8)
+    let clock = ContinuousClock()
+    let started = clock.now
+    let context = JobContext(
+      jobID: "timeout", runID: "timeout-test", configDir: directory.path, outputPath: pidFile.path
+    )
+    await #expect(throws: ArisooError.timeout("External job exceeded its time limit")) {
+      try await PolyglotRunner().run(
+        JobSpec(
+          id: "timeout", kind: .python, command: script.path, args: [pidFile.path],
+          timeoutSeconds: 1
+        ),
+        context: context,
+        secrets: ChainedSecretProvider([])
+      )
+    }
+    let pid = try #require(Int32(String(contentsOf: pidFile, encoding: .utf8)))
+    try await waitUntil { kill(pid, 0) == -1 && errno == ESRCH }
+    #expect(started.duration(to: clock.now) < .seconds(10))
+  }
+
+  @Test func schedulerIsolatesPoolsAndJoinsConcurrentManualTriggers() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let probe = JobProbe()
+    let specs = [nativeSpec("fast-1", pool: .fast), nativeSpec("fast-2", pool: .fast),
+                 nativeSpec("io-1", pool: .io)]
+    let scheduler = try Scheduler(
+      jobs: specs, configDir: directory.path, stateDir: directory.path,
+      secrets: TestSecrets(value: "native-secret"),
+      swiftJobs: specs.map { NativeJob(id: $0.id, probe: probe) },
+      poolConcurrency: [.fast: 1, .io: 1]
+    )
+    async let first = scheduler.trigger(jobID: "fast-1")
+    try await waitUntil { await probe.count("fast-1") == 1 }
+    async let joined = scheduler.trigger(jobID: "fast-1")
+    async let second = scheduler.trigger(jobID: "fast-2")
+    async let other = scheduler.trigger(jobID: "io-1")
+    try await waitUntil {
+      let queued = await scheduler.isRunning("fast-2")
+      let ioCalls = await probe.count("io-1")
+      return queued && ioCalls == 1
+    }
+    #expect(await probe.count("fast-2") == 0)
+    await probe.releaseAll()
+    let (a, duplicate, b, c) = try await (first, joined, second, other)
+    #expect(a.runID == duplicate.runID)
+    #expect([a, b, c].allSatisfy { $0.status == .succeeded && $0.summary == "native result" })
+    #expect(await probe.count("fast-1") == 1)
+    #expect(try await scheduler.recentRuns().count == 3)
+    await scheduler.stop()
+  }
+
+  @Test func schedulerCoalescesScheduledTicksAndDrainsOnStop() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let probe = JobProbe()
+    let spec = nativeSpec("scheduled", pool: .fast, schedule: "* * * * * *")
+    let scheduler = try Scheduler(
+      jobs: [spec], configDir: directory.path, stateDir: directory.path,
+      secrets: TestSecrets(value: "native-secret"),
+      swiftJobs: [NativeJob(id: spec.id, probe: probe)]
+    )
+    await scheduler.start()
+    try await waitUntil { await probe.count(spec.id) == 1 }
+    try await Task.sleep(for: .milliseconds(2_100))
+    #expect(await probe.count(spec.id) == 1)
+    await probe.releaseFirst()
+    try await waitUntil { await probe.count(spec.id) == 2 }
+    await scheduler.stop()
+    #expect(await probe.count(spec.id) == 2)
+    #expect(!(await scheduler.isRunning(spec.id)))
+    let runs = try await scheduler.recentRuns(jobID: spec.id)
+    #expect(runs.count == 2)
+    #expect(runs.allSatisfy { $0.trigger == "schedule" && $0.status != .running })
+  }
+
+  @Test func schedulerSkipsLowMemoryAndHeldJobLock() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let probe = JobProbe()
+    let locked = nativeSpec("folder/job", pool: .fast)
+    let heavy = JobSpec(
+      id: "heavy", kind: .swift, pool: .heavy, command: "heavy", minFreeMemoryMB: Int.max
+    )
+    let handler = NativeJob(id: locked.id, probe: probe)
+    let first = try Scheduler(
+      jobs: [locked], configDir: directory.path, stateDir: directory.path,
+      secrets: TestSecrets(value: "native-secret"), swiftJobs: [handler]
+    )
+    let second = try Scheduler(
+      jobs: [locked, heavy], configDir: directory.path, stateDir: directory.path,
+      swiftJobs: [handler]
+    )
+    async let active = first.trigger(jobID: locked.id)
+    try await waitUntil { await probe.count(locked.id) == 1 }
+    #expect(try await second.trigger(jobID: locked.id).status == .skipped)
+    #expect(try await second.trigger(jobID: heavy.id).status == .skipped)
+    await probe.releaseAll()
+    let completed = try await active
+    #expect(completed.status == .succeeded)
+  }
+
+  @Test func schedulerRetriesSQLBeforeRunningItsDependentJob() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let probe = JobProbe()
+    let base = JobSpec(
+      id: "base", kind: .sql, command: "base", maxRetries: 1, retryBackoffSeconds: 0.02
+    )
+    let dependent = JobSpec(id: "dependent", kind: .sql, command: "model", dependsOn: [base.id])
+    let scheduler = try Scheduler(
+      jobs: [dependent, base], configDir: directory.path, stateDir: directory.path,
+      sqlHandler: { spec, context, _ in
+        let call = await probe.nextCall(context.jobID)
+        let retries = await probe.count(base.id)
+        let ok = spec.id == context.jobID && (spec.id == base.id ? call == 2 : retries == 2)
+        return JobExecutionResult(ok: ok, exitCode: ok ? 0 : 1)
+      }
+    )
+    let results = await scheduler.triggerAll()
+    #expect(results.map(\.jobID) == [base.id, dependent.id])
+    #expect(results.allSatisfy { $0.status == .succeeded })
+    let attempts = try await scheduler.recentRuns(jobID: base.id)
+    #expect(attempts.map(\.attempt) == [2, 1])
+    #expect(attempts.map(\.status) == [.succeeded, .failed])
+    #expect(Set(attempts.map(\.runID)).count == 2)
+  }
+
+  private func nativeSpec(_ id: String, pool: PoolName, schedule: String? = nil) -> JobSpec {
+    JobSpec(
+      id: id, kind: .swift, schedule: schedule, pool: pool, command: id, timeoutSeconds: 10,
+      maxRetries: 0
+    )
+  }
+
+  private func date(_ string: String) throws -> Date {
+    try Date(string, strategy: .iso8601)
+  }
+
+  private func temporaryDirectory() throws -> URL {
+    let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    return directory
+  }
+
+  private func waitUntil(_ condition: () async -> Bool) async throws {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+    while !(await condition()) {
+      try #require(ContinuousClock.now < deadline, "Condition was never met")
+      try await Task.sleep(for: .milliseconds(10))
+    }
+  }
+}
+
+private struct TestSecrets: SecretProvider {
+  let value: String
+  func secret(named key: String) -> String? { value }
+}
+
+private struct NativeJob: ArisooJob {
+  let id: String
+  let probe: JobProbe
+
+  func run(context: JobContext, secrets: any SecretProvider) async throws -> JobExecutionResult {
+    let secret = try secrets.secret(named: "native")
+    let valid = context.jobID == id && secret == "native-secret"
+    try await probe.enter(id)
+    return JobExecutionResult(ok: valid, exitCode: valid ? 0 : 1, summary: "native result")
+  }
+}
+
+private actor JobProbe {
+  private var counts: [String: Int] = [:]
+  private var releaseThrough = 0
+
+  func count(_ id: String) -> Int { counts[id, default: 0] }
+  func releaseAll() { releaseThrough = Int.max }
+  func releaseFirst() { releaseThrough = 1 }
+
+  func nextCall(_ id: String) -> Int {
+    counts[id, default: 0] += 1
+    return counts[id, default: 0]
+  }
+
+  func enter(_ id: String) async throws {
+    let call = nextCall(id)
+    while call > releaseThrough {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+  }
+}

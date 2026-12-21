@@ -1,0 +1,420 @@
+import ArisooCore
+import ArisooPolyglot
+import Darwin
+import Foundation
+
+/// Runs registered jobs with a separate concurrency budget for each pool.
+public actor Scheduler {
+  public typealias SQLHandler =
+    @Sendable (JobSpec, JobContext, any SecretProvider) async throws -> JobExecutionResult
+
+  private struct Job {
+    let spec: JobSpec
+    let schedule: CronSchedule?
+    let handler: (any ArisooJob)?
+
+    init(_ spec: JobSpec, handler: (any ArisooJob)?) throws {
+      guard !spec.id.isEmpty, spec.timeoutSeconds.isFinite, spec.timeoutSeconds > 0,
+        spec.maxRetries >= 0, spec.retryBackoffSeconds.isFinite, spec.retryBackoffSeconds >= 0,
+        spec.jitterSeconds.isFinite, spec.jitterSeconds >= 0,
+        (spec.minFreeMemoryMB ?? 0) >= 0
+      else { throw ArisooError.invalidConfig("Invalid job limits or ID") }
+      self.spec = spec
+      schedule = try spec.schedule.map { try CronSchedule($0, timezone: spec.timezone) }
+      self.handler = handler
+    }
+  }
+
+  private let configDir: String
+  private let locksDir: URL
+  private let outputsDir: URL
+  private let ledger: RunLedger
+  private let secrets: any SecretProvider
+  private let sqlHandler: SQLHandler?
+  private let runner: PolyglotRunner
+  private let caps: [PoolName: Int]
+  private var jobs: [String: Job] = [:]
+  private var runs: [String: Task<JobRunRecord, any Error>] = [:]
+  private var slots: [PoolName: Int] = [:]
+  private var waiting: [PoolName: [CheckedContinuation<Void, any Error>]] = [:]
+  private var nextTicks: [String: Date] = [:]
+  private var catchUp: Set<String> = []
+  private var timer: Task<Void, Never>?
+  private var started = false
+  private var stopping = false
+  private var stopGeneration = 0
+  private var stopWaiters: [CheckedContinuation<Void, Never>] = []
+
+  public init(
+    jobs: [JobSpec] = [],
+    configDir: String,
+    stateDir: String,
+    ledger: RunLedger? = nil,
+    secrets: any SecretProvider = ChainedSecretProvider([]),
+    swiftJobs: [any ArisooJob] = [],
+    sqlHandler: SQLHandler? = nil,
+    poolConcurrency: [PoolName: Int] = [:],
+    runner: PolyglotRunner = PolyglotRunner()
+  ) throws {
+    guard poolConcurrency.values.allSatisfy({ $0 > 0 }) else {
+      throw ArisooError.invalidConfig("Pool concurrency must be positive")
+    }
+    var handlers: [String: any ArisooJob] = [:]
+    for handler in swiftJobs {
+      guard handlers.updateValue(handler, forKey: handler.id) == nil else {
+        throw ArisooError.invalidConfig("Duplicate Swift handler: \(handler.id)")
+      }
+    }
+    for spec in jobs {
+      guard self.jobs[spec.id] == nil else {
+        throw ArisooError.invalidConfig("Duplicate job: \(spec.id)")
+      }
+      self.jobs[spec.id] = try Job(spec, handler: handlers[spec.command] ?? handlers[spec.id])
+    }
+    let config = URL(filePath: configDir, directoryHint: .isDirectory).standardizedFileURL
+    let state = URL(filePath: stateDir, directoryHint: .isDirectory, relativeTo: config)
+      .standardizedFileURL
+    self.configDir = config.path
+    locksDir = state.appending(path: "locks", directoryHint: .isDirectory)
+    outputsDir = state.appending(path: "outputs", directoryHint: .isDirectory)
+    for directory in [locksDir, outputsDir] {
+      try FileManager.default.createDirectory(
+        at: directory,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+    }
+    self.ledger = try ledger ?? RunLedger(path: state.appending(path: "runs.sqlite3").path)
+    self.secrets = secrets
+    self.sqlHandler = sqlHandler
+    self.runner = runner
+    caps = poolConcurrency
+  }
+
+  /// Registers a new job and optionally associates an in-process handler with it.
+  public func register(_ spec: JobSpec, handler: (any ArisooJob)? = nil) throws {
+    guard jobs[spec.id] == nil else { throw ArisooError.invalidConfig("Duplicate job: \(spec.id)") }
+    let job = try Job(spec, handler: handler)
+    jobs[spec.id] = job
+    if started, spec.enabled, let next = job.schedule?.nextFire(after: .now) {
+      nextTicks[spec.id] = next
+      restartTimer()
+    }
+  }
+
+  /// Starts evaluating enabled schedules.
+  public func start() {
+    guard !started, !stopping else { return }
+    started = true
+    let now = Date.now
+    for (id, job) in jobs where job.spec.enabled {
+      nextTicks[id] = job.schedule?.nextFire(after: now)
+    }
+    restartTimer()
+  }
+
+  /// Stops scheduling, cancels queued and running work, and waits for cleanup.
+  public func stop() async {
+    if stopping {
+      await withCheckedContinuation { stopWaiters.append($0) }
+      return
+    }
+    stopping = true
+    stopGeneration &+= 1
+    started = false
+    let oldTimer = timer
+    timer = nil
+    oldTimer?.cancel()
+    nextTicks.removeAll()
+    catchUp.removeAll()
+    let active = Array(runs.values)
+    for run in active { run.cancel() }
+    let queued = waiting.values.flatMap { $0 }
+    waiting.removeAll()
+    for continuation in queued { continuation.resume(throwing: CancellationError()) }
+    await oldTimer?.value
+    for run in active { _ = await run.result }
+    stopping = false
+    let waiters = stopWaiters
+    stopWaiters.removeAll()
+    for waiter in waiters { waiter.resume() }
+  }
+
+  /// Starts a job immediately, or joins an already queued or running attempt.
+  public func trigger(jobID: String, trigger: String = "manual") async throws -> JobRunRecord {
+    guard let job = jobs[jobID] else { throw ArisooError.notFound("Job \(jobID)") }
+    guard !stopping else { throw CancellationError() }
+    return try await enqueue(job, trigger: trigger).value
+  }
+
+  /// Triggers enabled jobs in dependency order and skips jobs whose prerequisites fail.
+  public func triggerAll() async -> [JobRunRecord] {
+    let generation = stopGeneration
+    var remaining = jobs.filter { $0.value.spec.enabled }
+    var results: [String: JobRunRecord] = [:]
+    while !remaining.isEmpty && generation == stopGeneration && !stopping && !Task.isCancelled {
+      let ready = remaining.values.filter { job in
+        job.spec.dependsOn.allSatisfy { remaining[$0] == nil }
+      }
+      let batch = ready.isEmpty ? Array(remaining.values) : ready
+      let tasks = batch.map { job -> Task<JobRunRecord, any Error> in
+        let satisfied = !ready.isEmpty
+          && job.spec.dependsOn.allSatisfy { results[$0]?.status == .succeeded }
+        return enqueue(
+          job,
+          trigger: "manual",
+          skipReason: satisfied ? nil : "Job prerequisites did not succeed"
+        )
+      }
+      for (job, task) in zip(batch, tasks) {
+        results[job.spec.id] = try? await task.value
+        remaining.removeValue(forKey: job.spec.id)
+      }
+    }
+    return results.values.sorted { $0.jobID < $1.jobID }
+  }
+
+  /// Lists registered jobs in job ID order.
+  public func listJobs() -> [JobSpec] {
+    jobs.values.map(\.spec).sorted { $0.id < $1.id }
+  }
+
+  /// Reads the newest attempts matching the optional filters.
+  public func recentRuns(
+    jobID: String? = nil,
+    status: JobRunStatus? = nil,
+    limit: Int = 100
+  ) async throws -> [JobRunRecord] {
+    try await ledger.recentRuns(jobID: jobID, status: status, limit: limit)
+  }
+
+  /// Reports whether a run is queued, executing, or waiting to retry.
+  public func isRunning(_ jobID: String) -> Bool { runs[jobID] != nil }
+
+  private func restartTimer() {
+    timer?.cancel()
+    guard !nextTicks.isEmpty else {
+      timer = nil
+      return
+    }
+    timer = Task(priority: .background) { [weak self] in
+      while !Task.isCancelled, let delay = await self?.tick() {
+        do {
+          try await Task.sleep(for: .seconds(delay))
+        } catch {
+          return
+        }
+      }
+    }
+  }
+
+  private func tick() -> Double? {
+    guard started, !Task.isCancelled else { return nil }
+    let now = Date.now
+    let due = nextTicks.filter { $0.value <= now }
+    for (id, _) in due {
+      guard let job = jobs[id] else { continue }
+      nextTicks[id] = job.schedule?.nextFire(after: now)
+      if runs[id] != nil {
+        catchUp.insert(id)
+      } else {
+        _ = enqueue(job, trigger: "schedule")
+      }
+    }
+    return nextTicks.values.min().map { min(60, max(0, $0.timeIntervalSinceNow)) }
+  }
+
+  private func enqueue(
+    _ job: Job,
+    trigger: String,
+    skipReason: String? = nil
+  ) -> Task<JobRunRecord, any Error> {
+    let id = job.spec.id
+    if let run = runs[id] { return run }
+    let priority: TaskPriority = job.spec.pool.qosClass == .background ? .background : .utility
+    let run = Task(priority: priority) {
+      defer { complete(job) }
+      if let skipReason {
+        return try await skipped(job.spec, trigger: trigger, reason: skipReason)
+      }
+      return try await execute(job, trigger: trigger)
+    }
+    runs[id] = run
+    return run
+  }
+
+  private func complete(_ job: Job) {
+    runs.removeValue(forKey: job.spec.id)
+    if catchUp.remove(job.spec.id) != nil && started && !stopping {
+      _ = enqueue(job, trigger: "schedule")
+    }
+  }
+
+  private func acquire(_ pool: PoolName) async throws {
+    try Task.checkCancellation()
+    let count = slots[pool, default: 0]
+    if count < caps[pool, default: pool.defaultConcurrency] {
+      slots[pool] = count + 1
+    } else {
+      try await withCheckedThrowingContinuation { waiting[pool, default: []].append($0) }
+    }
+  }
+
+  private func release(_ pool: PoolName) {
+    if var queue = waiting[pool], !queue.isEmpty {
+      let waiter = queue.removeFirst()
+      waiting[pool] = queue.isEmpty ? nil : queue
+      waiter.resume()
+    } else {
+      slots[pool, default: 0] -= 1
+    }
+  }
+
+  private func execute(_ job: Job, trigger: String) async throws -> JobRunRecord {
+    let spec = job.spec
+    guard spec.enabled else { return try await skipped(spec, trigger: trigger, reason: "Disabled") }
+    try await acquire(spec.pool)
+    defer { release(spec.pool) }
+    try Task.checkCancellation()
+    guard let lock = try lockJob(spec.id) else {
+      return try await skipped(spec, trigger: trigger, reason: "Job lock is held")
+    }
+    defer { close(lock) }
+    if spec.pool == .heavy, let minimum = spec.minFreeMemoryMB,
+      MemoryHeadroom.availableMemoryMB() < minimum
+    {
+      return try await skipped(spec, trigger: trigger, reason: "Insufficient free memory")
+    }
+
+    var attempt = 1
+    while true {
+      try Task.checkCancellation()
+      let startedAt = Date.now
+      let started = ContinuousClock.now
+      let runID = UUID().uuidString
+      let context = JobContext(
+        jobID: spec.id,
+        runID: runID,
+        tenant: spec.tenant,
+        configDir: configDir,
+        params: spec.params,
+        args: spec.args,
+        timestampUTC: startedAt.ISO8601Format(),
+        outputPath: outputsDir.appending(path: runID).path
+      )
+      try await ledger.recordStart(JobRunRecord(
+        runID: runID, jobID: spec.id, pool: spec.pool, trigger: trigger,
+        status: .running, startedAt: startedAt, attempt: attempt
+      ))
+      var status: JobRunStatus
+      var result: JobExecutionResult?
+      var detail: String?
+      do {
+        try Task.checkCancellation()
+        result = try await Self.run(
+          job, context: context, secrets: secrets, sqlHandler: sqlHandler, runner: runner
+        )
+        status = result?.ok == true ? .succeeded : .failed
+        detail = result?.errorDetail
+        if status == .failed && detail == nil {
+          detail = "Job reported failure"
+        }
+      } catch is CancellationError {
+        status = .failed
+        detail = "Job cancelled"
+      } catch ArisooError.timeout {
+        status = .timedOut
+        detail = "Job exceeded its time limit"
+      } catch {
+        status = .failed
+        detail = error.localizedDescription
+      }
+
+      let elapsed = started.duration(to: .now).components
+      let record = JobRunRecord(
+        runID: runID, jobID: spec.id, pool: spec.pool, trigger: trigger,
+        status: status, startedAt: startedAt, finishedAt: .now,
+        durationMs: Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15,
+        attempt: attempt, exitCode: result?.exitCode, summary: result?.summary, errorDetail: detail
+      )
+      try await ledger.recordFinish(record)
+      if status == .succeeded || attempt > spec.maxRetries || attempt == Int.max
+        || Task.isCancelled
+      {
+        return record
+      }
+      let backoff = spec.retryBackoffSeconds == 0
+        ? 0 : spec.retryBackoffSeconds * pow(2, Double(attempt - 1))
+      let jitter = spec.jitterSeconds > 0 ? Double.random(in: 0...spec.jitterSeconds) : 0
+      try await Task.sleep(for: .seconds(min(backoff + jitter, Double(Int32.max))))
+      attempt += 1
+    }
+  }
+
+  private static func run(
+    _ job: Job,
+    context: JobContext,
+    secrets: any SecretProvider,
+    sqlHandler: SQLHandler?,
+    runner: PolyglotRunner
+  ) async throws -> JobExecutionResult {
+    let spec = job.spec
+    guard spec.kind == .swift || spec.kind == .sql else {
+      return try await runner.run(spec, context: context, secrets: secrets)
+    }
+    // In-process handlers must cooperate with cancellation before their pool slot can be reused.
+    return try await withThrowingTaskGroup(of: JobExecutionResult.self) { group in
+      group.addTask {
+        if spec.kind == .swift {
+          guard let handler = job.handler else {
+            throw ArisooError.notFound("Swift handler for \(spec.id)")
+          }
+          return try await handler.run(context: context, secrets: secrets)
+        }
+        guard let sqlHandler else { throw ArisooError.notFound("SQL handler for \(spec.id)") }
+        return try await sqlHandler(spec, context, secrets)
+      }
+      group.addTask {
+        try await Task.sleep(for: .seconds(min(spec.timeoutSeconds, Double(Int32.max))))
+        throw ArisooError.timeout("In-process job exceeded its time limit")
+      }
+      defer { group.cancelAll() }
+      guard let result = try await group.next() else { throw CancellationError() }
+      return result
+    }
+  }
+
+  private func skipped(
+    _ spec: JobSpec, trigger: String, reason: String
+  ) async throws -> JobRunRecord {
+    let now = Date.now
+    let record = JobRunRecord(
+      runID: UUID().uuidString, jobID: spec.id, pool: spec.pool, trigger: trigger,
+      status: .skipped, startedAt: now, finishedAt: now, durationMs: 0, summary: reason
+    )
+    try await ledger.recordFinish(record)
+    return record
+  }
+
+  private func lockJob(_ id: String) throws -> Int32? {
+    let name = id.utf8.map { byte in
+      switch byte {
+      case 45, 46, 48...57, 95, 97...122: String(UnicodeScalar(byte))
+      default: String(format: "~%02X", byte)
+      }
+    }.joined()
+    let file = locksDir.appending(path: name + ".lock")
+    let fd = open(file.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+    guard fd >= 0 else { throw ArisooError.executionFailed("Could not open job lock") }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+      close(fd)
+      throw ArisooError.executionFailed("Invalid job lock file")
+    }
+    if flock(fd, LOCK_EX | LOCK_NB) == 0 { return fd }
+    let code = errno
+    close(fd)
+    if code == EWOULDBLOCK { return nil }
+    throw ArisooError.executionFailed("Could not acquire job lock (errno \(code))")
+  }
+}

@@ -1,8 +1,570 @@
+import ArisooCore
+import ArisooEngine
+import ArisooMCP
+import ArisooOrchestrator
+import ArisooPolyglot
+import ArisooSQL
+import ArisooWeb
 import Foundation
 
 @main
 struct ArisooCLI {
   static func main() async {
-    print("arisoo 0.1.0")
+    let args = Array(CommandLine.arguments.dropFirst())
+    guard let command = args.first else {
+      printUsage()
+      return
+    }
+    let rest = Array(args.dropFirst())
+    do {
+      switch command {
+      case "version", "--version", "-v":
+        print("arisoo 0.1.0")
+      case "help", "--help", "-h":
+        printUsage()
+      case "init":
+        try runInit(args: rest)
+      case "migrate-sqlmesh":
+        try runMigrateSQLMesh(args: rest)
+      case "sql":
+        try await runSQL(args: rest)
+      case "run":
+        try await runJobs(args: rest)
+      case "mcp":
+        try await runMCP(args: rest)
+      case "ui":
+        try await runUI(args: rest)
+      case "daemon":
+        try await runDaemon(args: rest)
+      case "maintenance":
+        try await runMaintenance(args: rest)
+      case "tenant":
+        try runTenant(args: rest)
+      case "doctor":
+        try await runDoctor(args: rest)
+      case "backup":
+        try await runBackup(args: rest)
+      default:
+        fputs("Unknown command '\(command)'. Run 'arisoo help'.\n", stderr)
+        exit(2)
+      }
+    } catch {
+      fputs("Error: \(error.localizedDescription)\n", stderr)
+      exit(1)
+    }
+  }
+
+  private static func printUsage() {
+    print("""
+      arisoo 0.1.0 — Native Swift 6.4 Data Lakehouse Engine
+
+      Usage:
+        arisoo init [dir]
+        arisoo run <job-id|--all> [--config path]
+        arisoo sql <plan|apply|audit|freshness|lineage|query> [--config path] [sql|model]
+        arisoo mcp [--stdio | --http host:port] [--config path] [--tenant id] [--mode readonly|author]
+        arisoo ui [--bind host:port] [--config path]
+        arisoo daemon [--config path]
+        arisoo maintenance [--delete-threshold 0.25] [--expire-days 2] [--config path]
+        arisoo backup [--dest dir] [--verify-hashes] [--config path]
+        arisoo tenant <list|verify|init> [--config path]
+        arisoo doctor [--config path]
+        arisoo migrate-sqlmesh --from <sqlmesh-dir> --to <output-dir>
+      """)
+  }
+
+  private static func flag(_ name: String, in args: [String]) -> String? {
+    guard let idx = args.firstIndex(of: name), idx + 1 < args.count else { return nil }
+    return args[idx + 1]
+  }
+
+  private static func hasFlag(_ name: String, in args: [String]) -> Bool {
+    args.contains(name)
+  }
+
+  private static func loadConfig(from args: [String]) throws -> ArisooConfig {
+    let path = flag("--config", in: args) ?? "arisoo.toml"
+    return try ArisooConfig.load(from: path)
+  }
+
+  private static func makeEngine(
+    config: ArisooConfig,
+    tenant: TenantScope = .shared,
+    readOnly: Bool = false,
+    sandbox: Bool = false,
+    poolSize: Int = 2,
+    includeFederation: Bool = true
+  ) throws -> ArisooEngine {
+    let secrets = config.makeSecretProvider()
+    var lake = config.lake
+    lake.dataPath = config.resolvedPath(lake.dataPath)
+    var attachStatements: [String] = []
+    var allowedPaths: [String] = [lake.dataPath]
+    if !lake.catalogDSN.hasPrefix("postgres:"), !lake.catalogDSN.hasPrefix("ducklake:postgres:") {
+      let rawPath =
+        lake.catalogDSN.hasPrefix("ducklake:")
+        ? String(lake.catalogDSN.dropFirst("ducklake:".count))
+        : lake.catalogDSN
+      let resolvedDSN = config.resolvedPath(rawPath)
+      lake.catalogDSN = "ducklake:\(resolvedDSN)"
+      allowedPaths.append(URL(fileURLWithPath: resolvedDSN).deletingLastPathComponent().path)
+    }
+
+    if case .tenant(let tenantID) = tenant {
+      guard let tenantCfg = config.tenants[tenantID] else {
+        throw ArisooError.tenantViolation("Unknown tenant '\(tenantID)'.")
+      }
+      var resolvedTenant = tenantCfg
+      let tenantDataPath = config.resolvedPath(tenantCfg.dataPath)
+      resolvedTenant = TenantConfig(
+        id: tenantCfg.id,
+        catalogAlias: tenantCfg.catalogAlias,
+        catalogDSN: tenantCfg.catalogDSN,
+        dataPath: tenantDataPath,
+        expectedMode: tenantCfg.expectedMode,
+        pgUser: tenantCfg.pgUser,
+        passwordSecret: tenantCfg.passwordSecret,
+        ownerUID: tenantCfg.ownerUID,
+        readOnlyForShared: tenantCfg.readOnlyForShared
+      )
+      try resolvedTenant.verifyDirectoryPermissions()
+      attachStatements += try DuckLakeManager.tenantAttachStatements(
+        shared: lake,
+        tenant: resolvedTenant,
+        secretProvider: secrets,
+        readOnly: readOnly
+      )
+      allowedPaths.append(tenantDataPath)
+    } else {
+      attachStatements += try DuckLakeManager.attachStatements(
+        for: lake,
+        secretProvider: secrets,
+        readOnly: readOnly
+      )
+    }
+
+    if includeFederation, !config.sources.isEmpty {
+      attachStatements += try DuckLakeManager.federationAttachStatements(
+        for: config.sources,
+        secretProvider: secrets
+      )
+    }
+
+    return try ArisooEngine(
+      config: EngineConfig(
+        threads: 2,
+        memoryLimit: "1GB",
+        poolSize: poolSize,
+        attachStatements: attachStatements,
+        sandboxExternalAccess: sandbox,
+        allowedPaths: allowedPaths
+      )
+    )
+  }
+
+  private static func runInit(args: [String]) throws {
+    let dir = args.first { !$0.hasPrefix("-") } ?? "."
+    let root = URL(fileURLWithPath: dir, isDirectory: true).standardizedFileURL
+    let fm = FileManager.default
+    for sub in ["models/raw", "models/mart", "audits", "data", ".arisoo"] {
+      try fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true)
+    }
+    let tomlPath = root.appendingPathComponent("arisoo.toml")
+    if !fm.fileExists(atPath: tomlPath.path) {
+      let toml = """
+        project_name = "\(root.lastPathComponent)"
+
+        [lake]
+        alias = "lake"
+        catalog_dsn = "./.arisoo/catalog.ducklake"
+        data_path = "./data"
+        inlining_row_limit = 2000
+        timezone = "UTC"
+        models_dir = "./models"
+        audits_dir = "./audits"
+        state_dir = "./.arisoo"
+
+        [pools]
+        fast = 4
+        io = 3
+        heavy = 1
+        backup = 1
+
+        [mcp]
+        host = "127.0.0.1"
+        port = 8781
+
+        [web]
+        host = "127.0.0.1"
+        port = 8780
+        """
+      try (toml + "\n").write(to: tomlPath, atomically: true, encoding: .utf8)
+    }
+    let sampleModel = root.appendingPathComponent("models/mart/hello_arisoo.sql")
+    if !fm.fileExists(atPath: sampleModel.path) {
+      try """
+        -- @model(
+        --   name: "mart.hello_arisoo",
+        --   kind: view,
+        --   scope: shared,
+        --   doc: "Smoke-test view verifying Arisoo and DuckDB version."
+        -- )
+        SELECT version() AS duckdb_version, current_timestamp AS checked_at
+        """.write(to: sampleModel, atomically: true, encoding: .utf8)
+    }
+    print("Initialized Arisoo lakehouse at \(root.path)")
+    print("Next steps:")
+    print("  cd \(root.path)")
+    print("  arisoo sql apply")
+    print("  arisoo ui")
+    print("  arisoo mcp --stdio")
+  }
+
+  private static func runMigrateSQLMesh(args: [String]) throws {
+    guard let fromDir = flag("--from", in: args), let toDir = flag("--to", in: args) else {
+      throw ArisooError.invalidConfig("Usage: arisoo migrate-sqlmesh --from <dir> --to <dir>")
+    }
+    let report = try SQLMeshImporter.importDirectory(from: fromDir, to: toDir)
+    print(
+      "Migrated \(report.modelsImported) models and \(report.auditsImported) audits to \(report.outputDirectory)"
+    )
+  }
+
+  private static func runSQL(args: [String]) async throws {
+    guard let sub = args.first else {
+      throw ArisooError.invalidConfig("Usage: arisoo sql <plan|apply|audit|freshness|lineage|query>")
+    }
+    let rest = Array(args.dropFirst())
+    let config = try loadConfig(from: rest)
+    let models = try SQLModelParser.loadModels(from: config.resolvedPath(config.lake.modelsDirectory))
+    let audits = try SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))
+
+    switch sub {
+    case "plan":
+      let engine = try makeEngine(config: config, readOnly: true, poolSize: 1)
+      let lines = try await ModelRunner.plan(models: models, executor: engine)
+      for line in lines { print(line) }
+      await engine.close()
+    case "apply":
+      let engine = try makeEngine(config: config, readOnly: false, poolSize: 1)
+      let only = flag("--only", in: rest).map { $0.split(separator: ",").map(String.init) }
+      let outcomes = try await ModelRunner.apply(
+        models: models,
+        audits: audits,
+        executor: engine,
+        catalogPrefix: config.lake.alias,
+        startDS: flag("--start-ds", in: rest),
+        endDS: flag("--end-ds", in: rest),
+        onlyModels: only
+      )
+      var failedAudits = 0
+      for outcome in outcomes {
+        let auditFail = outcome.auditResults.filter { !$0.passed }.count
+        failedAudits += auditFail
+        let mark = auditFail == 0 ? "OK" : "AUDIT_FAIL(\(auditFail))"
+        print("\(outcome.status)\t\(mark)\t\(outcome.model)\t\(String(format: "%.1fms", outcome.elapsedMs))")
+      }
+      print("Applied \(outcomes.count) models, failed audits: \(failedAudits)")
+      await engine.close()
+      if failedAudits > 0 { exit(1) }
+    case "audit":
+      let engine = try makeEngine(config: config, readOnly: true, poolSize: 1)
+      var failed = 0
+      for audit in audits {
+        let sql = audit.sqlBody.replacingOccurrences(
+          of: "{{this_model}}",
+          with: audit.modelName ?? ""
+        )
+        let table = try await engine.query(sql, budget: QueryBudget(maxRows: 10, maxBytes: 8192, timeoutSeconds: 60))
+        if table.returnedRows == 0 {
+          print("PASS\t\(audit.name)")
+        } else {
+          failed += 1
+          print("FAIL\t\(audit.name)\trows=\(table.returnedRows)")
+        }
+      }
+      await engine.close()
+      if failed > 0 { exit(1) }
+    case "freshness":
+      let engine = try makeEngine(config: config, readOnly: true, poolSize: 1)
+      let statuses = try await FreshnessChecker.check(models: models, executor: engine)
+      for s in statuses {
+        print("\(s.isStale ? "STALE" : "FRESH")\t\(s.model)\t\(s.latestTimestamp ?? "n/a")")
+      }
+      await engine.close()
+    case "lineage":
+      guard let model = rest.first(where: { !$0.hasPrefix("-") && $0 != flag("--config", in: rest) }) else {
+        throw ArisooError.invalidConfig("Usage: arisoo sql lineage <model-name>")
+      }
+      let graph = try LineageGraph(models: models)
+      print(try JSONValue.from(graph.lineage(for: model, direction: .both)).jsonString(prettyPrinted: true))
+    case "query":
+      guard let sql = rest.first(where: { !$0.hasPrefix("-") && $0 != flag("--config", in: rest) }) else {
+        throw ArisooError.invalidConfig("Usage: arisoo sql query \"SELECT ...\"")
+      }
+      let engine = try makeEngine(config: config, readOnly: true, poolSize: 1)
+      let table = try await engine.query(sql, budget: QueryBudget.clampedMCP(maxRows: 200, maxBytes: 65_536))
+      print(try CompactFormatter.format(table, as: .tsv, maxBytes: 65_536))
+      await engine.close()
+    default:
+      throw ArisooError.invalidConfig("Unknown sql subcommand '\(sub)'.")
+    }
+  }
+
+  private static func runJobs(args: [String]) async throws {
+    guard let target = args.first(where: { !$0.hasPrefix("-") }) else {
+      throw ArisooError.invalidConfig("Usage: arisoo run <job-id|--all> [--config path]")
+    }
+    let config = try loadConfig(from: args)
+    let stateDir = config.resolvedPath(config.lake.stateDirectory)
+    try FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+    let scheduler = try makeScheduler(config: config)
+    if target == "--all" || hasFlag("--all", in: args) {
+      let runs = await scheduler.triggerAll()
+      for run in runs {
+        print("\(run.status.rawValue)\t\(run.jobID)\t\(String(format: "%.0fms", run.durationMs ?? 0))")
+      }
+      if runs.contains(where: { $0.status == .failed || $0.status == .timedOut }) { exit(1) }
+    } else {
+      let run = try await scheduler.trigger(jobID: target, trigger: "cli")
+      print("\(run.status.rawValue)\t\(run.jobID)\t\(run.summary ?? run.errorDetail ?? "")")
+      if run.status == .failed || run.status == .timedOut { exit(1) }
+    }
+  }
+
+  private static func runMCP(args: [String]) async throws {
+    let config = try loadConfig(from: args)
+    let rawTenant = flag("--tenant", in: args) ?? "shared"
+    let tenant = try TenantScope(raw: rawTenant)
+    let mode = MCPMode(rawValue: flag("--mode", in: args) ?? "readonly") ?? .readOnly
+    let isReadOnly = (mode == .readOnly)
+
+    let catalogAlias: String
+    var deniedPrefixes: [String] = []
+    if case .tenant(let id) = tenant {
+      guard let tenantCfg = config.tenants[id] else {
+        throw ArisooError.tenantViolation("Unknown tenant '\(id)'.")
+      }
+      catalogAlias = tenantCfg.catalogAlias
+      deniedPrefixes = config.tenants.values
+        .filter { $0.id != id }
+        .map { $0.catalogAlias }
+    } else {
+      catalogAlias = config.lake.alias
+    }
+
+    let engine = try makeEngine(
+      config: config,
+      tenant: tenant,
+      readOnly: isReadOnly,
+      sandbox: true,
+      poolSize: 2,
+      includeFederation: true
+    )
+    let backend = LiveMCPBackend(
+      config: config,
+      tenant: tenant,
+      executor: engine,
+      scheduler: nil,
+      catalogAlias: catalogAlias,
+      stateDir: config.lake.stateDirectory
+    )
+    let server = ArisooMCPServer(
+      backend: backend,
+      mode: mode,
+      deniedCatalogPrefixes: deniedPrefixes
+    )
+
+    if let httpBind = flag("--http", in: args) {
+      let parts = httpBind.split(separator: ":", maxSplits: 1).map(String.init)
+      let host = parts.count == 2 ? parts[0] : config.mcpHost
+      let port = parts.count == 2 ? (Int(parts[1]) ?? config.mcpPort) : config.mcpPort
+      try await server.runHTTP(host: host, port: port, bearerToken: ProcessInfo.processInfo.environment["ARISOO_MCP_TOKEN"])
+    } else {
+      try await server.runStdio()
+    }
+    await engine.close()
+  }
+
+  private static func runUI(args: [String]) async throws {
+    let config = try loadConfig(from: args)
+    var host = config.webHost
+    var port = UInt16(config.webPort)
+    if let bind = flag("--bind", in: args) {
+      let parts = bind.split(separator: ":", maxSplits: 1).map(String.init)
+      if parts.count == 2 {
+        host = parts[0]
+        port = UInt16(parts[1]) ?? port
+      }
+    }
+    let engine = try makeEngine(config: config, readOnly: true, sandbox: true, poolSize: 2)
+    let backend = LiveWebBackend(config: config, executor: engine, scheduler: nil)
+    let server = ArisooWebServer(backend: backend, bindAddress: host, port: port)
+    let bound = try server.start()
+    print("Arisoo UI listening on http://\(host):\(bound)")
+    try await Task.sleep(for: .seconds(365 * 86_400))
+  }
+
+  private static func runDaemon(args: [String]) async throws {
+    let config = try loadConfig(from: args)
+    let scheduler = try makeScheduler(config: config)
+    let uiEngine = try makeEngine(config: config, readOnly: true, sandbox: true, poolSize: 2)
+    let webBackend = LiveWebBackend(config: config, executor: uiEngine, scheduler: scheduler)
+    let webServer = ArisooWebServer(
+      backend: webBackend,
+      bindAddress: config.webHost,
+      port: UInt16(config.webPort)
+    )
+    let bound = try webServer.start()
+    await scheduler.start()
+    print("Arisoo daemon started (project=\(config.projectName), ui=http://\(config.webHost):\(bound))")
+    try await Task.sleep(for: .seconds(365 * 86_400))
+  }
+
+  private static func runMaintenance(args: [String]) async throws {
+    let config = try loadConfig(from: args)
+    let threshold = flag("--delete-threshold", in: args).flatMap(Double.init) ?? 0.25
+    let expireDays = flag("--expire-days", in: args).flatMap(Int.init) ?? 2
+    let engine = try makeEngine(config: config, readOnly: false, poolSize: 1, includeFederation: false)
+    let report = try await DuckLakeManager.runMaintenance(
+      engine: engine,
+      alias: config.lake.alias,
+      deleteThreshold: threshold,
+      expireDays: expireDays
+    )
+    print("Maintenance completed for '\(report.alias)': \(report.completedSteps.map(\.rawValue).joined(separator: ", "))")
+    await engine.close()
+  }
+
+  private static func runBackup(args: [String]) async throws {
+    let config = try loadConfig(from: args)
+    let destRoot = flag("--dest", in: args)
+      ?? config.lake.backupDirectory
+      ?? URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+      .appendingPathComponent("backups").path
+    let stamp = ISO8601DateFormatter().string(from: .now)
+      .replacingOccurrences(of: ":", with: "")
+      .replacingOccurrences(of: "-", with: "")
+    let dest = URL(fileURLWithPath: destRoot).appendingPathComponent(stamp)
+    try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+    let srcData = config.resolvedPath(config.lake.dataPath)
+    let dstData = dest.appendingPathComponent("data").path
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/rsync")
+    proc.arguments = ["-a", srcData + "/", dstData + "/"]
+    try proc.run()
+    proc.waitUntilExit()
+    guard proc.terminationStatus == 0 else {
+      throw ArisooError.executionFailed("rsync backup failed with exit code \(proc.terminationStatus).")
+    }
+    print("Backed up Parquet data to \(dstData)")
+  }
+
+  private static func runTenant(args: [String]) throws {
+    let sub = args.first ?? "list"
+    let config = try loadConfig(from: Array(args.dropFirst()))
+    switch sub {
+    case "list":
+      print("shared\t\(config.lake.alias)\t\(config.resolvedPath(config.lake.dataPath))")
+      for id in config.tenants.keys.sorted() {
+        let t = config.tenants[id]!
+        print("\(t.id)\t\(t.catalogAlias)\t\(config.resolvedPath(t.dataPath))")
+      }
+    case "verify":
+      var failures = 0
+      for id in config.tenants.keys.sorted() {
+        let t = config.tenants[id]!
+        let resolved = TenantConfig(
+          id: t.id,
+          catalogAlias: t.catalogAlias,
+          catalogDSN: t.catalogDSN,
+          dataPath: config.resolvedPath(t.dataPath),
+          expectedMode: t.expectedMode,
+          pgUser: t.pgUser,
+          passwordSecret: t.passwordSecret,
+          ownerUID: t.ownerUID,
+          readOnlyForShared: t.readOnlyForShared
+        )
+        do {
+          try resolved.verifyDirectoryPermissions()
+          print("OK\t\(id)\t\(resolved.dataPath)")
+        } catch {
+          failures += 1
+          print("FAIL\t\(id)\t\(error.localizedDescription)")
+        }
+      }
+      if failures > 0 { exit(1) }
+    case "init":
+      for id in config.tenants.keys.sorted() {
+        let t = config.tenants[id]!
+        let path = config.resolvedPath(t.dataPath)
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes(
+          [.posixPermissions: Int(t.expectedMode)],
+          ofItemAtPath: path
+        )
+        print("INIT\t\(id)\t\(path)\tmode=\(String(format: "%04o", t.expectedMode))")
+      }
+    default:
+      throw ArisooError.invalidConfig("Unknown tenant subcommand '\(sub)'.")
+    }
+  }
+
+  private static func runDoctor(args: [String]) async throws {
+    let config = try loadConfig(from: args)
+    print("project=\(config.projectName)")
+    print("available_memory_mb=\(MemoryHeadroom.availableMemoryMB())")
+    let engine = try makeEngine(config: config, readOnly: true, poolSize: 1, includeFederation: false)
+    let ver = try await engine.query("SELECT version()", budget: QueryBudget(maxRows: 1, maxBytes: 128, timeoutSeconds: 5))
+    print("duckdb_version=\(ver.rows.first?.first?.textRepresentation ?? "unknown")")
+    let models = try SQLModelParser.loadModels(from: config.resolvedPath(config.lake.modelsDirectory))
+    let audits = try SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))
+    print("models=\(models.count) audits=\(audits.count) jobs=\(config.jobs.count) tenants=\(config.tenants.count)")
+    await engine.close()
+  }
+
+  private static func makeScheduler(config: ArisooConfig) throws -> Scheduler {
+    let stateDir = config.resolvedPath(config.lake.stateDirectory)
+    let secrets = config.makeSecretProvider()
+    var poolConcurrency: [PoolName: Int] = [:]
+    for pool in PoolName.allCases {
+      poolConcurrency[pool] = config.concurrencyLimit(for: pool)
+    }
+    return try Scheduler(
+      jobs: config.jobs,
+      configDir: config.baseDirectory,
+      stateDir: stateDir,
+      secrets: secrets,
+      swiftJobs: [],
+      sqlHandler: { _, context, _ in
+        let start = ContinuousClock.now
+        let models = try SQLModelParser.loadModels(from: config.resolvedPath(config.lake.modelsDirectory))
+        let audits = try SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))
+        let engine = try makeEngine(config: config, readOnly: false, poolSize: 1)
+        defer { Task { await engine.close() } }
+        let outcomes = try await ModelRunner.apply(
+          models: models,
+          audits: audits,
+          executor: engine,
+          catalogPrefix: config.lake.alias
+        )
+        let failedAudits = outcomes.flatMap(\.auditResults).filter { !$0.passed }.count
+        let elapsed = start.duration(to: .now)
+        let ms = Double(elapsed.components.seconds) * 1000
+          + Double(elapsed.components.attoseconds) / 1e15
+        return JobExecutionResult(
+          ok: failedAudits == 0,
+          exitCode: failedAudits == 0 ? 0 : 1,
+          summary: "Applied \(outcomes.count) models (failed audits: \(failedAudits))",
+          errorDetail: failedAudits == 0 ? nil : "\(failedAudits) audit(s) failed",
+          outputBytes: 0,
+          rowsProcessed: outcomes.count,
+          stdoutTail: "",
+          stderrTail: "",
+          durationMs: ms
+        )
+      },
+      poolConcurrency: poolConcurrency
+    )
   }
 }

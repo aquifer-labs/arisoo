@@ -1,0 +1,496 @@
+import ArisooCore
+import Darwin
+import Dispatch
+import Foundation
+import os
+
+/// Serves the local Arisoo dashboard and REST API over HTTP/1.1.
+public final class ArisooWebServer: Sendable {
+  private struct Listener: Sendable {
+    let descriptor: Int32
+    let port: UInt16
+    let source: any DispatchSourceRead
+  }
+
+  private struct State: Sendable {
+    var listener: Listener?
+    var clients: Set<Int32> = []
+  }
+
+  private let backend: any ArisooWebBackend
+  private let bindAddress: String
+  private let requestedPort: UInt16
+  private let acceptQueue = DispatchQueue(label: "arisoo.web.accept", qos: .utility)
+  private let state = OSAllocatedUnfairLock(initialState: State())
+
+  /// Configures a server. Pass port zero to let the system choose an available port.
+  public init(
+    backend: any ArisooWebBackend,
+    bindAddress: String = "127.0.0.1",
+    port: UInt16 = 8780
+  ) {
+    self.backend = backend
+    self.bindAddress = bindAddress
+    self.requestedPort = port
+  }
+
+  deinit {
+    stop()
+  }
+
+  /// The actual listening port, or nil when the server is stopped.
+  public var boundPort: UInt16? {
+    state.withLock { $0.listener?.port }
+  }
+
+  /// Starts listening and calls `onBound` with the actual port. Throws if binding fails.
+  @discardableResult
+  public func start(onBound: ((UInt16) -> Void)? = nil) throws -> UInt16 {
+    let port = try state.withLock { state in
+      if let listener = state.listener { return listener.port }
+      let (descriptor, port) = try makeListener()
+      let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: acceptQueue)
+      source.setEventHandler { [weak self] in self?.acceptClient(on: descriptor) }
+      source.setCancelHandler { _ = Darwin.close(descriptor) }
+      state.listener = Listener(descriptor: descriptor, port: port, source: source)
+      source.activate()
+      return port
+    }
+    onBound?(port)
+    return port
+  }
+
+  /// Stops accepting requests and disconnects clients. Backend calls already in flight may finish.
+  public func stop() {
+    state.withLock { state in
+      guard let listener = state.listener else { return }
+      state.listener = nil
+      _ = Darwin.shutdown(listener.descriptor, SHUT_RDWR)
+      listener.source.cancel()
+      // The handlers still own their descriptors and close them after the last socket operation.
+      for client in state.clients { _ = Darwin.shutdown(client, SHUT_RDWR) }
+    }
+  }
+
+  private func makeListener() throws -> (Int32, UInt16) {
+    guard bindAddress == "127.0.0.1" || bindAddress == "::1" else {
+      throw ArisooError.securityViolation("Web UI must bind to 127.0.0.1 or ::1.")
+    }
+
+    let family = bindAddress == "::1" ? AF_INET6 : AF_INET
+    let descriptor = Darwin.socket(family, SOCK_STREAM, 0)
+    guard descriptor >= 0 else { throw Self.socketError("socket") }
+    do {
+      guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0,
+        fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0
+      else { throw Self.socketError("fcntl") }
+
+      var reuse: Int32 = 1
+      guard setsockopt(
+        descriptor, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size)
+      ) == 0 else { throw Self.socketError("setsockopt") }
+
+      let port: UInt16
+      if family == AF_INET {
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(family)
+        address.sin_port = requestedPort.bigEndian
+        address.sin_addr = in_addr(s_addr: in_addr_t(INADDR_LOOPBACK).bigEndian)
+        try Self.bindSocket(descriptor, address: &address)
+        port = UInt16(bigEndian: address.sin_port)
+      } else {
+        var address = sockaddr_in6()
+        address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        address.sin6_family = sa_family_t(family)
+        address.sin6_port = requestedPort.bigEndian
+        address.sin6_addr = in6addr_loopback
+        try Self.bindSocket(descriptor, address: &address)
+        port = UInt16(bigEndian: address.sin6_port)
+      }
+      guard Darwin.listen(descriptor, 32) == 0 else { throw Self.socketError("listen") }
+      return (descriptor, port)
+    } catch {
+      _ = Darwin.close(descriptor)
+      throw error
+    }
+  }
+
+  private static func bindSocket<Address>(_ descriptor: Int32, address: inout Address) throws {
+    var size = socklen_t(MemoryLayout<Address>.size)
+    try withUnsafeMutablePointer(to: &address) { pointer in
+      try pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+        guard Darwin.bind(descriptor, socketAddress, size) == 0 else { throw socketError("bind") }
+        guard getsockname(descriptor, socketAddress, &size) == 0 else {
+          throw socketError("getsockname")
+        }
+      }
+    }
+  }
+
+  private static func socketError(_ operation: String) -> ArisooError {
+    let code = errno
+    return .executionFailed("\(operation): \(String(cString: strerror(code))) (errno \(code))")
+  }
+
+  private func acceptClient(on descriptor: Int32) {
+    let client: Int32? = state.withLock { state in
+      guard state.listener?.descriptor == descriptor else { return nil }
+      let client = Darwin.accept(descriptor, nil, nil)
+      guard client >= 0 else { return nil }
+      guard state.clients.count < 16 else {
+        _ = Darwin.close(client)
+        return nil
+      }
+      state.clients.insert(client)
+      return client
+    }
+    guard let client else { return }
+    Self.serveClient(client, using: backend) { [state] in
+      state.withLock { state in
+        state.clients.remove(client)
+        _ = Darwin.close(client)
+      }
+    }
+  }
+
+  // The caller owns the descriptor until the handler invokes close.
+  static func serveClient(
+    _ client: Int32,
+    using backend: any ArisooWebBackend,
+    close: @escaping @Sendable () -> Void
+  ) {
+    guard configureClient(client) else {
+      close()
+      return
+    }
+    // Socket I/O runs on a bounded GCD path instead of blocking a Swift concurrency thread.
+    let clientQueue = DispatchQueue.global(qos: .utility)
+    clientQueue.async {
+      do {
+        let request = try HTTPRequest.read(from: client)
+        Task {
+          let response = await request.response(using: backend)
+          clientQueue.async {
+            defer { close() }
+            response.write(to: client, headOnly: request.method == "HEAD")
+          }
+        }
+      } catch {
+        defer { close() }
+        (error as? HTTPFailure ?? .badRequest("Invalid HTTP request.")).response.write(to: client)
+      }
+    }
+  }
+
+  private static func configureClient(_ client: Int32) -> Bool {
+    var noSignal: Int32 = 1
+    var timeout = timeval(tv_sec: 5, tv_usec: 0)
+    let timeoutLength = socklen_t(MemoryLayout<timeval>.size)
+    return fcntl(client, F_SETFD, FD_CLOEXEC) == 0
+      && fcntl(client, F_SETFL, 0) == 0
+      && setsockopt(
+        client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)
+      ) == 0
+      && setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, timeoutLength) == 0
+      && setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, timeoutLength) == 0
+  }
+}
+
+private struct HTTPRequest {
+  let method: String
+  let target: String
+  let body: Data
+
+  static func read(from descriptor: Int32) throws -> HTTPRequest {
+    let maxHeaderBytes = 16 * 1024
+    let maxBodyBytes = 1024 * 1024
+    let delimiter = Data([13, 10, 13, 10])
+    let deadline = ContinuousClock.now + .seconds(5)
+    var buffer = [UInt8](repeating: 0, count: 8192)
+    var bytes = Data()
+
+    func receive(upTo limit: Int) throws {
+      while ContinuousClock.now < deadline {
+        let count = Darwin.recv(descriptor, &buffer, min(limit, buffer.count), 0)
+        if count > 0 {
+          bytes.append(contentsOf: buffer.prefix(count))
+          return
+        }
+        if count == 0 || errno != EINTR { break }
+      }
+      throw HTTPFailure.badRequest("Incomplete HTTP request.")
+    }
+
+    var headerEnd: Range<Int>?
+    while headerEnd == nil {
+      let searchStart = max(0, bytes.count - delimiter.count + 1)
+      guard bytes.count < maxHeaderBytes else {
+        throw HTTPFailure.badRequest("HTTP headers are too large.")
+      }
+      try receive(upTo: maxHeaderBytes - bytes.count)
+      headerEnd = bytes.range(of: delimiter, in: searchStart..<bytes.count)
+    }
+    guard let headerEnd,
+      let head = String(data: bytes[..<headerEnd.lowerBound], encoding: .utf8)
+    else { throw HTTPFailure.badRequest("Invalid HTTP headers.") }
+
+    let lines = head.components(separatedBy: "\r\n")
+    let requestLine = lines[0].split(separator: " ", omittingEmptySubsequences: false)
+    guard requestLine.count == 3, isToken(requestLine[0]),
+      requestLine[1].hasPrefix("/"), !requestLine[1].contains("#"),
+      requestLine[1].utf8.allSatisfy({ (33...126).contains($0) }),
+      requestLine[2] == "HTTP/1.1" || requestLine[2] == "HTTP/1.0"
+    else { throw HTTPFailure.badRequest("Invalid HTTP request line.") }
+
+    var headers: [String: String] = [:]
+    for line in lines.dropFirst() {
+      let parts = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+      guard parts.count == 2, isToken(parts[0]),
+        parts[1].utf8.allSatisfy({ $0 == 9 || ($0 >= 32 && $0 != 127) })
+      else { throw HTTPFailure.badRequest("Invalid HTTP header.") }
+      let name = parts[0].lowercased()
+      let value = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+      if let previous = headers[name] {
+        guard !["host", "content-length", "origin", "sec-fetch-site"].contains(name) else {
+          throw HTTPFailure.badRequest("Duplicate HTTP header.")
+        }
+        headers[name] = previous + "," + value
+      } else {
+        headers[name] = value
+      }
+    }
+
+    guard let host = headers["host"], !host.isEmpty else {
+      throw HTTPFailure.badRequest("A Host header is required.")
+    }
+    guard isLoopbackHost(host) else { throw HTTPFailure(403, "Host must be loopback.") }
+
+    let method = String(requestLine[0])
+    if method == "POST" {
+      let origin = headers["origin"]
+      guard origin == nil || origin?.lowercased() == "http://\(host.lowercased())",
+        headers["sec-fetch-site"] != "cross-site"
+      else { throw HTTPFailure(403, "Cross-origin POST requests are forbidden.") }
+    }
+
+    let length = headers["content-length"] ?? "0"
+    guard headers["transfer-encoding"] == nil, headers["expect"] == nil,
+      let length = decimal(length), length <= maxBodyBytes
+    else { throw HTTPFailure.badRequest("Invalid or unsupported HTTP body framing.") }
+
+    let bodyEnd = headerEnd.upperBound + length
+    while bytes.count < bodyEnd { try receive(upTo: bodyEnd - bytes.count) }
+    return HTTPRequest(
+      method: method, target: String(requestLine[1]), body: bytes[headerEnd.upperBound..<bodyEnd]
+    )
+  }
+
+  private static func isToken(_ text: Substring) -> Bool {
+    !text.isEmpty && text.utf8.allSatisfy {
+      (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0)
+        || "!#$%&'*+-.^`_|~".utf8.contains($0)
+    }
+  }
+
+  private static func decimal(_ text: String) -> Int? {
+    guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+    return Int(text)
+  }
+
+  private static func isLoopbackHost(_ host: String) -> Bool {
+    let host = host.lowercased()
+    let portStart = host.first == "["
+      ? host.firstIndex(of: "]").map { host.index(after: $0) }
+      : host.firstIndex(of: ":")
+    let end = portStart ?? host.endIndex
+    guard ["localhost", "127.0.0.1", "[::1]"].contains(String(host[..<end])) else { return false }
+    if end == host.endIndex { return true }
+    guard host[end] == ":", let port = decimal(String(host[host.index(after: end)...])) else {
+      return false
+    }
+    return (1...65535).contains(port)
+  }
+
+  func response(using backend: any ArisooWebBackend) async -> HTTPResponse {
+    do {
+      let parts = target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+      switch parts[0] {
+      case "/":
+        try require("GET")
+        return .html(EmbeddedUI.page(projectName: backend.projectName))
+      case "/api/health":
+        try require("GET")
+        return try await .json(backend.health())
+      case "/api/jobs":
+        try require("GET")
+        return try await .json(backend.listJobs())
+      case "/api/runs":
+        try require("GET")
+        let limits = URLComponents(string: target)?.queryItems?.filter { $0.name == "limit" } ?? []
+        let limit: Int
+        if let item = limits.first {
+          guard limits.count == 1, let value = item.value, let number = Self.decimal(value),
+            number > 0
+          else { throw HTTPFailure.badRequest("limit must be a positive integer.") }
+          limit = number
+        } else {
+          limit = 50
+        }
+        return try await .json(backend.recentRuns(limit: limit))
+      case "/api/models":
+        try require("GET")
+        return try await .json(backend.listModels())
+      case "/api/lineage":
+        try require("GET")
+        return try await .json(backend.lineageGraph())
+      case "/api/freshness":
+        try require("GET")
+        return try await .json(backend.freshness())
+      case "/api/tenants":
+        try require("GET")
+        return try await .json(backend.listTenants())
+      case "/api/sql":
+        try require("POST")
+        guard let query = try? JSONDecoder().decode(SQLRequest.self, from: body),
+          !query.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          (query.maxRows ?? 100) > 0
+        else { throw HTTPFailure.badRequest("Expected SQL and a positive max_rows.") }
+        let table = try await backend.runReadOnlySQL(query.sql, maxRows: query.maxRows ?? 100)
+        return try .json(SQLResult(table: table))
+      default:
+        let segments = parts[0].split(separator: "/", omittingEmptySubsequences: false)
+        guard segments.count == 5, segments[1] == "api", segments[2] == "jobs",
+          segments[4] == "trigger"
+        else { throw HTTPFailure(404, "Route not found.") }
+        try require("POST")
+        guard let id = segments[3].removingPercentEncoding, !id.isEmpty,
+          !id.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else { throw HTTPFailure.badRequest("Invalid job ID.") }
+        return try await .json(backend.triggerJob(id: id))
+      }
+    } catch let failure as HTTPFailure {
+      return failure.response
+    } catch let error as ArisooError {
+      switch error {
+      case .invalidData, .invalidSQL:
+        return HTTPFailure.badRequest(error.localizedDescription).response
+      case .securityViolation, .tenantViolation:
+        return HTTPFailure(403, error.localizedDescription).response
+      case .notFound:
+        return HTTPFailure(404, error.localizedDescription).response
+      default:
+        return HTTPFailure(500, "Backend request failed.").response
+      }
+    } catch {
+      return HTTPFailure(500, "Backend request failed.").response
+    }
+  }
+
+  private func require(_ allowed: String) throws {
+    guard method == allowed else { throw HTTPFailure(405, "Method not allowed.", allow: allowed) }
+  }
+}
+
+private struct SQLRequest: Decodable {
+  let sql: String
+  let maxRows: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case sql
+    case maxRows = "max_rows"
+  }
+}
+
+private struct SQLResult: Encodable {
+  let table: QueryTable
+
+  enum CodingKeys: String, CodingKey {
+    case columns, rows, truncated, returnedRows, elapsedMs, estimatedBytes
+  }
+
+  func encode(to encoder: any Encoder) throws {
+    var values = encoder.container(keyedBy: CodingKeys.self)
+    try values.encode(table.columns, forKey: .columns)
+    try values.encode(table.rows.map { $0.map(\.jsonValue) }, forKey: .rows)
+    try values.encode(table.truncated, forKey: .truncated)
+    try values.encode(table.returnedRows, forKey: .returnedRows)
+    try values.encode(table.elapsedMs, forKey: .elapsedMs)
+    try values.encode(table.estimatedBytes, forKey: .estimatedBytes)
+  }
+}
+
+private struct HTTPFailure: Error {
+  let status: Int
+  let message: String
+  let allow: String?
+
+  init(_ status: Int, _ message: String, allow: String? = nil) {
+    self.status = status
+    self.message = message
+    self.allow = allow
+  }
+
+  static func badRequest(_ message: String) -> HTTPFailure {
+    HTTPFailure(400, message)
+  }
+
+  var response: HTTPResponse {
+    let body = (try? JSONEncoder().encode(["error": message])) ?? Data(#"{"error":"Error"}"#.utf8)
+    return HTTPResponse(status: status, body: body, allow: allow)
+  }
+}
+
+private struct HTTPResponse {
+  var status = 200
+  var contentType = "application/json; charset=utf-8"
+  let body: Data
+  var allow: String?
+
+  static func json(_ value: some Encodable) throws -> HTTPResponse {
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    return HTTPResponse(body: try encoder.encode(value))
+  }
+
+  static func html(_ value: String) -> HTTPResponse {
+    HTTPResponse(contentType: "text/html; charset=utf-8", body: Data(value.utf8))
+  }
+
+  func write(to descriptor: Int32, headOnly: Bool = false) {
+    let reason = switch status {
+    case 200: "OK"
+    case 400: "Bad Request"
+    case 403: "Forbidden"
+    case 404: "Not Found"
+    case 405: "Method Not Allowed"
+    default: "Internal Server Error"
+    }
+    var head = "HTTP/1.1 \(status) \(reason)\r\n"
+    head += "Content-Type: \(contentType)\r\nContent-Length: \(body.count)\r\n"
+    head += "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+    if let allow { head += "Allow: \(allow)\r\n" }
+    if contentType.hasPrefix("text/html") {
+      head += "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; "
+      head += "style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
+      head += "frame-ancestors 'none'; form-action 'none'\r\n"
+    }
+    head += "\r\n"
+    let deadline = ContinuousClock.now + .seconds(5)
+
+    func send(_ bytes: Data) -> Bool {
+      bytes.withUnsafeBytes { buffer in
+        guard let base = buffer.baseAddress else { return true }
+        var sent = 0
+        while sent < buffer.count, ContinuousClock.now < deadline {
+          let count = Darwin.send(descriptor, base + sent, buffer.count - sent, 0)
+          if count > 0 { sent += count }
+          else if count == 0 || errno != EINTR { return false }
+        }
+        return sent == buffer.count
+      }
+    }
+
+    if send(Data(head.utf8)), !headOnly { _ = send(body) }
+  }
+}

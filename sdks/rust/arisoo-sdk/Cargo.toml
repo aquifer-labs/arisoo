@@ -1,0 +1,6 @@
+[package]
+name = "arisoo-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Standard-library helpers for the Arisoo worker protocol"

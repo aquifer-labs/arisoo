@@ -5,8 +5,8 @@ import PackageDescription
 let duckdbPrefix =
   ProcessInfo.processInfo.environment["ARISOO_DUCKDB_PREFIX"] ?? "/opt/homebrew/opt/duckdb"
 
-let duckdbCSettings: [CSetting] = [
-  .unsafeFlags(["-I\(duckdbPrefix)/include"])
+let duckdbSwiftSettings: [SwiftSetting] = [
+  .unsafeFlags(["-Xcc", "-I\(duckdbPrefix)/include"])
 ]
 
 let duckdbLinkerSettings: [LinkerSetting] = [
@@ -37,38 +37,29 @@ let package = Package(
     .target(
       name: "ArisooEngine",
       dependencies: ["CDuckDB", "ArisooCore"],
-      cSettings: duckdbCSettings,
+      swiftSettings: duckdbSwiftSettings,
       linkerSettings: duckdbLinkerSettings
     ),
     .target(
       name: "ArisooSQL",
-      dependencies: ["ArisooCore", "ArisooEngine"],
-      cSettings: duckdbCSettings,
-      linkerSettings: duckdbLinkerSettings
+      dependencies: ["ArisooCore", "ArisooEngine"]
     ),
     .target(
       name: "ArisooPolyglot",
-      dependencies: ["ArisooCore", "ArisooEngine"],
-      cSettings: duckdbCSettings,
-      linkerSettings: duckdbLinkerSettings
+      dependencies: ["ArisooCore", "ArisooEngine"]
     ),
     .target(
       name: "ArisooOrchestrator",
       dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooPolyglot"],
-      cSettings: duckdbCSettings,
-      linkerSettings: duckdbLinkerSettings + [.linkedLibrary("sqlite3")]
+      linkerSettings: [.linkedLibrary("sqlite3")]
     ),
     .target(
       name: "ArisooMCP",
-      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator"],
-      cSettings: duckdbCSettings,
-      linkerSettings: duckdbLinkerSettings
+      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator"]
     ),
     .target(
       name: "ArisooWeb",
-      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator"],
-      cSettings: duckdbCSettings,
-      linkerSettings: duckdbLinkerSettings
+      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator"]
     ),
     .executableTarget(
       name: "arisoo",
@@ -81,8 +72,7 @@ let package = Package(
         "ArisooMCP",
         "ArisooWeb",
       ],
-      cSettings: duckdbCSettings,
-      linkerSettings: duckdbLinkerSettings
+      swiftSettings: duckdbSwiftSettings
     ),
     .testTarget(
       name: "ArisooCoreTests",
@@ -91,32 +81,23 @@ let package = Package(
     .testTarget(
       name: "ArisooEngineTests",
       dependencies: ["ArisooEngine", "ArisooCore"],
-      cSettings: duckdbCSettings,
-      linkerSettings: duckdbLinkerSettings
+      swiftSettings: duckdbSwiftSettings
     ),
     .testTarget(
       name: "ArisooSQLTests",
-      dependencies: ["ArisooSQL", "ArisooEngine", "ArisooCore"],
-      cSettings: duckdbCSettings,
-      linkerSettings: duckdbLinkerSettings
+      dependencies: ["ArisooSQL", "ArisooEngine", "ArisooCore"]
     ),
     .testTarget(
       name: "ArisooOrchestratorTests",
-      dependencies: ["ArisooOrchestrator", "ArisooPolyglot", "ArisooCore", "ArisooEngine"],
-      cSettings: duckdbCSettings,
-      linkerSettings: duckdbLinkerSettings
+      dependencies: ["ArisooOrchestrator", "ArisooPolyglot", "ArisooCore", "ArisooEngine"]
     ),
     .testTarget(
       name: "ArisooMCPTests",
-      dependencies: ["ArisooMCP", "ArisooSQL", "ArisooOrchestrator", "ArisooEngine", "ArisooCore"],
-      cSettings: duckdbCSettings,
-      linkerSettings: duckdbLinkerSettings
+      dependencies: ["ArisooMCP", "ArisooSQL", "ArisooOrchestrator", "ArisooEngine", "ArisooCore"]
     ),
     .testTarget(
       name: "ArisooCLITests",
-      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooMCP", "ArisooWeb"],
-      cSettings: duckdbCSettings,
-      linkerSettings: duckdbLinkerSettings
+      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooMCP", "ArisooWeb"]
     ),
   ],
   swiftLanguageModes: [.v6]

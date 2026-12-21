@@ -1,0 +1,346 @@
+import ArisooCore
+@testable import ArisooWeb
+import Darwin
+import Dispatch
+import Foundation
+import Testing
+
+@Suite
+struct ArisooWebTests {
+  // Opt in only when the test environment forbids listening on loopback.
+  private static let useSocketPair = ProcessInfo.processInfo.environment[
+    "ARISOO_WEB_TEST_SOCKETPAIR"
+  ] == "1"
+
+  @Test
+  func embeddedPage() async throws {
+    let reply = try await request("/")
+    try #require(reply.status == 200)
+    #expect(reply.headers["content-type"] == "text/html; charset=utf-8")
+    #expect(reply.headers["content-security-policy"]?.contains("frame-ancestors 'none'") == true)
+    let html = String(decoding: reply.body, as: UTF8.self)
+    #expect(html.hasPrefix("<!doctype html>"))
+    #expect(html.contains("<h1>Arisoo &lt;local&gt; &amp; ops</h1>"))
+    for tab in ["Overview", "DAG", "Jobs", "SQL Explorer", "Tenants"] {
+      #expect(html.contains(">\(tab)</button>"))
+    }
+    #expect(html.contains("prefers-color-scheme"))
+    #expect(html.contains("<script>"))
+    #expect(!html.contains("<script "))
+    #expect(!html.contains("<link "))
+    #expect(!html.contains("innerHTML"))
+  }
+
+  struct ReadEndpoint: Sendable {
+    let path: String
+    let field: String?
+    let expected: JSONValue
+  }
+
+  @Test(arguments: [
+    ReadEndpoint(path: "health", field: "status", expected: .string("ok")),
+    ReadEndpoint(path: "jobs", field: "id", expected: .string("ops/host_metrics")),
+    ReadEndpoint(path: "runs", field: "runID", expected: .string("limit-50")),
+    ReadEndpoint(path: "runs?limit=7", field: "runID", expected: .string("limit-7")),
+    ReadEndpoint(path: "models", field: "name", expected: .string("ops.host_metrics")),
+    ReadEndpoint(path: "lineage", field: "nodes", expected: .array([.string("ops.host_metrics")])),
+    ReadEndpoint(path: "freshness", field: "isStale", expected: .bool(false)),
+    ReadEndpoint(path: "tenants", field: nil, expected: .string("primary")),
+  ])
+  func readEndpoints(_ endpoint: ReadEndpoint) async throws {
+    let reply = try await request("/api/" + endpoint.path)
+    let json = try reply.json()
+    let item = json.arrayValue?.first ?? json
+    let value = endpoint.field.map { item.objectValue?[$0] } ?? item
+    #expect(value == endpoint.expected)
+    if endpoint.path == "lineage" { #expect(item.objectValue?["edges"] == .array([])) }
+  }
+
+  @Test
+  func triggersEscapedJobID() async throws {
+    let reply = try await request(
+      "/api/jobs/ops%2Fhost_metrics/trigger",
+      method: "POST",
+      extraHeaders: "Origin: http://localhost\r\n"
+    )
+    let run = try reply.json().objectValue
+    #expect(run?["jobID"] == .string("ops/host_metrics"))
+    #expect(run?["status"] == .string("succeeded"))
+  }
+
+  @Test
+  func sqlReturnsCellsAndMetadata() async throws {
+    // The UTF-8 body spans multiple receives and its byte count differs from its character count.
+    let marker = String(repeating: "물", count: 6_000)
+    let body = #"{"sql":"SELECT 42 -- "# + marker + #"","max_rows":7}"#
+    let reply = try await request(
+      "/api/sql",
+      method: "POST",
+      extraHeaders: "Content-Type: application/json\r\n",
+      body: body
+    )
+    let table = try reply.json().objectValue
+    #expect(table?["columns"] == .array([
+      .object(["name": .string("value"), "type": .string("BIGINT")]),
+      .object(["name": .string("detail"), "type": .string("VARCHAR")]),
+    ]))
+    #expect(table?["rows"] == .array([.array([.integer(42), .null])]))
+    #expect(table?["returnedRows"] == .integer(1))
+    #expect(table?["truncated"] == .bool(false))
+    #expect(table?["elapsedMs"] == .number(1.25))
+  }
+
+  @Test(arguments: ["example.org", "localhost.example.org", "127.0.0.1:bad", "[::ffff:127.0.0.1]"])
+  func rejectsNonLoopbackHost(_ host: String) async throws {
+    let reply = try await request("/api/health", host: host)
+    #expect(reply.status == 403)
+    #expect(try reply.json(status: 403).objectValue?["error"]?.stringValue != nil)
+  }
+
+  @Test
+  func rejectsCrossOriginTrigger() async throws {
+    let reply = try await request(
+      "/api/jobs/ops%2Fhost_metrics/trigger",
+      method: "POST",
+      extraHeaders: "Origin: https://example.org\r\n"
+    )
+    #expect(reply.status == 403)
+  }
+
+  @Test
+  func returnsJSONErrors() async throws {
+    let missing = try await request("/api/missing")
+    #expect(try missing.json(status: 404).objectValue?["error"] != nil)
+    let wrongMethod = try await request("/api/sql")
+    #expect(try wrongMethod.json(status: 405).objectValue?["error"] != nil)
+    #expect(wrongMethod.headers["allow"] == "POST")
+    let badLimit = try await request("/api/runs?limit=-1")
+    #expect(try badLimit.json(status: 400).objectValue?["error"] != nil)
+    let invalidSQL = try await request("/api/sql", method: "POST", body: #"{"sql":""}"#)
+    #expect(try invalidSQL.json(status: 400).objectValue?["error"] != nil)
+    let forbiddenSQL = try await request("/api/sql", method: "POST", body: #"{"sql":"UPDATE x"}"#)
+    #expect(try forbiddenSQL.json(status: 403).objectValue?["error"] != nil)
+    let backendFailure = try await request("/api/runs?limit=13")
+    #expect(try backendFailure.json(status: 500).objectValue?["error"] != nil)
+  }
+
+  @Test(arguments: [
+    "Content-Length: 8\r\n\r\n{}",
+    "Content-Length: -1\r\n\r\n",
+    "Content-Length: 0\r\nContent-Length: 0\r\n\r\n",
+    "Transfer-Encoding: chunked\r\n\r\n",
+  ])
+  func rejectsInvalidBodyFraming(_ framing: String) async throws {
+    let reply = try await exchange("POST /api/sql HTTP/1.1\r\nHost: localhost\r\n" + framing)
+    #expect(try reply.json(status: 400).objectValue?["error"] != nil)
+  }
+
+  @Test(arguments: ["0.0.0.0", "::", "localhost", "127.0.0.2"])
+  func refusesNonLiteralLoopbackBind(_ address: String) {
+    let server = ArisooWebServer(backend: MockWebBackend(), bindAddress: address, port: 0)
+    let expected = ArisooError.securityViolation("Web UI must bind to 127.0.0.1 or ::1.")
+    #expect(throws: expected) { try server.start() }
+    #expect(server.boundPort == nil)
+  }
+
+  @Test(
+    .enabled(if: !useSocketPair, "This environment disallows TCP loopback binds."),
+    arguments: ["127.0.0.1", "::1"]
+  )
+  func bindsEphemeralPortAndStops(_ address: String) async throws {
+    let server = ArisooWebServer(backend: MockWebBackend(), bindAddress: address, port: 0)
+    defer { server.stop() }
+    var callbackPort: UInt16?
+    let port = try server.start { callbackPort = $0 }
+    #expect(port != 0)
+    #expect(server.boundPort == port)
+    #expect(callbackPort == port)
+
+    let host = address == "::1" ? "[::1]" : address
+    let url = try #require(URL(string: "http://\(host):\(port)/api/health"))
+    var request = URLRequest(url: url, timeoutInterval: 5)
+    request.cachePolicy = .reloadIgnoringLocalCacheData
+    let (body, response) = try await URLSession.shared.data(for: request)
+    #expect((response as? HTTPURLResponse)?.statusCode == 200)
+    #expect(try JSONValue.parse(data: body).objectValue?["status"] == .string("ok"))
+    server.stop()
+    #expect(server.boundPort == nil)
+  }
+
+  private func request(
+    _ path: String,
+    method: String = "GET",
+    host: String = "localhost",
+    extraHeaders: String = "",
+    body: String? = nil
+  ) async throws -> Reply {
+    var wire = "\(method) \(path) HTTP/1.1\r\nHost: \(host)\r\n" + extraHeaders
+    if let body { wire += "Content-Length: \(body.utf8.count)\r\n" }
+    return try await exchange(wire + "\r\n" + (body ?? ""))
+  }
+
+  private func exchange(_ wire: String) async throws -> Reply {
+    try await withCheckedThrowingContinuation { continuation in
+      DispatchQueue.global(qos: .utility).async {
+        continuation.resume(with: Result { try Self.roundTrip(wire) })
+      }
+    }
+  }
+
+  private static func roundTrip(_ wire: String) throws -> Reply {
+    let backend = MockWebBackend()
+    let server = ArisooWebServer(backend: backend, port: 0)
+    defer { server.stop() }
+    let descriptor: Int32
+    if useSocketPair {
+      var pair = [Int32](repeating: -1, count: 2)
+      try #require(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+      descriptor = pair[0]
+      let peer = pair[1]
+      ArisooWebServer.serveClient(peer, using: backend) { _ = Darwin.close(peer) }
+    } else {
+      descriptor = try connect(to: server.start())
+    }
+    defer { _ = Darwin.close(descriptor) }
+
+    var noSignal: Int32 = 1
+    let optionSize = socklen_t(MemoryLayout<Int32>.size)
+    try #require(setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, optionSize) == 0)
+    var timeout = timeval(tv_sec: 5, tv_usec: 0)
+    let timeoutLength = socklen_t(MemoryLayout<timeval>.size)
+    try #require(setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, timeoutLength) == 0)
+
+    try Data(wire.utf8).withUnsafeBytes { bytes in
+      let base = try #require(bytes.baseAddress)
+      var sent = 0
+      while sent < bytes.count {
+        let count = Darwin.send(descriptor, base + sent, bytes.count - sent, 0)
+        try #require(count > 0)
+        sent += count
+      }
+    }
+    _ = Darwin.shutdown(descriptor, SHUT_WR)
+    var response = Data()
+    var buffer = [UInt8](repeating: 0, count: 8192)
+    while true {
+      let count = Darwin.recv(descriptor, &buffer, buffer.count, 0)
+      try #require(count >= 0)
+      if count == 0 { break }
+      response.append(contentsOf: buffer.prefix(count))
+    }
+    return try Reply(response)
+  }
+
+  private static func connect(to port: UInt16) throws -> Int32 {
+    let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    try #require(descriptor >= 0)
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr = in_addr(s_addr: in_addr_t(INADDR_LOOPBACK).bigEndian)
+    address.sin_port = port.bigEndian
+    let result = withUnsafePointer(to: &address) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    if result != 0 { _ = Darwin.close(descriptor) }
+    try #require(result == 0)
+    return descriptor
+  }
+}
+
+private struct Reply: Sendable {
+  let status: Int
+  let headers: [String: String]
+  let body: Data
+
+  init(_ response: Data) throws {
+    let separator = try #require(response.range(of: Data("\r\n\r\n".utf8)))
+    let head = String(decoding: response[..<separator.lowerBound], as: UTF8.self)
+    let lines = head.components(separatedBy: "\r\n")
+    status = try #require(lines[0].split(separator: " ").dropFirst().first.flatMap { Int($0) })
+    var headers: [String: String] = [:]
+    for line in lines.dropFirst() {
+      let fields = line.split(separator: ":", maxSplits: 1)
+      try #require(fields.count == 2)
+      headers[fields[0].lowercased()] = fields[1].trimmingCharacters(in: .whitespaces)
+    }
+    self.headers = headers
+    body = response[separator.upperBound...]
+    #expect(headers["content-length"] == String(body.count))
+  }
+
+  func json(status expectedStatus: Int = 200) throws -> JSONValue {
+    try #require(status == expectedStatus)
+    #expect(headers["content-type"] == "application/json; charset=utf-8")
+    return try JSONValue.parse(data: body)
+  }
+}
+
+private struct MockWebBackend: ArisooWebBackend, QueryExecutor {
+  let projectName = "Arisoo <local> & ops"
+  var executor: any QueryExecutor { self }
+  private let job = JobSpec(id: "ops/host_metrics", kind: .swift, command: "collect")
+
+  func health() async -> JSONValue { .object(["status": .string("ok")]) }
+  func listJobs() async -> [JobSpec] { [job] }
+
+  func recentRuns(limit: Int) async throws -> [JobRunRecord] {
+    if limit == 13 { throw ArisooError.databaseError("Fixture failure.") }
+    return [run(id: "limit-\(limit)")]
+  }
+
+  func triggerJob(id: String) async throws -> JobRunRecord {
+    guard id == job.id else { throw ArisooError.notFound(id) }
+    return run(id: "triggered")
+  }
+
+  func listModels() async -> [ModelSpec] { [ModelSpec(name: "ops.host_metrics", kind: .view)] }
+
+  func lineageGraph() async -> JSONValue {
+    .object(["nodes": .array([.string("ops.host_metrics")]), "edges": .array([])])
+  }
+
+  func freshness() async throws -> [FreshnessStatus] {
+    [
+      FreshnessStatus(
+        model: "ops.host_metrics", latestTimestamp: "2026-12-21T19:00:00Z",
+        ageMinutes: 5, maxAgeMinutes: 30, isStale: false
+      )
+    ]
+  }
+
+  func listTenants() async -> [String] { ["primary", "secondary"] }
+
+  func runReadOnlySQL(_ sql: String, maxRows: Int) async throws -> QueryTable {
+    guard sql.hasPrefix("SELECT 42") else { throw ArisooError.securityViolation("Read-only.") }
+    guard maxRows == 7, sql.hasSuffix("물") else {
+      throw ArisooError.invalidData("Bad query input.")
+    }
+    return QueryTable(
+      columns: [
+        ColumnMeta(name: "value", type: "BIGINT"),
+        ColumnMeta(name: "detail", type: "VARCHAR"),
+      ],
+      rows: [[.int64(42), .null]],
+      truncated: false,
+      elapsedMs: 1.25
+    )
+  }
+
+  func query(_ sql: String, budget: QueryBudget) async throws -> QueryTable {
+    throw ArisooError.executionFailed("Use runReadOnlySQL for Web queries.")
+  }
+
+  func execute(_ sql: String, timeoutSeconds: Double) async throws {
+    throw ArisooError.securityViolation("Read-only.")
+  }
+
+  private func run(id: String) -> JobRunRecord {
+    JobRunRecord(
+      runID: id, jobID: job.id, pool: job.pool, trigger: "manual", status: .succeeded,
+      startedAt: Date(timeIntervalSince1970: 0)
+    )
+  }
+}

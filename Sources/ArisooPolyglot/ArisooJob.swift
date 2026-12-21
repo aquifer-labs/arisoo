@@ -1,0 +1,87 @@
+import ArisooCore
+import Foundation
+
+/// Input shared by native and external job handlers.
+public struct JobContext: Sendable, Codable {
+  public let jobID: String
+  public let runID: String
+  public let tenant: String?
+  public let configDir: String
+  public let params: [String: String]
+  public let args: [String]
+  public let timestampUTC: String
+  public let outputPath: String
+
+  public init(
+    jobID: String,
+    runID: String,
+    tenant: String? = nil,
+    configDir: String,
+    params: [String: String] = [:],
+    args: [String] = [],
+    timestampUTC: String = Date.now.ISO8601Format(),
+    outputPath: String
+  ) {
+    self.jobID = jobID
+    self.runID = runID
+    self.tenant = tenant
+    self.configDir = configDir
+    self.params = params
+    self.args = args
+    self.timestampUTC = timestampUTC
+    self.outputPath = outputPath
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case jobID = "job_id"
+    case runID = "run_id"
+    case tenant
+    case configDir = "config_dir"
+    case params
+    case args
+    case timestampUTC = "timestamp_utc"
+    case outputPath = "output_path"
+  }
+}
+
+/// Outcome and bounded diagnostics from a job attempt.
+public struct JobExecutionResult: Sendable, Codable {
+  public let ok: Bool
+  public let exitCode: Int32
+  public let summary: String?
+  public let errorDetail: String?
+  public let outputBytes: Int
+  public let rowsProcessed: Int?
+  public let stdoutTail: String
+  public let stderrTail: String
+  public let durationMs: Double
+
+  public init(
+    ok: Bool,
+    exitCode: Int32,
+    summary: String? = nil,
+    errorDetail: String? = nil,
+    outputBytes: Int = 0,
+    rowsProcessed: Int? = nil,
+    stdoutTail: String = "",
+    stderrTail: String = "",
+    durationMs: Double = 0
+  ) {
+    self.ok = ok
+    self.exitCode = exitCode
+    self.summary = summary
+    self.errorDetail = errorDetail
+    self.outputBytes = outputBytes
+    self.rowsProcessed = rowsProcessed
+    self.stdoutTail = stdoutTail
+    self.stderrTail = stderrTail
+    self.durationMs = durationMs
+  }
+}
+
+/// An in-process job registered with the scheduler.
+public protocol ArisooJob: Sendable {
+  var id: String { get }
+
+  func run(context: JobContext, secrets: any SecretProvider) async throws -> JobExecutionResult
+}
