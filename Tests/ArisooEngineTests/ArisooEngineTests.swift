@@ -186,6 +186,7 @@ struct ArisooEngineTests {
       ATTACH 'ducklake:a''b.ducklake' AS "local""lake" \
       (DATA_PATH 'data', DATA_INLINING_ROW_LIMIT 2000, READ_ONLY, AUTOMATIC_MIGRATION true)
       """,
+      "USE \"local\"\"lake\"",
       "SET TimeZone = 'UTC'",
     ])
 

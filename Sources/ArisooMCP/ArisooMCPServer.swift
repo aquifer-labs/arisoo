@@ -30,17 +30,20 @@ public struct ArisooMCPServer: Sendable {
   public static let maximumMessageBytes = 4 * 1024 * 1024
 
   public let mode: MCPMode
+  public let compatLegacyTools: Bool
   private let backend: any ArisooMCPBackend
   private let deniedCatalogPrefixes: [String]
 
   public init(
     backend: any ArisooMCPBackend,
     mode: MCPMode = .readOnly,
-    deniedCatalogPrefixes: [String] = []
+    deniedCatalogPrefixes: [String] = [],
+    compatLegacyTools: Bool = false
   ) {
     self.backend = backend
     self.mode = mode
     self.deniedCatalogPrefixes = deniedCatalogPrefixes
+    self.compatLegacyTools = compatLegacyTools
   }
 
   /// Handles a UTF-8 JSON-RPC frame, returning nil for notifications and client responses.
@@ -103,10 +106,24 @@ public struct ArisooMCPServer: Sendable {
     case "ping":
       result = .object([:])
     case "tools/list":
-      let tools = Tool.allCases.filter { mode == .author || !$0.requiresAuthor }
-      result = .object(["tools": .array(tools.map(\.definition))])
+      var defs = Tool.allCases.filter { mode == .author || !$0.requiresAuthor }.map(\.definition)
+      if compatLegacyTools {
+        defs.append(contentsOf: Self.legacyToolDefinitions)
+      }
+      result = .object(["tools": .array(defs)])
     case "tools/call":
-      guard let name = params["name"]?.stringValue, let tool = Tool(rawValue: name) else {
+      guard let name = params["name"]?.stringValue else {
+        return Self.rpcError(-32602, "Unknown tool.", id: id)
+      }
+      let resolved: (Tool, [String: JSONValue])?
+      if let tool = Tool(rawValue: name) {
+        resolved = (tool, params["arguments"]?.objectValue ?? [:])
+      } else if compatLegacyTools, let mapped = Self.mapLegacyCall(name, params["arguments"]?.objectValue ?? [:]) {
+        resolved = mapped
+      } else {
+        resolved = nil
+      }
+      guard let (tool, rawArgs) = resolved else {
         return Self.rpcError(-32602, "Unknown tool.", id: id)
       }
       if mode == .readOnly, tool.requiresAuthor {
@@ -116,7 +133,7 @@ public struct ArisooMCPServer: Sendable {
           if let value = params["arguments"], value.objectValue == nil {
             throw ArisooError.invalidData("Expected tool arguments object.")
           }
-          let arguments = Arguments(values: params["arguments"]?.objectValue ?? [:])
+          let arguments = Arguments(values: rawArgs)
           result = Self.content(try await call(tool, arguments))
         } catch {
           result = Self.content(error.localizedDescription, isError: true)
@@ -214,6 +231,71 @@ public struct ArisooMCPServer: Sendable {
     ]
     if isError { result["isError"] = .bool(true) }
     return .object(result)
+  }
+
+  private static let legacyToolDefinitions: [JSONValue] = [
+    .object([
+      "name": .string("execute_query"),
+      "description": .string("Legacy read-only alias for arisoo_query."),
+      "inputSchema": .object([
+        "type": .string("object"),
+        "properties": .object([
+          "sql": .object(["type": .string("string")]),
+          "max_rows": .object(["type": .string("integer")]),
+        ]),
+        "required": .array([.string("sql")]),
+      ]),
+    ]),
+    .object([
+      "name": .string("list_tables"),
+      "description": .string("Legacy alias for arisoo_catalog (tables only)."),
+      "inputSchema": .object([
+        "type": .string("object"),
+        "properties": .object(["schema": .object(["type": .string("string")])]),
+      ]),
+    ]),
+    .object([
+      "name": .string("list_columns"),
+      "description": .string("Legacy alias for arisoo_catalog (with columns)."),
+      "inputSchema": .object([
+        "type": .string("object"),
+        "properties": .object([
+          "schema": .object(["type": .string("string")]),
+          "table": .object(["type": .string("string")]),
+        ]),
+        "required": .array([.string("schema"), .string("table")]),
+      ]),
+    ]),
+  ]
+
+  private static func mapLegacyCall(
+    _ name: String,
+    _ args: [String: JSONValue]
+  ) -> (Tool, [String: JSONValue])? {
+    switch name {
+    case "execute_query":
+      var mapped: [String: JSONValue] = [:]
+      if let sql = args["sql"] { mapped["sql"] = sql }
+      if let maxRows = args["max_rows"] { mapped["max_rows"] = maxRows }
+      return (.query, mapped)
+    case "list_tables":
+      var mapped: [String: JSONValue] = [
+        "include_columns": .bool(false),
+        "include_freshness": .bool(false),
+      ]
+      if let schema = args["schema"] { mapped["schema"] = schema }
+      return (.catalog, mapped)
+    case "list_columns":
+      var mapped: [String: JSONValue] = [
+        "include_columns": .bool(true),
+        "include_freshness": .bool(false),
+      ]
+      if let schema = args["schema"] { mapped["schema"] = schema }
+      if let table = args["table"] { mapped["search"] = table }
+      return (.catalog, mapped)
+    default:
+      return nil
+    }
   }
 
   private static func rpcError(

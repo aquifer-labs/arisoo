@@ -36,6 +36,7 @@ arisoo mcp --stdio     # native Swift MCP server for AI agents
 
 - [docs/POSITIONING.md](docs/POSITIONING.md) — Why Arisoo outperforms dbt, SQLMesh, Airflow, and Dagster for AI-agent personal lakehouses.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module layout, DuckDB C API zero-copy engine, multi-tenancy, polyglot workers, and MCP security model.
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — Native bare-metal macOS (`launchd`), Apple `container`, and Docker / OrbStack deployment guide.
 
 ## Build From Source (macOS 15+, Swift 6.4, DuckDB)
 

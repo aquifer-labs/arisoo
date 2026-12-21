@@ -44,6 +44,8 @@ struct ArisooCLI {
         try await runDoctor(args: rest)
       case "backup":
         try await runBackup(args: rest)
+      case "deploy":
+        try runDeploy(args: rest)
       default:
         fputs("Unknown command '\(command)'. Run 'arisoo help'.\n", stderr)
         exit(2)
@@ -68,6 +70,7 @@ struct ArisooCLI {
         arisoo maintenance [--delete-threshold 0.25] [--expire-days 2] [--config path]
         arisoo backup [--dest dir] [--verify-hashes] [--config path]
         arisoo tenant <list|verify|init> [--config path]
+        arisoo deploy <status|generate> [--runtime native|apple-container|docker|orbstack] [--out dir] [--config path]
         arisoo doctor [--config path]
         arisoo migrate-sqlmesh --from <sqlmesh-dir> --to <output-dir>
       """)
@@ -372,7 +375,8 @@ struct ArisooCLI {
     let server = ArisooMCPServer(
       backend: backend,
       mode: mode,
-      deniedCatalogPrefixes: deniedPrefixes
+      deniedCatalogPrefixes: deniedPrefixes,
+      compatLegacyTools: hasFlag("--compat-ducklake-ro", in: args)
     )
 
     if let httpBind = flag("--http", in: args) {
@@ -507,6 +511,54 @@ struct ArisooCLI {
       }
     default:
       throw ArisooError.invalidConfig("Unknown tenant subcommand '\(sub)'.")
+    }
+  }
+
+  private static func runDeploy(args: [String]) throws {
+    let sub = args.first ?? "status"
+    switch sub {
+    case "status":
+      for status in DeployGenerator.detectRuntimes() {
+        let state = status.available ? "AVAILABLE" : "MISSING"
+        let rec = status.runtime.isRecommendedPrimary ? " [RECOMMENDED]" : ""
+        let ver = status.version.map { " (\($0))" } ?? ""
+        print("\(status.runtime.rawValue)\t\(state)\(rec)\(ver)")
+        for note in status.notes {
+          print("  - \(note)")
+        }
+      }
+    case "generate":
+      let configPath = flag("--config", in: args) ?? "arisoo.toml"
+      let config = try ArisooConfig.load(from: configPath)
+      let rawRuntime = flag("--runtime", in: args) ?? DeployRuntime.native.rawValue
+      guard let runtime = DeployRuntime(rawValue: rawRuntime) else {
+        throw ArisooError.invalidConfig(
+          "Unknown runtime '\(rawRuntime)'. Use: native, apple-container, docker, orbstack."
+        )
+      }
+      let outDir = flag("--out", in: args) ?? "./deploy/\(runtime.rawValue)"
+      let outURL = URL(fileURLWithPath: outDir, isDirectory: true)
+      try FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+      let artifacts = DeployGenerator.generate(
+        runtime: runtime,
+        config: config,
+        configPath: URL(fileURLWithPath: configPath).standardizedFileURL.path,
+        memoryLimit: flag("--memory", in: args) ?? "1g",
+        cpus: flag("--cpus", in: args).flatMap(Int.init) ?? 2
+      )
+      for artifact in artifacts {
+        let dest = outURL.appendingPathComponent(artifact.fileName)
+        try artifact.content.write(to: dest, atomically: true, encoding: .utf8)
+        if artifact.executable {
+          try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: dest.path
+          )
+        }
+        print("Wrote \(dest.path)")
+      }
+    default:
+      throw ArisooError.invalidConfig("Unknown deploy subcommand '\(sub)'. Use: status, generate.")
     }
   }
 
