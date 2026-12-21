@@ -297,10 +297,13 @@ public enum SQLMeshImporter {
 
   private static func unwrapped(_ tokens: ArraySlice<SQLToken>) throws -> ArraySlice<SQLToken> {
     guard !tokens.isEmpty else { return tokens }
-    guard tokens.first?.isSymbol("(") == true, tokens.last?.isSymbol(")") == true else {
-      throw ArisooError.invalidConfig("Expected a parenthesized SQLMesh property.")
+    if tokens.first?.isSymbol("(") == true, tokens.last?.isSymbol(")") == true {
+      return tokens.dropFirst().dropLast()
     }
-    return tokens.dropFirst().dropLast()
+    if tokens.count == 1 {
+      return tokens
+    }
+    throw ArisooError.invalidConfig("Expected a parenthesized SQLMesh property.")
   }
 
   private struct Header {
