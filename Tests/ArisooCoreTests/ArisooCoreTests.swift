@@ -27,9 +27,9 @@ struct ArisooCoreTests {
       data_path = "/tmp/alice"
       expected_mode = "0700"
 
-      [sources.immich_pg]
+      [sources.media_pg]
       kind = "postgres"
-      uri = "host=127.0.0.1 port=5432 dbname=immich"
+      uri = "host=127.0.0.1 port=5432 dbname=media"
       read_only = true
 
       [[jobs]]
@@ -51,7 +51,7 @@ struct ArisooCoreTests {
     #expect(config.concurrencyLimit(for: .heavy) == 1)
     #expect(config.tenants["alice"]?.catalogAlias == "lake_alice")
     #expect(config.tenants["alice"]?.expectedMode == 0o700)
-    #expect(config.sources.first?.name == "immich_pg")
+    #expect(config.sources.first?.name == "media_pg")
     #expect(config.jobs.count == 1)
     #expect(config.jobs[0].secretEnvMap["API_TOKEN"] == "u/admin/api_token")
     #expect(config.jobs[0].params["mode"] == "fast")
@@ -116,12 +116,28 @@ struct ArisooCoreTests {
       [web]
       host = "127.0.0.1"
       port = 8780
-      allowed_hosts = ["arisoo.home.bifrost-fun.com"]
+      allowed_hosts = ["arisoo.local.example"]
       allow_non_loopback = false
+
+      [[retention]]
+      table = "raw.events"
+      time_column = "day"
+      keep_days = 30
+
+      [[freshness]]
+      source = "raw.events"
+      timestamp_expr = "max(ts)"
+      job = "events/sync"
+      max_age_minutes = 60
       """
     let config = try ArisooConfig.parse(toml: toml)
     #expect(config.lake.engine == .iceberg)
-    #expect(config.webAllowedHosts == ["arisoo.home.bifrost-fun.com"])
+    #expect(config.webAllowedHosts == ["arisoo.local.example"])
+    #expect(config.retention == [RetentionPolicy(table: "raw.events", timeColumn: "day", keepDays: 30)])
+    #expect(config.freshnessSources == [
+      FreshnessSourceSpec(source: "raw.events", timestampExpr: "max(ts)", job: "events/sync", maxAgeMinutes: 60)
+    ])
+    #expect(ArisooVersion.current == "0.3.1")
     #expect(!config.webAllowNonLoopback)
     #expect(CatalogEngineKind.infer(from: "lake.ducklake") == .ducklake)
     #expect(CatalogEngineKind.infer(from: "local.duckdb") == .duckdb)

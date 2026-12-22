@@ -145,14 +145,21 @@ struct MaintenanceJob: ArisooJob {
   let id = "arisoo:maintenance"
   let makeEngine: @Sendable (Bool) throws -> ArisooEngine
   let alias: String
+  var retention: [RetentionPolicy] = []
 
   func run(context: JobContext, secrets: any SecretProvider) async throws -> JobExecutionResult {
     let start = ContinuousClock.now
     let threshold = context.params["delete_threshold"].flatMap(Double.init) ?? 0.25
     let expireDays = context.params["expire_days"].flatMap(Int.init) ?? 2
     let engine = try makeEngine(false)
+    let retentionResults: [RetentionResult]
     let report: MaintenanceReport
     do {
+      retentionResults = try await DuckLakeManager.applyRetention(
+        engine: engine,
+        alias: alias,
+        policies: retention
+      )
       report = try await DuckLakeManager.runMaintenance(
         engine: engine,
         alias: alias,
@@ -166,10 +173,15 @@ struct MaintenanceJob: ArisooJob {
     await engine.close()
     let elapsed = start.duration(to: .now).components
     let ms = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+    let totalDeleted = retentionResults.reduce(Int64(0)) { $0 + $1.deletedRows }
+    let retNote = retentionResults.isEmpty
+      ? ""
+      : " retention_deleted=\(totalDeleted)"
     return JobExecutionResult(
       ok: true,
       exitCode: 0,
-      summary: "maintenance(\(report.alias)): \(report.completedSteps.map(\.rawValue).joined(separator: ","))",
+      summary: "maintenance(\(report.alias)): \(report.completedSteps.map(\.rawValue).joined(separator: ","))\(retNote)",
+      rowsProcessed: totalDeleted > 0 ? Int(totalDeleted) : nil,
       durationMs: ms
     )
   }
@@ -251,80 +263,98 @@ struct CatalogVacuumJob: ArisooJob {
   }
 }
 
-/// Built-in Swift job: materializes `<alias>.ops.data_freshness` without creating a cross-domain SQL view hairball.
+/// Built-in Swift job: materializes `<alias>.ops.data_freshness` from declarative `[[freshness]]` config.
 struct DataFreshnessJob: ArisooJob {
   let id = "arisoo:data_freshness"
   let makeEngine: @Sendable (Bool) throws -> ArisooEngine
   let alias: String
-
-  private static let sources: [(source: String, expr: String)] = [
-    ("ops.host__metrics", "max(ts)"),
-    ("ops.job__runs", "max(ts)"),
-    ("ops.docker__containers", "max(ts)"),
-    ("ops.lan__hosts", "max(ts)"),
-    ("ops.plex__library", "max(ts)"),
-    ("ops.home__dns", "max(ts) AT TIME ZONE 'UTC'"),
-    ("ops.fleet__node_status", "max(ts)"),
-    ("raw.xray__access", "max(loaded_at)"),
-    ("raw.oura__documents", "max(_loaded_at)"),
-    ("raw.zenmoney__transactions", "max(_loaded_at)"),
-    ("raw.spotify__plays", "max(_loaded_at)"),
-    ("raw.budget__cells", "max(loaded_at)"),
-    ("mart.icloud__docs_scd2", "max(valid_from)"),
-    ("ops.home__clients", "max(ts)"),
-    ("ops.host__processes", "max(ts)"),
-    ("ops.vps__metrics", "max(ts)"),
-    ("ops.telemt__metrics", "max(ts)"),
-    ("ops.tailnet__devices", "max(ts)"),
-    ("raw.immich__health", "max(ts)"),
-    ("raw.immich__requests", "max(_loaded_at)"),
-    ("raw.steam__playtime", "max(taken_at)"),
-    ("raw.spotify__top", "max(_loaded_at)"),
-    ("raw.riot__matches", "max(_loaded_at)"),
-    ("raw.discord__voice_events", "max(_loaded_at)"),
-    ("raw.apple_health__metrics", "max(ts)"),
-    ("raw.fleet__survey", "max(surveyed_at)"),
-  ]
+  let sources: [FreshnessSourceSpec]
+  let expectationsTable: String?
 
   func run(context: JobContext, secrets: any SecretProvider) async throws -> JobExecutionResult {
+    guard !sources.isEmpty else {
+      return JobExecutionResult(
+        ok: true,
+        exitCode: 0,
+        summary: "data_freshness skipped: no [[freshness]] sources configured",
+        rowsProcessed: 0,
+        durationMs: 0
+      )
+    }
     let start = ContinuousClock.now
     let ident = ArisooEngine.sqlIdentifier(alias)
     let q = ArisooEngine.sqlSingleQuoted
     let target = "\(ident).ops.data_freshness"
-    let unionSQL = Self.sources.enumerated().map { idx, entry in
+    let unionSQL = sources.enumerated().map { idx, entry in
       let prefix = idx == 0 ? "SELECT" : "UNION ALL SELECT"
-      return "\(prefix) \(q(entry.source)) AS source, (SELECT \(entry.expr) FROM \(ident).\(entry.source)) AS last_data"
+      return "\(prefix) \(q(entry.source)) AS source, (SELECT \(entry.timestampExpr) FROM \(ident).\(entry.source)) AS last_data"
     }.joined(separator: "\n")
 
-    let createSQL = """
-      CREATE OR REPLACE TABLE \(target) AS
-      WITH src AS (
-      \(unionSQL)
-      ),
-      runs AS (
-          SELECT r.job, max(r.ts) AS last_ok
-          FROM \(ident).ops.job__runs r
-          WHERE r.status = 'ok'
-            AND r.ts > now() - INTERVAL 30 DAY
-            AND r.job IN (SELECT job FROM \(ident).ref.freshness_expectations)
-          GROUP BY r.job
-      ),
-      seen AS (
-          SELECT e.source, e.job, e.max_age_minutes, s.last_data,
-                 greatest(s.last_data, r.last_ok) AS last_seen
-          FROM \(ident).ref.freshness_expectations e
-          LEFT JOIN src s ON s.source = e.source
-          LEFT JOIN runs r ON r.job = e.job
-      )
-      SELECT source,
-             job,
-             last_seen,
-             last_data,
-             max_age_minutes,
-             round(epoch(now() - last_seen) / 60.0, 1)                         AS age_minutes,
-             coalesce(epoch(now() - last_seen) / 60.0 > max_age_minutes, TRUE) AS is_stale
-      FROM seen
-      """
+    let createSQL: String
+    if let expTable = expectationsTable?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !expTable.isEmpty
+    {
+      let expParts = expTable.split(separator: ".").map(String.init)
+      let qualifiedExp = expParts.map(ArisooEngine.sqlIdentifier).joined(separator: ".")
+      createSQL = """
+        CREATE OR REPLACE TABLE \(target) AS
+        WITH src AS (
+        \(unionSQL)
+        ),
+        runs AS (
+            SELECT r.job, max(r.ts) AS last_ok
+            FROM \(ident).ops.job__runs r
+            WHERE r.status = 'ok'
+              AND r.ts > now() - INTERVAL 30 DAY
+              AND r.job IN (SELECT job FROM \(ident).\(qualifiedExp))
+            GROUP BY r.job
+        ),
+        seen AS (
+            SELECT e.source, e.job, e.max_age_minutes, s.last_data,
+                   greatest(s.last_data, r.last_ok) AS last_seen
+            FROM \(ident).\(qualifiedExp) e
+            LEFT JOIN src s ON s.source = e.source
+            LEFT JOIN runs r ON r.job = e.job
+        )
+        SELECT source,
+               job,
+               last_seen,
+               last_data,
+               max_age_minutes,
+               round(epoch(now() - last_seen) / 60.0, 1)                         AS age_minutes,
+               coalesce(epoch(now() - last_seen) / 60.0 > max_age_minutes, TRUE) AS is_stale
+        FROM seen
+        """
+    } else {
+      let metaRows = sources.enumerated().map { idx, entry in
+        let prefix = idx == 0 ? "SELECT" : "UNION ALL SELECT"
+        let jobSQL = entry.job.map(q) ?? "NULL::VARCHAR"
+        let maxAgeSQL = entry.maxAgeMinutes.map(String.init) ?? "1440"
+        return "\(prefix) \(q(entry.source)) AS source, \(jobSQL) AS job, \(maxAgeSQL)::INT AS max_age_minutes"
+      }.joined(separator: "\n")
+      createSQL = """
+        CREATE OR REPLACE TABLE \(target) AS
+        WITH cfg AS (
+        \(metaRows)
+        ),
+        src AS (
+        \(unionSQL)
+        ),
+        seen AS (
+            SELECT c.source, c.job, c.max_age_minutes, s.last_data, s.last_data AS last_seen
+            FROM cfg c
+            LEFT JOIN src s ON s.source = c.source
+        )
+        SELECT source,
+               job,
+               last_seen,
+               last_data,
+               max_age_minutes,
+               round(epoch(now() - last_seen) / 60.0, 1)                         AS age_minutes,
+               coalesce(epoch(now() - last_seen) / 60.0 > max_age_minutes, TRUE) AS is_stale
+        FROM seen
+        """
+    }
 
     let engine = try makeEngine(false)
     let total: Int

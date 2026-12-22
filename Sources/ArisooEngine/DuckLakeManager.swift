@@ -1,5 +1,18 @@
 import ArisooCore
 
+/// Outcome of applying one declarative rolling retention policy.
+public struct RetentionResult: Sendable, Equatable {
+  public let table: String
+  public let keepDays: Int
+  public let deletedRows: Int64
+
+  public init(table: String, keepDays: Int, deletedRows: Int64) {
+    self.table = table
+    self.keepDays = keepDays
+    self.deletedRows = deletedRows
+  }
+}
+
 /// Operations completed by a DuckLake maintenance run.
 public struct MaintenanceReport: Sendable, Equatable {
   public enum Step: String, Sendable {
@@ -167,6 +180,65 @@ public struct DuckLakeManager: Sendable {
       ],
       usedDefaultDeleteThreshold: usedDefaultDeleteThreshold
     )
+  }
+
+  /// Applies declarative rolling retention policies safely before compaction.
+  public static func applyRetention(
+    engine: ArisooEngine,
+    alias: String,
+    policies: [RetentionPolicy]
+  ) async throws -> [RetentionResult] {
+    guard !policies.isEmpty else { return [] }
+    let catalogIdent = identifier(alias)
+    var results: [RetentionResult] = []
+    for policy in policies {
+      guard policy.keepDays >= 1 else {
+        throw ArisooError.invalidConfig(
+          "Retention keep_days must be >= 1 for '\(policy.table)'."
+        )
+      }
+      let tableParts = policy.table.split(separator: ".").map(String.init)
+      guard tableParts.count == 2,
+        tableParts.allSatisfy({ !$0.isEmpty })
+      else {
+        throw ArisooError.invalidConfig(
+          "Retention table '\(policy.table)' must be in 'schema.table' format."
+        )
+      }
+      let qualified = "\(catalogIdent).\(identifier(tableParts[0])).\(identifier(tableParts[1]))"
+      let timeCol = identifier(policy.timeColumn)
+      var predicate = "\(timeCol) < current_date - INTERVAL '\(policy.keepDays) DAYS'"
+      if let extra = policy.whereClause?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !extra.isEmpty
+      {
+        guard !extra.contains(";"), !extra.contains("--"), !extra.contains("/*") else {
+          throw ArisooError.invalidConfig(
+            "Retention where clause for '\(policy.table)' must not contain ';' or SQL comments."
+          )
+        }
+        predicate += " AND (\(extra))"
+      }
+      let countTable = try await engine.query(
+        "SELECT count(*)::BIGINT FROM \(qualified) WHERE \(predicate)",
+        budget: QueryBudget(maxRows: 1, maxBytes: 256, timeoutSeconds: 120)
+      )
+      let deletedCount: Int64
+      if case .int64(let n) = countTable.rows.first?.first {
+        deletedCount = n
+      } else {
+        deletedCount = 0
+      }
+      if deletedCount > 0 {
+        try await engine.execute(
+          "DELETE FROM \(qualified) WHERE \(predicate)",
+          timeoutSeconds: 300
+        )
+      }
+      results.append(
+        RetentionResult(table: policy.table, keepDays: policy.keepDays, deletedRows: deletedCount)
+      )
+    }
+    return results
   }
 
   /// Compares the active tables and their row counts and hashes at the requested snapshot.

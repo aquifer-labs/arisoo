@@ -52,13 +52,13 @@ struct ArisooWebTests {
     let client = pair[0]
     let peer = pair[1]
     ArisooWebServer.serveClient(
-      peer, using: backend, allowedHosts: ["arisoo.home.bifrost-fun.com"]
+      peer, using: backend, allowedHosts: ["arisoo.local.example"]
     ) { _ = Darwin.close(peer) }
     defer { _ = Darwin.close(client) }
     let body = #"{"sql":"$a = SELECT 1 AS x, 2 AS y; SELECT * WITHOUT (y) FROM $a"}"#
     let wire = "POST /api/sql/compile HTTP/1.1\r\n"
-      + "Host: arisoo.home.bifrost-fun.com\r\n"
-      + "Origin: https://arisoo.home.bifrost-fun.com\r\n"
+      + "Host: arisoo.local.example\r\n"
+      + "Origin: https://arisoo.local.example\r\n"
       + "Content-Type: application/json\r\n"
       + "Content-Length: \(body.utf8.count)\r\n\r\n"
       + body
@@ -91,7 +91,7 @@ struct ArisooWebTests {
     let catalog = try await request("/api/catalog")
     #expect(try catalog.json().objectValue?["schemas"] != nil)
     let system = try await request("/api/system")
-    #expect(try system.json().objectValue?["version"]?.stringValue == "0.2.0")
+    #expect(try system.json().objectValue?["version"]?.stringValue == ArisooVersion.current)
     let audits = try await request("/api/audits")
     #expect(try audits.json().arrayValue?.isEmpty == true)
     let plan = try await request("/api/models/plan", method: "POST")

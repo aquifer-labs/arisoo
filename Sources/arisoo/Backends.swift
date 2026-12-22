@@ -106,7 +106,9 @@ struct LiveMCPBackend: ArisooMCPBackend {
 
   func freshness(onlyStale: Bool, domain: String?) async throws -> [FreshnessStatus] {
     let models = loadModelsSafe()
-    var statuses = try await FreshnessChecker.check(models: models, executor: executor)
+    var statuses = try await checkFreshnessWithTableFallback(
+      models: models, config: config, executor: executor
+    )
     if let domain, !domain.isEmpty {
       let prefix = domain.lowercased() + "."
       statuses = statuses.filter { $0.model.lowercased().hasPrefix(prefix) }
@@ -229,7 +231,7 @@ struct LiveWebBackend: ArisooWebBackend {
     let models = loadModelsSafe()
     return .object([
       "status": .string("ok"),
-      "version": .string("0.3.0"),
+      "version": .string(ArisooVersion.current),
       "project": .string(config.projectName),
       "storage_engine": .string(config.lake.engine.rawValue),
       "catalog_alias": .string(config.lake.alias),
@@ -312,7 +314,9 @@ struct LiveWebBackend: ArisooWebBackend {
           passed: table.returnedRows == 0,
           failingRowCount: table.returnedRows,
           sampleRows: table.rows.map { $0.map(\.jsonValue) },
-          error: nil
+          error: nil,
+          dimension: audit.dimension,
+          severity: audit.severity
         ))
       } catch {
         outcomes.append(AuditOutcome(
@@ -320,7 +324,9 @@ struct LiveWebBackend: ArisooWebBackend {
           passed: false,
           failingRowCount: 0,
           sampleRows: [],
-          error: error.localizedDescription
+          error: error.localizedDescription,
+          dimension: audit.dimension,
+          severity: audit.severity
         ))
       }
     }
@@ -375,7 +381,9 @@ struct LiveWebBackend: ArisooWebBackend {
     }
     let stats = await loadDuckLakeStorageStats()
     let freshnessMap: [String: FreshnessStatus]
-    if let statuses = try? await FreshnessChecker.check(models: models, executor: executor) {
+    if let statuses = try? await checkFreshnessWithTableFallback(
+      models: models, config: config, executor: executor
+    ) {
       freshnessMap = Dictionary(
         statuses.map { ($0.model.lowercased(), $0) },
         uniquingKeysWith: { first, _ in first }
@@ -486,7 +494,9 @@ struct LiveWebBackend: ArisooWebBackend {
       uniquingKeysWith: { first, _ in first }
     )
     let freshnessMap: [String: FreshnessStatus]
-    if let statuses = try? await FreshnessChecker.check(models: models, executor: executor) {
+    if let statuses = try? await checkFreshnessWithTableFallback(
+      models: models, config: config, executor: executor
+    ) {
       freshnessMap = Dictionary(
         statuses.map { ($0.model.lowercased(), $0) },
         uniquingKeysWith: { first, _ in first }
@@ -721,7 +731,7 @@ struct LiveWebBackend: ArisooWebBackend {
       pools[pool.rawValue] = .integer(Int64(config.concurrencyLimit(for: pool)))
     }
     return .object([
-      "version": .string("0.3.0"),
+      "version": .string(ArisooVersion.current),
       "project": .string(config.projectName),
       "storageEngine": .string(config.lake.engine.rawValue),
       "catalogAlias": .string(config.lake.alias),
@@ -740,7 +750,9 @@ struct LiveWebBackend: ArisooWebBackend {
   }
 
   func freshness() async throws -> [FreshnessStatus] {
-    try await FreshnessChecker.check(models: loadModelsSafe(), executor: executor)
+    try await checkFreshnessWithTableFallback(
+      models: loadModelsSafe(), config: config, executor: executor
+    )
   }
 
   func listTenants() async -> [String] {
@@ -900,4 +912,29 @@ struct LiveWebBackend: ArisooWebBackend {
   private func loadAuditsSafe() -> [AuditSpec] {
     (try? SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))) ?? []
   }
+}
+
+/// Evaluates freshness from `<alias>.ops.data_freshness` when `[[freshness]]` is configured,
+/// falling back cleanly to model-level `FreshnessChecker` if the table is not populated yet.
+func checkFreshnessWithTableFallback(
+  models: [ModelSpec],
+  config: ArisooConfig,
+  executor: any QueryExecutor
+) async throws -> [FreshnessStatus] {
+  if !config.freshnessSources.isEmpty {
+    let alias = ArisooEngine.sqlIdentifier(config.lake.alias)
+    let expectationsQuery =
+      "SELECT source AS model, max_age_minutes, last_seen, age_minutes, is_stale FROM \(alias).ops.data_freshness"
+    if let statuses = try? await FreshnessChecker.check(
+      models: models,
+      executor: executor,
+      expectationsQuery: expectationsQuery,
+      catalogPrefix: config.lake.alias
+    ) {
+      return statuses
+    }
+  }
+  return try await FreshnessChecker.check(
+    models: models, executor: executor, catalogPrefix: config.lake.alias
+  )
 }

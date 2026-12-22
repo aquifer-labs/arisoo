@@ -27,10 +27,17 @@ arisoo mcp --stdio     # native Swift MCP server for AI agents
 | `arisoo ui [--bind 127.0.0.1:8780]` | Embedded local Web UI (DAG, runs, freshness SLAs, SQL explorer) |
 | `arisoo daemon [--config path]` | Combined scheduler + Web UI + optional HTTP MCP under `launchd` |
 | `arisoo backup [--verify-hashes] [--dest dir]` | Verified DuckLake backup comparing pinned-snapshot row hashes |
-| `arisoo maintenance [--delete-threshold 0.25] [--expire-days 2]` | Flush, compact, merge, expire snapshots, and clean orphan Parquet files |
-| `arisoo tenant <list\|verify\|init>` | Verify POSIX `0700` dirs, Postgres roles, and tenant isolation |
+| `arisoo maintenance [--delete-threshold 0.25] [--expire-days 2]` | Apply `[[retention]]`, flush, compact, merge, expire snapshots, and clean orphan Parquet files |
+| `arisoo tenant <list\|verify\|init\|bootstrap>` | Verify POSIX `0700` dirs, Postgres roles, tenant schemas, and isolation |
 | `arisoo doctor` | Check DuckDB/DuckLake versions, disk headroom, secrets, and freshness |
 | `arisoo migrate-sqlmesh --from dir --to dir` | Import SQLMesh models, seeds, incremental tables, and audits |
+
+## Highlights in `v0.3.1`
+
+- **Declarative retention (`[[retention]]`)** — Rolling `keep_days` pruning executed safely inside `arisoo:maintenance` before compaction.
+- **Config-driven freshness (`[[freshness]]`)** — Zero hardcoded tables; populates `ops.data_freshness`, `/api/freshness`, MCP `arisoo_freshness`, and Lineage badges.
+- **6-dimension DQ audits** — Optional `dimension` (`completeness`, `uniqueness`, `validity`, `accuracy`, `consistency`, `timeliness`) and `severity` (`error` | `warn`, where `warn` reports findings without blocking builds) on `@audit`.
+- **Visual Explain, Data Catalog & Medallion Lineage** — `POST /api/sql/explain` (`EXPLAIN [ANALYZE] (FORMAT JSON)`), DuckLake file/row/partition telemetry in `/api/catalog`, and Medallion DAG view.
 
 ## Architecture & Positioning
 

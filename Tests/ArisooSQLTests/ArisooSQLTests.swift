@@ -81,14 +81,14 @@ struct ArisooSQLTests {
     let view = try SQLMeshImporter.importModel("""
       -- The customer's comment before the declaration.
       MODEL (
-        name stg.oura__documents_latest,
+        name stg.sensors__documents_latest,
         kind VIEW,
         -- Keep the most recent document.
         description 'Latest update, including the ''first loaded'' timestamp.',
         grain (endpoint, id),
         audits (valid_document)
       ); -- Explain the view.
-      SELECT id, '@start_ds' AS literal FROM ducklake.raw.oura__documents
+      SELECT id, '@start_ds' AS literal FROM ducklake.raw.sensors__documents
       """)
     #expect(view.kind == .view)
     #expect(view.grain == ["endpoint", "id"])
@@ -134,7 +134,7 @@ struct ArisooSQLTests {
   @Test func importsSQLMeshIncrementalAndAudit() throws {
     let model = try SQLMeshImporter.importModel("""
       MODEL (
-        name mart.xray_daily_tags,
+        name mart.proxy_daily_tags,
         kind INCREMENTAL_BY_TIME_RANGE (
           time_column day,
           -- Reprocess delayed rows; @start_ds is documented here.
@@ -145,7 +145,7 @@ struct ArisooSQLTests {
         start '2026-07-26',
         grains (day, tag)
       );
-      SELECT day, tag FROM raw.xray
+      SELECT day, tag FROM raw.proxy
       WHERE day BETWEEN @start_ds AND @end_ds
       """)
     #expect(model.kind == .incremental)
@@ -494,7 +494,7 @@ struct ArisooSQLTests {
       if sql.hasPrefix("SELECT \"value\"") {
         return result([[.double(42.5)]], columns: ["value"])
       }
-      return result([[.string("freljord-studio"), .double(42.5)]], columns: ["host", "value"])
+      return result([[.string("studio-node"), .double(42.5)]], columns: ["host", "value"])
     }
     let session = try ArisooSession.builder.engine(executor).catalog("lake").build()
     let df = session.table("fin.tx")
@@ -515,7 +515,7 @@ struct ArisooSQLTests {
     #expect(excludedSQL == "SELECT * EXCLUDE (\"secret\") FROM \"lake\".\"raw\".\"events\"")
 
     let rows = try await session.table(MetricRow.self).collect(as: MetricRow.self)
-    #expect(rows == [MetricRow(host: "freljord-studio", value: 42.5)])
+    #expect(rows == [MetricRow(host: "studio-node", value: 42.5)])
 
     let matrix = try await session.table("ops.metrics").toFloatMatrix(columns: ["value"])
     #expect(matrix.rowCount == 1)
@@ -571,16 +571,52 @@ struct ArisooSQLTests {
     #expect(redactedCmds.contains(.execute("DROP VIEW IF EXISTS \"stg\".\"events\"")))
 
     // Scope isolation: shared and tenant graphs never cross-contaminate.
-    let foxModel = ModelSpec(
-      name: "marts.clue_days", kind: .view, scope: .tenant("alwayshappyfox"),
+    let partnerModel = ModelSpec(
+      name: "marts.partner_days", kind: .view, scope: .tenant("partner"),
       sqlBody: "SELECT 1 AS day")
     let sharedOnly = try await ModelRunner.apply(
-      models: [stg, fin, foxModel], audits: [], executor: RecordingExecutor(), onlyScope: .shared)
+      models: [stg, fin, partnerModel], audits: [], executor: RecordingExecutor(), onlyScope: .shared)
     #expect(sharedOnly.map(\.model) == ["stg.events", "fin.summary"])
-    let foxOnly = try await ModelRunner.apply(
-      models: [stg, fin, foxModel], audits: [], executor: RecordingExecutor(),
-      catalogPrefix: "lake_alwayshappyfox", onlyScope: .tenant("alwayshappyfox"))
-    #expect(foxOnly.map(\.model) == ["marts.clue_days"])
+    let partnerOnly = try await ModelRunner.apply(
+      models: [stg, fin, partnerModel], audits: [], executor: RecordingExecutor(),
+      catalogPrefix: "lake_partner", onlyScope: .tenant("partner"))
+    #expect(partnerOnly.map(\.model) == ["marts.partner_days"])
+  }
+
+  @Test func auditDimensionAndWarnSeverityDoNotFailApply() async throws {
+    let auditSQL = """
+      -- @audit(
+      --   name: "events.fresh_warn",
+      --   model: "stg.events",
+      --   dimension: "timeliness",
+      --   severity: "warn",
+      --   doc: "Warn when stale rows appear."
+      -- )
+      SELECT 1 AS id FROM {{this_model}}
+      """
+    let parsed = try SQLModelParser.parseAudit(auditSQL)
+    #expect(parsed.dimension == .timeliness)
+    #expect(parsed.severity == .warn)
+    let formatted = SQLModelParser.formatAuditFile(parsed)
+    let reparsed = try SQLModelParser.parseAudit(formatted)
+    #expect(reparsed.dimension == .timeliness)
+    #expect(reparsed.severity == .warn)
+
+    let model = ModelSpec(name: "stg.events", kind: .view, sqlBody: "SELECT 1 AS id")
+    let executor = RecordingExecutor(response: { sql, _ in
+      if sql.contains("__arisoo_failing_count") {
+        return result([[.int64(2), .int64(1)]], columns: ["__arisoo_failing_count", "id"])
+      }
+      return result()
+    })
+    let outcomes = try await ModelRunner.apply(
+      models: [model], audits: [parsed], executor: executor)
+    #expect(outcomes.count == 1)
+    #expect(outcomes[0].status == "succeeded")
+    #expect(outcomes[0].auditResults.first?.severity == .warn)
+    #expect(outcomes[0].auditResults.first?.dimension == .timeliness)
+    #expect(outcomes[0].auditResults.first?.isBlockingFailure == false)
+    #expect(outcomes[0].auditResults.first?.failingRowCount == 2)
   }
 }
 

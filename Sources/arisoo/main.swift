@@ -19,7 +19,7 @@ struct ArisooCLI {
     do {
       switch command {
       case "version", "--version", "-v":
-        print("arisoo 0.3.0")
+        print("arisoo \(ArisooVersion.current)")
       case "help", "--help", "-h":
         printUsage()
       case "init":
@@ -58,7 +58,7 @@ struct ArisooCLI {
 
   private static func printUsage() {
     print("""
-      arisoo 0.3.0 — Native Swift 6.4 Data Lakehouse Engine
+      arisoo \(ArisooVersion.current) — Native Swift 6.4 Data Lakehouse Engine
 
       Usage:
         arisoo init [dir]
@@ -777,8 +777,17 @@ struct ArisooCLI {
       try makeEngine(config: config, readOnly: readOnly, poolSize: 1, includeFederation: false)
     }
     let swiftJobs: [any ArisooJob] = [
-      MaintenanceJob(makeEngine: engineFactory, alias: config.lake.alias),
-      DataFreshnessJob(makeEngine: engineFactory, alias: config.lake.alias),
+      MaintenanceJob(
+        makeEngine: engineFactory,
+        alias: config.lake.alias,
+        retention: config.retention
+      ),
+      DataFreshnessJob(
+        makeEngine: engineFactory,
+        alias: config.lake.alias,
+        sources: config.freshnessSources,
+        expectationsTable: config.lake.freshnessExpectationsTable
+      ),
       CatalogVacuumJob(
         catalogDSN: config.lake.catalogDSN,
         passwordSecret: config.lake.passwordSecret,

@@ -336,6 +336,45 @@ struct ArisooEngineTests {
     ))
   }
 
+  @Test func applyRetentionDeletesExpiredRowsAndValidatesInput() async throws {
+    let dir = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let dbURL = dir.appending(path: "ret.duckdb")
+    let lake = LakeConfig(engine: .duckdb, alias: "lake", catalogDSN: dbURL.path, dataPath: dir.path)
+    let engine = try ArisooEngine(config: .init(
+      poolSize: 1,
+      attachStatements: DuckLakeManager.attachStatements(for: lake, secretProvider: nil)
+    ))
+    do {
+      try await engine.execute("CREATE SCHEMA lake.raw")
+      try await engine.execute("""
+        CREATE TABLE lake.raw.events AS
+        SELECT current_date - INTERVAL '45 DAYS' AS day, 1 AS id
+        UNION ALL
+        SELECT current_date - INTERVAL '5 DAYS' AS day, 2 AS id
+        """)
+      let results = try await DuckLakeManager.applyRetention(
+        engine: engine,
+        alias: "lake",
+        policies: [RetentionPolicy(table: "raw.events", timeColumn: "day", keepDays: 30)]
+      )
+      #expect(results == [RetentionResult(table: "raw.events", keepDays: 30, deletedRows: 1)])
+      let remaining = try await engine.query("SELECT count(*)::BIGINT FROM lake.raw.events")
+      #expect(remaining.rows.first == [.int64(1)])
+      await #expect(throws: ArisooError.self) {
+        _ = try await DuckLakeManager.applyRetention(
+          engine: engine,
+          alias: "lake",
+          policies: [RetentionPolicy(table: "raw.events", timeColumn: "day", keepDays: 30, whereClause: "1=1; DROP TABLE x")]
+        )
+      }
+      await engine.close()
+    } catch {
+      await engine.close()
+      throw error
+    }
+  }
+
   private func makeTemporaryDirectory() throws -> URL {
     let base = ProcessInfo.processInfo.environment["ARISOO_ENGINE_TEST_ROOT"]
       .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.temporaryDirectory

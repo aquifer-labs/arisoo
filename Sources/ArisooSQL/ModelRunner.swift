@@ -19,19 +19,27 @@ public struct AuditOutcome: Sendable, Codable, Equatable {
   public let failingRowCount: Int
   public let sampleRows: [[JSONValue]]
   public let error: String?
+  public let dimension: AuditDimension?
+  public let severity: AuditSeverity
+
+  public var isBlockingFailure: Bool { !passed && severity == .error }
 
   public init(
     audit: String,
     passed: Bool,
     failingRowCount: Int,
     sampleRows: [[JSONValue]],
-    error: String?
+    error: String?,
+    dimension: AuditDimension? = nil,
+    severity: AuditSeverity = .error
   ) {
     self.audit = audit
     self.passed = passed
     self.failingRowCount = failingRowCount
     self.sampleRows = sampleRows
     self.error = error
+    self.dimension = dimension
+    self.severity = severity
   }
 }
 
@@ -147,14 +155,23 @@ public enum ModelRunner {
         let sql = SQLSyntax.replacing(["{{this_model}}": model.target], in: body)
         results.append(try await evaluate(audit: audit, sql: sql, executor: executor))
       }
-      let failed = results.count { !$0.passed }
+      let blockingFailed = results.count { $0.isBlockingFailure }
+      let warnings = results.count { !$0.passed && $0.severity == .warn }
+      let detail: String?
+      if blockingFailed > 0 {
+        detail = "\(blockingFailed) audit(s) failed" + (warnings > 0 ? ", \(warnings) warning(s)." : ".")
+      } else if warnings > 0 {
+        detail = "\(warnings) audit warning(s)."
+      } else {
+        detail = nil
+      }
       let elapsed = started.duration(to: .now).components
       outcomes.append(ModelRunOutcome(
         model: model.spec.name,
         kind: model.spec.kind,
-        status: failed == 0 ? "succeeded" : "failed",
+        status: blockingFailed == 0 ? "succeeded" : "failed",
         elapsedMs: Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15,
-        detail: failed == 0 ? nil : "\(failed) audit(s) failed.",
+        detail: detail,
         auditResults: results
       ))
     }
@@ -458,7 +475,9 @@ public enum ModelRunner {
         passed: count == 0,
         failingRowCount: count,
         sampleRows: table.rows.map { $0.dropFirst().map(\.jsonValue) },
-        error: nil
+        error: nil,
+        dimension: audit.dimension,
+        severity: audit.severity
       )
     } catch is CancellationError {
       throw CancellationError()
@@ -466,7 +485,7 @@ public enum ModelRunner {
       try Task.checkCancellation()
       return AuditOutcome(
         audit: audit.name, passed: false, failingRowCount: 0, sampleRows: [],
-        error: error.localizedDescription)
+        error: error.localizedDescription, dimension: audit.dimension, severity: audit.severity)
     }
   }
 

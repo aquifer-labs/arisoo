@@ -95,6 +95,22 @@ public struct ModelSpec: Sendable, Codable, Equatable {
   }
 }
 
+/// Semantic data quality dimension aligned with standard DQ frameworks.
+public enum AuditDimension: String, Sendable, Codable, CaseIterable {
+  case completeness
+  case uniqueness
+  case validity
+  case accuracy
+  case consistency
+  case timeliness
+}
+
+/// Severity for a SQL data quality audit (`warn` surfaces findings without failing the run).
+public enum AuditSeverity: String, Sendable, Codable, CaseIterable {
+  case error
+  case warn
+}
+
 /// Parsed SQL data-quality audit. A passing audit returns zero rows.
 public struct AuditSpec: Sendable, Codable, Equatable {
   public let name: String
@@ -102,19 +118,25 @@ public struct AuditSpec: Sendable, Codable, Equatable {
   public let sourcePath: String
   public let sqlBody: String
   public let doc: String?
+  public let dimension: AuditDimension?
+  public let severity: AuditSeverity
 
   public init(
     name: String,
     modelName: String? = nil,
     sourcePath: String = "",
     sqlBody: String,
-    doc: String? = nil
+    doc: String? = nil,
+    dimension: AuditDimension? = nil,
+    severity: AuditSeverity = .error
   ) {
     self.name = name
     self.modelName = modelName
     self.sourcePath = sourcePath
     self.sqlBody = sqlBody
     self.doc = doc
+    self.dimension = dimension
+    self.severity = severity
   }
 }
 

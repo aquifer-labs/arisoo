@@ -42,12 +42,39 @@ public enum SQLModelParser {
   /// Parses one audit. A model association is optional for reusable audits.
   public static func parseAudit(_ text: String, sourcePath: String = "") throws -> AuditSpec {
     let (header, body) = try parseHeader("@audit", in: text, sourcePath: sourcePath)
+    let rawDim = try header.scalar("dimension")?.lowercased()
+    let dimension: AuditDimension?
+    if let rawDim, !rawDim.isEmpty {
+      guard let parsed = AuditDimension(rawValue: rawDim) else {
+        throw ArisooError.invalidConfig(
+          "Unknown audit dimension '\(rawDim)' in \(sourcePath). "
+            + "Use: completeness, uniqueness, validity, accuracy, consistency, timeliness."
+        )
+      }
+      dimension = parsed
+    } else {
+      dimension = nil
+    }
+    let rawSeverity = try header.scalar("severity")?.lowercased()
+    let severity: AuditSeverity
+    if let rawSeverity, !rawSeverity.isEmpty {
+      guard let parsed = AuditSeverity(rawValue: rawSeverity) else {
+        throw ArisooError.invalidConfig(
+          "Unknown audit severity '\(rawSeverity)' in \(sourcePath). Use: error, warn."
+        )
+      }
+      severity = parsed
+    } else {
+      severity = .error
+    }
     return try AuditSpec(
       name: header.required("name"),
       modelName: header.scalar("model"),
       sourcePath: sourcePath,
       sqlBody: body,
-      doc: header.scalar("doc")
+      doc: header.scalar("doc"),
+      dimension: dimension,
+      severity: severity
     )
   }
 
@@ -94,6 +121,10 @@ public enum SQLModelParser {
   public static func formatAuditFile(_ audit: AuditSpec) -> String {
     var fields = ["name: \(quoted(audit.name))"]
     append("model", audit.modelName, to: &fields)
+    append("dimension", audit.dimension?.rawValue, to: &fields)
+    if audit.severity != .error {
+      append("severity", audit.severity.rawValue, to: &fields)
+    }
     append("doc", audit.doc, to: &fields)
     return format("@audit", fields: fields, body: audit.sqlBody)
   }

@@ -114,7 +114,7 @@ public extension ArisooWebBackend {
   func listSources() async -> [FederationSource] { [] }
 
   func systemInfo() async throws -> JSONValue {
-    .object(["project": .string(projectName), "version": .string("0.2.0")])
+    .object(["project": .string(projectName), "version": .string(ArisooVersion.current)])
   }
 
   func compileSQL(_ sql: String, params: [String: String]) throws -> JSONValue {

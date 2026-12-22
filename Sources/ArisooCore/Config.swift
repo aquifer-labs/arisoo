@@ -1,5 +1,45 @@
 import Foundation
 
+/// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
+public enum ArisooVersion {
+  public static let current = "0.3.1"
+}
+
+/// Declarative rolling retention policy applied before DuckLake maintenance compaction.
+public struct RetentionPolicy: Sendable, Codable, Equatable {
+  public var table: String
+  public var timeColumn: String
+  public var keepDays: Int
+  public var whereClause: String?
+
+  public init(table: String, timeColumn: String, keepDays: Int, whereClause: String? = nil) {
+    self.table = table
+    self.timeColumn = timeColumn
+    self.keepDays = keepDays
+    self.whereClause = whereClause
+  }
+}
+
+/// Declarative freshness observation source for `arisoo:data_freshness`.
+public struct FreshnessSourceSpec: Sendable, Codable, Equatable {
+  public var source: String
+  public var timestampExpr: String
+  public var job: String?
+  public var maxAgeMinutes: Int?
+
+  public init(
+    source: String,
+    timestampExpr: String,
+    job: String? = nil,
+    maxAgeMinutes: Int? = nil
+  ) {
+    self.source = source
+    self.timestampExpr = timestampExpr
+    self.job = job
+    self.maxAgeMinutes = maxAgeMinutes
+  }
+}
+
 /// Pluggable external lakehouse catalog engine attached by DuckDB.
 public enum CatalogEngineKind: String, Sendable, Codable, CaseIterable {
   case ducklake
@@ -36,6 +76,7 @@ public struct LakeConfig: Sendable, Codable, Equatable {
   public var auditsDirectory: String
   public var stateDirectory: String
   public var backupDirectory: String?
+  public var freshnessExpectationsTable: String?
 
   public init(
     engine: CatalogEngineKind? = nil,
@@ -49,7 +90,8 @@ public struct LakeConfig: Sendable, Codable, Equatable {
     modelsDirectory: String = "./models",
     auditsDirectory: String = "./audits",
     stateDirectory: String = "./.arisoo",
-    backupDirectory: String? = nil
+    backupDirectory: String? = nil,
+    freshnessExpectationsTable: String? = nil
   ) {
     self.engine = engine ?? .infer(from: catalogDSN)
     self.alias = alias
@@ -63,6 +105,7 @@ public struct LakeConfig: Sendable, Codable, Equatable {
     self.auditsDirectory = auditsDirectory
     self.stateDirectory = stateDirectory
     self.backupDirectory = backupDirectory
+    self.freshnessExpectationsTable = freshnessExpectationsTable
   }
 }
 
@@ -74,6 +117,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public var sources: [FederationSource]
   public var poolLimits: [PoolName: Int]
   public var jobs: [JobSpec]
+  public var retention: [RetentionPolicy]
+  public var freshnessSources: [FreshnessSourceSpec]
   public var mcpHost: String
   public var mcpPort: Int
   public var webHost: String
@@ -93,6 +138,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     sources: [FederationSource] = [],
     poolLimits: [PoolName: Int] = [:],
     jobs: [JobSpec] = [],
+    retention: [RetentionPolicy] = [],
+    freshnessSources: [FreshnessSourceSpec] = [],
     mcpHost: String = "127.0.0.1",
     mcpPort: Int = 8781,
     webHost: String = "127.0.0.1",
@@ -111,6 +158,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     self.sources = sources
     self.poolLimits = poolLimits
     self.jobs = jobs
+    self.retention = retention
+    self.freshnessSources = freshnessSources
     self.mcpHost = mcpHost
     self.mcpPort = mcpPort
     self.webHost = webHost
@@ -195,7 +244,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
         modelsDirectory: lake["models_dir"]?.stringValue ?? "./models",
         auditsDirectory: lake["audits_dir"]?.stringValue ?? "./audits",
         stateDirectory: lake["state_dir"]?.stringValue ?? "./.arisoo",
-        backupDirectory: lake["backup_dir"]?.stringValue
+        backupDirectory: lake["backup_dir"]?.stringValue,
+        freshnessExpectationsTable: lake["freshness_expectations_table"]?.stringValue
       )
     }
 
@@ -327,6 +377,50 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
           tenant: rawJob["tenant"]?.stringValue,
           enabled: rawJob["enabled"]?.boolValue ?? true,
           minFreeMemoryMB: rawJob["min_free_memory_mb"]?.intValue
+        )
+      )
+    }
+
+    for rawRet in doc.arrays["retention"] ?? [] {
+      guard let table = rawRet["table"]?.stringValue,
+        let timeColumn = rawRet["time_column"]?.stringValue,
+        let keepDays = rawRet["keep_days"]?.intValue, keepDays >= 1
+      else {
+        throw ArisooError.invalidConfig(
+          "Each [[retention]] entry requires table, time_column, and keep_days >= 1."
+        )
+      }
+      config.retention.append(
+        RetentionPolicy(
+          table: table,
+          timeColumn: timeColumn,
+          keepDays: keepDays,
+          whereClause: rawRet["where"]?.stringValue
+        )
+      )
+    }
+
+    for rawFresh in doc.arrays["freshness"] ?? [] {
+      guard let source = rawFresh["source"]?.stringValue,
+        let expr = rawFresh["timestamp_expr"]?.stringValue,
+        !source.isEmpty, !expr.isEmpty
+      else {
+        throw ArisooError.invalidConfig(
+          "Each [[freshness]] entry requires source and timestamp_expr."
+        )
+      }
+      let maxAge = rawFresh["max_age_minutes"]?.intValue
+      if let maxAge, maxAge < 0 {
+        throw ArisooError.invalidConfig(
+          "Freshness max_age_minutes must be non-negative for '\(source)'."
+        )
+      }
+      config.freshnessSources.append(
+        FreshnessSourceSpec(
+          source: source,
+          timestampExpr: expr,
+          job: rawFresh["job"]?.stringValue,
+          maxAgeMinutes: maxAge
         )
       )
     }
