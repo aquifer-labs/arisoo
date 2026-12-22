@@ -31,6 +31,13 @@ struct ArisooWebTests {
     #expect(!html.contains("innerHTML"))
     #expect(html.contains("backdrop-filter"))
     #expect(html.contains("arisooFlow"))
+    #expect(html.contains("cmd-palette"))
+    #expect(html.contains("sidebar"))
+    #expect(html.contains("gantt"))
+    #expect(html.contains("log-viewer"))
+    #expect(html.contains("auto-refresh"))
+    #expect(html.contains("seg-bar"))
+    #expect(html.contains("data-badge"))
   }
 
   @Test
