@@ -138,6 +138,23 @@ public struct DAGTask: Sendable {
     )
   }
 
+  /// Defines an inline DuckDB / ArisooSQL (YQL) transformation task inside a Swift DAG.
+  public static func sqlQuery(
+    _ id: String,
+    sql: String,
+    pool: PoolName = .io,
+    timeoutSeconds: Double = 300
+  ) -> DAGTask {
+    DAGTask(
+      id: id,
+      kind: .sql,
+      pool: pool,
+      command: "sql_query",
+      timeoutSeconds: timeoutSeconds,
+      params: ["sql": sql]
+    )
+  }
+
   /// Defines a Python script task executed via `PolyglotRunner`.
   public static func python(
     _ id: String,
@@ -270,20 +287,66 @@ public struct DAGTask: Sendable {
 /// Declarative Swift DAG composed of Swift, SQL, Python, Rust, Java, or exec tasks.
 public struct ArisooDAG: Sendable {
   public let name: String
+  public let domain: String
+  public let description: String
+  public let owner: String
+  public let tags: [String]
   public let schedule: String?
   public let timezone: String
+  public let assetsIn: [String]
+  public let assetsOut: [String]
+  public let defaultParams: [String: String]
   public let tasks: [DAGTask]
 
   public init(
     _ name: String,
+    domain: String = "core",
+    description: String = "",
+    owner: String = "arisoo",
+    tags: [String] = [],
     schedule: String? = nil,
     timezone: String = "UTC",
+    assetsIn: [String] = [],
+    assetsOut: [String] = [],
+    defaultParams: [String: String] = [:],
     @DAGBuilder tasks: () -> [DAGTask]
   ) {
     self.name = name
+    self.domain = domain
+    self.description = description
+    self.owner = owner
+    self.tags = tags
     self.schedule = schedule
     self.timezone = timezone
+    self.assetsIn = assetsIn
+    self.assetsOut = assetsOut
+    self.defaultParams = defaultParams
     self.tasks = tasks()
+  }
+
+  /// Exports structured Airflow/Dagster-style metadata for UI and MCP inspection.
+  public func metadata() -> DAGMetadata {
+    DAGMetadata(
+      id: name,
+      domain: domain,
+      description: description,
+      owner: owner,
+      tags: tags,
+      schedule: schedule,
+      timezone: timezone,
+      assetsIn: assetsIn,
+      assetsOut: assetsOut,
+      tasks: tasks.map {
+        DAGTaskSummary(
+          id: $0.id,
+          kind: $0.kind,
+          pool: $0.pool,
+          dependsOn: $0.dependsOn,
+          schedule: $0.schedule,
+          enabled: $0.enabled
+        )
+      }
+    )
   }
 
   /// Checks for duplicate IDs and dependency cycles.

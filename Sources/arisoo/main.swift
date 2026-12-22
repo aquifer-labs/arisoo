@@ -19,7 +19,7 @@ struct ArisooCLI {
     do {
       switch command {
       case "version", "--version", "-v":
-        print("arisoo 0.2.0")
+        print("arisoo 0.3.0")
       case "help", "--help", "-h":
         printUsage()
       case "init":
@@ -58,7 +58,7 @@ struct ArisooCLI {
 
   private static func printUsage() {
     print("""
-      arisoo 0.2.0 — Native Swift 6.4 Data Lakehouse Engine
+      arisoo 0.3.0 — Native Swift 6.4 Data Lakehouse Engine
 
       Usage:
         arisoo init [dir]
@@ -747,12 +747,32 @@ struct ArisooCLI {
       stateDir: stateDir,
       secrets: secrets,
       swiftJobs: swiftJobs,
-      sqlHandler: { _, context, _ in
+      sqlHandler: { spec, context, _ in
         let start = ContinuousClock.now
-        let models = try SQLModelParser.loadModels(from: config.resolvedPath(config.lake.modelsDirectory))
-        let audits = try SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))
         let engine = try makeEngine(config: config, readOnly: false, poolSize: 1)
         defer { Task { await engine.close() } }
+        if spec.command == "sql_query", let rawSQL = context.params["sql"] ?? spec.params["sql"] {
+          let compiled = try ArisooSQLCompiler.compile(
+            rawSQL, params: context.params, catalogPrefix: config.lake.alias
+          )
+          let table = try await engine.query(
+            compiled.sql,
+            budget: QueryBudget(maxRows: 1000, maxBytes: 262_144, timeoutSeconds: spec.timeoutSeconds)
+          )
+          let elapsed = start.duration(to: .now)
+          let ms = Double(elapsed.components.seconds) * 1000
+            + Double(elapsed.components.attoseconds) / 1e15
+          return JobExecutionResult(
+            ok: true,
+            exitCode: 0,
+            summary: "sql_query ok (\(table.returnedRows) rows)",
+            outputBytes: table.estimatedBytes,
+            rowsProcessed: table.returnedRows,
+            durationMs: ms
+          )
+        }
+        let models = try SQLModelParser.loadModels(from: config.resolvedPath(config.lake.modelsDirectory))
+        let audits = try SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))
         let outcomes = try await ModelRunner.apply(
           models: models,
           audits: audits,

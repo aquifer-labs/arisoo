@@ -459,6 +459,71 @@ private struct HTTPRequest {
       case "/api/ops/vacuum":
         try require("POST")
         return try await .json(backend.runCatalogVacuum())
+      case "/api/dags":
+        try require("GET")
+        return try await .json(backend.listDAGs())
+      case "/api/xcom":
+        if method == "GET" {
+          let dagID = queryItems.first { $0.name == "dag" }?.value
+          let runID = queryItems.first { $0.name == "run" }?.value
+          let limit = queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 100
+          return try await .json(backend.listXCom(dagID: dagID, runID: runID, limit: max(1, min(limit, 500))))
+        }
+        try require("POST")
+        guard let req = try? JSONDecoder().decode(XComPushRequest.self, from: body),
+          !req.dagID.isEmpty, !req.taskID.isEmpty, !req.key.isEmpty
+        else { throw HTTPFailure.badRequest("Expected dagID, taskID, key, and value.") }
+        let entry = XComEntry(
+          dagID: req.dagID,
+          runID: req.runID ?? "manual",
+          taskID: req.taskID,
+          key: req.key,
+          value: req.value
+        )
+        try await backend.pushXCom(entry)
+        return try .json(entry)
+      case "/api/xcom/delete":
+        try require("POST")
+        guard let req = try? JSONDecoder().decode(XComDeleteRequest.self, from: body) else {
+          throw HTTPFailure.badRequest("Expected dagID, runID, taskID, and key.")
+        }
+        try await backend.deleteXCom(dagID: req.dagID, runID: req.runID, taskID: req.taskID, key: req.key)
+        return try .json(JSONValue.object(["ok": .bool(true)]))
+      case "/api/variables":
+        if method == "GET" {
+          return try await .json(backend.listVariables())
+        }
+        try require("POST")
+        guard let req = try? JSONDecoder().decode(VariableSetRequest.self, from: body),
+          !req.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw HTTPFailure.badRequest("Expected variable key and value.") }
+        try await backend.setVariable(key: req.key, value: req.value, description: req.description)
+        return try .json(JSONValue.object(["ok": .bool(true), "key": .string(req.key)]))
+      case "/api/variables/delete":
+        try require("POST")
+        guard let req = try? JSONDecoder().decode(KeyRequest.self, from: body), !req.key.isEmpty else {
+          throw HTTPFailure.badRequest("Expected key.")
+        }
+        try await backend.deleteVariable(key: req.key)
+        return try .json(JSONValue.object(["ok": .bool(true)]))
+      case "/api/secrets":
+        if method == "GET" {
+          return try await .json(backend.listSecrets())
+        }
+        try require("POST")
+        guard let req = try? JSONDecoder().decode(SecretSetRequest.self, from: body),
+          !req.name.isEmpty, !req.value.isEmpty
+        else { throw HTTPFailure.badRequest("Expected secret name and value.") }
+        let ns = req.namespace ?? "homelab/arisoo"
+        try await backend.setSecret(name: req.name, value: req.value, namespace: ns)
+        return try .json(JSONValue.object(["ok": .bool(true), "name": .string(req.name), "namespace": .string(ns)]))
+      case "/api/secrets/delete":
+        try require("POST")
+        guard let req = try? JSONDecoder().decode(SecretDeleteRequest.self, from: body), !req.name.isEmpty else {
+          throw HTTPFailure.badRequest("Expected secret name.")
+        }
+        try await backend.deleteSecret(name: req.name, namespace: req.namespace ?? "homelab/arisoo")
+        return try .json(JSONValue.object(["ok": .bool(true)]))
       default:
         let segments = path.split(separator: "/", omittingEmptySubsequences: false)
         guard segments.count == 5, segments[1] == "api", segments[2] == "jobs",
@@ -542,6 +607,42 @@ private struct ProposeModelRequest: Decodable {
 private struct MaintenanceRequest: Decodable {
   var deleteThreshold: Double? = nil
   var expireDays: Int? = nil
+}
+
+private struct XComPushRequest: Decodable {
+  let dagID: String
+  var runID: String? = nil
+  let taskID: String
+  let key: String
+  let value: JSONValue
+}
+
+private struct XComDeleteRequest: Decodable {
+  let dagID: String
+  let runID: String
+  let taskID: String
+  let key: String
+}
+
+private struct VariableSetRequest: Decodable {
+  let key: String
+  let value: String
+  var description: String? = nil
+}
+
+private struct KeyRequest: Decodable {
+  let key: String
+}
+
+private struct SecretSetRequest: Decodable {
+  let name: String
+  let value: String
+  var namespace: String? = nil
+}
+
+private struct SecretDeleteRequest: Decodable {
+  let name: String
+  var namespace: String? = nil
 }
 
 private struct SQLResult: Encodable {

@@ -376,6 +376,43 @@ struct ArisooOrchestratorTests {
     #expect(resumed.enabled)
   }
 
+  @Test func xcomVariablesAndInlineSQLDAG() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let ledger = try RunLedger(path: directory.appending(path: "runs.sqlite3").path)
+    try await ledger.setVariable(key: "tz", value: "Europe/Moscow", description: "Default TZ")
+    let vars = try await ledger.listVariables()
+    #expect(vars.count == 1)
+    #expect(vars.first?.key == "tz")
+    #expect(vars.first?.value == "Europe/Moscow")
+    #expect(try await ledger.deleteVariable(key: "tz") == 1)
+    #expect(try await ledger.listVariables().isEmpty)
+
+    let entry = XComEntry(dagID: "ops", runID: "r1", taskID: "t1", key: "rows", value: .integer(99))
+    try await ledger.pushXCom(entry)
+    let pulled = try await ledger.pullXCom(dagID: "ops", taskID: "t1", key: "rows")
+    #expect(pulled == .integer(99))
+    #expect(try await ledger.listXCom(dagID: "ops").count == 1)
+    #expect(try await ledger.deleteXCom(dagID: "ops", runID: "r1", taskID: "t1", key: "rows") == 1)
+
+    let dag = ArisooDAG("inline_sql", domain: "mart", description: "Inline YQL test") {
+      DAGTask.swift("produce") { ctx, _ in
+        try await ctx.pushXCom(key: "batch", value: .string("b1"))
+        let got = try await ctx.pullXCom(taskID: "produce", key: "batch")
+        return JobExecutionResult(ok: got == .string("b1"), exitCode: 0, summary: "xcom-ok")
+      }
+      DAGTask.sqlQuery("query_step", sql: "SELECT 1 AS ok").after("produce")
+    }
+    let scheduler = try Scheduler(configDir: directory.path, stateDir: directory.path)
+    try await scheduler.register(dag: dag)
+    let run = try await scheduler.trigger(jobID: "produce")
+    #expect(run.status == .succeeded)
+    #expect(run.summary == "xcom-ok")
+    let dags = await scheduler.listDAGs()
+    #expect(dags.first?.id == "inline_sql")
+    #expect(dags.first?.tasks.count == 2)
+  }
+
   private func nativeSpec(_ id: String, pool: PoolName, schedule: String? = nil) -> JobSpec {
     JobSpec(
       id: id, kind: .swift, schedule: schedule, pool: pool, command: id, timeoutSeconds: 10,

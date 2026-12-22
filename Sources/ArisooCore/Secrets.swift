@@ -84,24 +84,145 @@ public struct MacOSKeychainProvider: SecretProvider {
       if let keychainPath, let unlockItem = unlockPasswordSystemItem {
         unlockKeychainIfNeeded(path: keychainPath, systemItem: unlockItem)
       }
-      var args = ["find-generic-password", "-a", account, "-s", key, "-w"]
-      if let keychainPath {
-        args.append(keychainPath)
+      let candidates: [(account: String, service: String, decodeBase64: Bool)] = [
+        ("arisoo", "homelab/arisoo/\(key)", true),
+        (account, key, false),
+        ("windmill", "homelab/windmill/homelab/u/admin/\(key)", true),
+      ]
+      for candidate in candidates {
+        var args = ["find-generic-password", "-a", candidate.account, "-s", candidate.service, "-w"]
+        if let keychainPath {
+          args.append(keychainPath)
+        }
+        guard let raw = runSecurity(args: args) else { continue }
+        let trimmed = raw.trimmingCharacters(in: .newlines)
+        guard !trimmed.isEmpty else { continue }
+        if trimmed.hasPrefix("b64:"),
+          let decoded = Data(base64Encoded: String(trimmed.dropFirst(4))),
+          let string = String(data: decoded, encoding: .utf8)
+        {
+          return string
+        }
+        if candidate.decodeBase64,
+          let decoded = Data(base64Encoded: trimmed),
+          let string = String(data: decoded, encoding: .utf8),
+          !string.isEmpty
+        {
+          return string
+        }
+        return trimmed
       }
-      guard let raw = runSecurity(args: args) else { return nil }
-      let trimmed = raw.trimmingCharacters(in: .newlines)
-      guard !trimmed.isEmpty else { return nil }
-      // Keychain entries written by broker scripts may be base64-prefixed with "b64:".
-      if trimmed.hasPrefix("b64:"),
-        let decoded = Data(base64Encoded: String(trimmed.dropFirst(4))),
-        let string = String(data: decoded, encoding: .utf8)
-      {
-        return string
-      }
-      return trimmed
+      return nil
     #else
       return nil
     #endif
+  }
+
+  /// Lists secret metadata descriptors stored in the configured macOS Keychain.
+  /// Never returns secret values.
+  public func listSecretDescriptors() -> [SecretDescriptor] {
+    #if os(macOS)
+      var args = ["dump-keychain"]
+      if let keychainPath { args.append(keychainPath) }
+      guard let dump = runSecurity(args: args) else { return [] }
+      let prefixes: [(prefix: String, namespace: String, source: String)] = [
+        ("homelab/arisoo/", "homelab/arisoo", "keychain:arisoo"),
+        ("homelab/windmill/homelab/u/admin/", "homelab/windmill", "keychain:windmill"),
+      ]
+      var seen: [String: SecretDescriptor] = [:]
+      for rawLine in dump.split(whereSeparator: \.isNewline) {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        guard line.hasPrefix("\"svce\"<blob>=\""), line.hasSuffix("\"") else { continue }
+        let start = line.index(line.startIndex, offsetBy: "\"svce\"<blob>=\"".count)
+        let end = line.index(before: line.endIndex)
+        guard start < end else { continue }
+        let service = String(line[start..<end])
+        for match in prefixes where service.hasPrefix(match.prefix) {
+          let name = String(service.dropFirst(match.prefix.count))
+          guard !name.isEmpty else { continue }
+          if seen[name] == nil || match.namespace == "homelab/arisoo" {
+            seen[name] = SecretDescriptor(
+              name: name,
+              namespace: match.namespace,
+              source: match.source,
+              present: true
+            )
+          }
+        }
+      }
+      return seen.values.sorted {
+        if $0.namespace != $1.namespace { return $0.namespace < $1.namespace }
+        return $0.name < $1.name
+      }
+    #else
+      return []
+    #endif
+  }
+
+  /// Stores or rotates a secret in macOS Keychain over stdin so values never appear in argv.
+  public func setSecret(
+    named key: String,
+    value: String,
+    namespace: String = "homelab/arisoo"
+  ) throws {
+    try Self.validateKey(key)
+    try Self.validateNamespace(namespace)
+    #if os(macOS)
+      if let keychainPath, let unlockItem = unlockPasswordSystemItem {
+        unlockKeychainIfNeeded(path: keychainPath, systemItem: unlockItem)
+      }
+      let encoded = Data(value.utf8).base64EncodedString()
+      let service = "\(namespace)/\(key)"
+      let targetAccount = namespace == "homelab/arisoo" ? "arisoo" : account
+      var cmd = "add-generic-password -U -a \"\(targetAccount)\" -s \"\(service)\" -w \"\(encoded)\""
+      if let keychainPath {
+        let escapedPath = keychainPath.replacingOccurrences(of: "\"", with: "\\\"")
+        cmd += " \"\(escapedPath)\""
+      }
+      cmd += "\n"
+      guard runSecurityInteractive(command: cmd) else {
+        throw ArisooError.executionFailed("Failed to store secret '\(key)' in macOS Keychain.")
+      }
+    #else
+      throw ArisooError.executionFailed("macOS Keychain is unavailable on this platform.")
+    #endif
+  }
+
+  /// Deletes a secret entry from macOS Keychain.
+  public func deleteSecret(named key: String, namespace: String = "homelab/arisoo") throws {
+    try Self.validateKey(key)
+    try Self.validateNamespace(namespace)
+    #if os(macOS)
+      if let keychainPath, let unlockItem = unlockPasswordSystemItem {
+        unlockKeychainIfNeeded(path: keychainPath, systemItem: unlockItem)
+      }
+      let targetAccount = namespace == "homelab/arisoo" ? "arisoo" : (namespace == "homelab/windmill" ? "windmill" : account)
+      var args = ["delete-generic-password", "-a", targetAccount, "-s", "\(namespace)/\(key)"]
+      if let keychainPath { args.append(keychainPath) }
+      guard runSecurity(args: args) != nil else {
+        throw ArisooError.notFound("Secret '\(key)' in '\(namespace)'")
+      }
+    #else
+      throw ArisooError.executionFailed("macOS Keychain is unavailable on this platform.")
+    #endif
+  }
+
+  private static func validateKey(_ key: String) throws {
+    guard !key.isEmpty, key.count <= 128, !key.contains(".."),
+      key.utf8.allSatisfy({
+        (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+          || $0 == 95 || $0 == 45 || $0 == 46
+      })
+    else {
+      throw ArisooError.invalidConfig("Invalid secret name '\(key)'. Use letters, digits, _, -, or .")
+    }
+  }
+
+  private static func validateNamespace(_ namespace: String) throws {
+    let allowed = ["homelab/arisoo", "homelab/windmill"]
+    guard allowed.contains(namespace) else {
+      throw ArisooError.securityViolation("Secret namespace '\(namespace)' is not permitted.")
+    }
   }
 
   #if os(macOS)
@@ -115,7 +236,11 @@ public struct MacOSKeychainProvider: SecretProvider {
       // Pass unlock command over stdin so the password never appears in process argv.
       let escapedPath = path.replacingOccurrences(of: "\"", with: "\\\"")
       let escapedPass = password.replacingOccurrences(of: "\"", with: "\\\"")
-      let command = "unlock-keychain -p \"\(escapedPass)\" \"\(escapedPath)\"\n"
+      _ = runSecurityInteractive(command: "unlock-keychain -p \"\(escapedPass)\" \"\(escapedPath)\"\n")
+    }
+
+    @discardableResult
+    private func runSecurityInteractive(command: String) -> Bool {
       let process = Process()
       process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
       process.arguments = ["-i"]
@@ -130,8 +255,9 @@ public struct MacOSKeychainProvider: SecretProvider {
         }
         try? inputPipe.fileHandleForWriting.close()
         process.waitUntilExit()
+        return process.terminationStatus == 0
       } catch {
-        return
+        return false
       }
     }
 

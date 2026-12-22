@@ -35,6 +35,8 @@ public actor Scheduler {
   private let caps: [PoolName: Int]
   private let onRunFinished: (@Sendable (JobRunRecord, JobSpec) async -> Void)?
   private var jobs: [String: Job] = [:]
+  private var dagMetadata: [String: DAGMetadata] = [:]
+  private var taskToDAG: [String: String] = [:]
   private var runs: [String: Task<JobRunRecord, any Error>] = [:]
   private var slots: [PoolName: Int] = [:]
   private var waiting: [PoolName: [CheckedContinuation<Void, any Error>]] = [:]
@@ -157,7 +159,68 @@ public actor Scheduler {
     }
     for spec in built.specs {
       try register(spec, handler: handlerMap[spec.command] ?? handlerMap[spec.id])
+      taskToDAG[spec.id] = dag.name
     }
+    dagMetadata[dag.name] = dag.metadata()
+  }
+
+  /// Returns registered Swift DAGs plus namespace-grouped metadata for declarative TOML jobs.
+  public func listDAGs() -> [DAGMetadata] {
+    var result = dagMetadata
+    var ungrouped: [String: [JobSpec]] = [:]
+    for spec in jobs.values.map(\.spec) where taskToDAG[spec.id] == nil {
+      let domain = spec.id.split(separator: "/").first.map(String.init) ?? "core"
+      ungrouped[domain, default: []].append(spec)
+    }
+    for (domain, specs) in ungrouped where result[domain] == nil {
+      let sorted = specs.sorted { $0.id < $1.id }
+      result[domain] = DAGMetadata(
+        id: domain,
+        domain: domain,
+        description: "Grouped jobs under \(domain)/",
+        owner: "arisoo",
+        tags: [domain],
+        schedule: sorted.first?.schedule,
+        timezone: sorted.first?.timezone ?? "UTC",
+        tasks: sorted.map {
+          DAGTaskSummary(
+            id: $0.id,
+            kind: $0.kind,
+            pool: $0.pool,
+            dependsOn: $0.dependsOn,
+            schedule: $0.schedule,
+            enabled: $0.enabled
+          )
+        }
+      )
+    }
+    return result.values.sorted { $0.id < $1.id }
+  }
+
+  public func listXCom(dagID: String? = nil, runID: String? = nil, limit: Int = 100) async throws -> [XComEntry] {
+    try await ledger.listXCom(dagID: dagID, runID: runID, limit: limit)
+  }
+
+  public func pushXCom(_ entry: XComEntry) async throws {
+    try await ledger.pushXCom(entry)
+  }
+
+  @discardableResult
+  public func deleteXCom(dagID: String, runID: String, taskID: String, key: String) async throws -> Int {
+    try await ledger.deleteXCom(dagID: dagID, runID: runID, taskID: taskID, key: key)
+  }
+
+  public func listVariables() async throws -> [VariableRecord] {
+    try await ledger.listVariables()
+  }
+
+  public func setVariable(key: String, value: String, description: String? = nil) async throws {
+    try await ledger.setVariable(key: key, value: value, description: description)
+  }
+
+  @discardableResult
+  public func deleteVariable(key: String) async throws -> Int {
+    try await ledger.deleteVariable(key: key)
   }
 
   /// Enables or pauses a registered job at runtime and refreshes the schedule timer.
@@ -362,6 +425,8 @@ public actor Scheduler {
       let startedAt = Date.now
       let started = ContinuousClock.now
       let runID = UUID().uuidString
+      let dagID = taskToDAG[spec.id] ?? (spec.id.split(separator: "/").first.map(String.init) ?? spec.id)
+      let ledgerRef = ledger
       let context = JobContext(
         jobID: spec.id,
         runID: runID,
@@ -370,7 +435,15 @@ public actor Scheduler {
         params: mergedParams,
         args: spec.args,
         timestampUTC: startedAt.ISO8601Format(),
-        outputPath: outputsDir.appending(path: runID).path
+        outputPath: outputsDir.appending(path: runID).path,
+        xcomPush: { key, value in
+          try await ledgerRef.pushXCom(
+            XComEntry(dagID: dagID, runID: runID, taskID: spec.id, key: key, value: value)
+          )
+        },
+        xcomPull: { taskID, key in
+          try await ledgerRef.pullXCom(dagID: dagID, runID: nil, taskID: taskID, key: key)
+        }
       )
       try await ledger.recordStart(JobRunRecord(
         runID: runID, jobID: spec.id, pool: spec.pool, trigger: trigger,

@@ -38,6 +38,10 @@ struct ArisooWebTests {
     #expect(html.contains("auto-refresh"))
     #expect(html.contains("seg-bar"))
     #expect(html.contains("data-badge"))
+    #expect(html.contains("domain"))
+    #expect(html.contains("xcom"))
+    #expect(html.contains("secrets"))
+    #expect(html.contains("variables"))
   }
 
   @Test
@@ -104,6 +108,14 @@ struct ArisooWebTests {
       body: #"{"enabled":false}"#
     )
     #expect(toggle.status == 500)
+    let dags = try await request("/api/dags")
+    #expect(try dags.json().arrayValue?.isEmpty == true)
+    let xcom = try await request("/api/xcom")
+    #expect(try xcom.json().arrayValue?.isEmpty == true)
+    let vars = try await request("/api/variables")
+    #expect(try vars.json().arrayValue?.isEmpty == true)
+    let secrets = try await request("/api/secrets")
+    #expect(try secrets.json().arrayValue?.isEmpty == true)
   }
 
   struct ReadEndpoint: Sendable {

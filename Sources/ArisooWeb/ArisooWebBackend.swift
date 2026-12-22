@@ -39,6 +39,16 @@ public protocol ArisooWebBackend: Sendable {
   func compileSQL(_ sql: String, params: [String: String]) throws -> JSONValue
   func runMaintenance(deleteThreshold: Double, expireDays: Int) async throws -> JSONValue
   func runCatalogVacuum() async throws -> JSONValue
+  func listDAGs() async -> [DAGMetadata]
+  func listXCom(dagID: String?, runID: String?, limit: Int) async throws -> [XComEntry]
+  func pushXCom(_ entry: XComEntry) async throws
+  func deleteXCom(dagID: String, runID: String, taskID: String, key: String) async throws
+  func listVariables() async throws -> [VariableRecord]
+  func setVariable(key: String, value: String, description: String?) async throws
+  func deleteVariable(key: String) async throws
+  func listSecrets() async -> [SecretDescriptor]
+  func setSecret(name: String, value: String, namespace: String) async throws
+  func deleteSecret(name: String, namespace: String) async throws
 }
 
 public extension ArisooWebBackend {
@@ -105,5 +115,37 @@ public extension ArisooWebBackend {
 
   func runCatalogVacuum() async throws -> JSONValue {
     throw ArisooError.executionFailed("Catalog vacuum is not supported by this backend.")
+  }
+
+  func listDAGs() async -> [DAGMetadata] { [] }
+
+  func listXCom(dagID: String?, runID: String?, limit: Int) async throws -> [XComEntry] { [] }
+
+  func pushXCom(_ entry: XComEntry) async throws {
+    throw ArisooError.executionFailed("XCom storage is not supported by this backend.")
+  }
+
+  func deleteXCom(dagID: String, runID: String, taskID: String, key: String) async throws {
+    throw ArisooError.executionFailed("XCom storage is not supported by this backend.")
+  }
+
+  func listVariables() async throws -> [VariableRecord] { [] }
+
+  func setVariable(key: String, value: String, description: String?) async throws {
+    throw ArisooError.executionFailed("Variables storage is not supported by this backend.")
+  }
+
+  func deleteVariable(key: String) async throws {
+    throw ArisooError.executionFailed("Variables storage is not supported by this backend.")
+  }
+
+  func listSecrets() async -> [SecretDescriptor] { [] }
+
+  func setSecret(name: String, value: String, namespace: String) async throws {
+    throw ArisooError.executionFailed("Keychain secrets management is not supported by this backend.")
+  }
+
+  func deleteSecret(name: String, namespace: String) async throws {
+    throw ArisooError.executionFailed("Keychain secrets management is not supported by this backend.")
   }
 }

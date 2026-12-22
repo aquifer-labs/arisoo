@@ -229,7 +229,7 @@ struct LiveWebBackend: ArisooWebBackend {
     let models = loadModelsSafe()
     return .object([
       "status": .string("ok"),
-      "version": .string("0.2.0"),
+      "version": .string("0.3.0"),
       "project": .string(config.projectName),
       "storage_engine": .string(config.lake.engine.rawValue),
       "catalog_alias": .string(config.lake.alias),
@@ -476,7 +476,7 @@ struct LiveWebBackend: ArisooWebBackend {
       pools[pool.rawValue] = .integer(Int64(config.concurrencyLimit(for: pool)))
     }
     return .object([
-      "version": .string("0.2.0"),
+      "version": .string("0.3.0"),
       "project": .string(config.projectName),
       "storageEngine": .string(config.lake.engine.rawValue),
       "catalogAlias": .string(config.lake.alias),
@@ -547,6 +547,105 @@ struct LiveWebBackend: ArisooWebBackend {
       "summary": .string(result.summary ?? ""),
       "durationMs": .number(result.durationMs),
     ])
+  }
+
+  func listDAGs() async -> [DAGMetadata] {
+    if let scheduler {
+      return await scheduler.listDAGs()
+    }
+    var grouped: [String: [JobSpec]] = [:]
+    for spec in config.jobs {
+      let domain = spec.id.split(separator: "/").first.map(String.init) ?? "core"
+      grouped[domain, default: []].append(spec)
+    }
+    return grouped.keys.sorted().map { domain in
+      let specs = (grouped[domain] ?? []).sorted { $0.id < $1.id }
+      return DAGMetadata(
+        id: domain,
+        domain: domain,
+        description: "Grouped jobs under \(domain)/",
+        owner: "arisoo",
+        tags: [domain],
+        schedule: specs.first?.schedule,
+        timezone: specs.first?.timezone ?? config.lake.timezone,
+        tasks: specs.map {
+          DAGTaskSummary(
+            id: $0.id, kind: $0.kind, pool: $0.pool,
+            dependsOn: $0.dependsOn, schedule: $0.schedule, enabled: $0.enabled
+          )
+        }
+      )
+    }
+  }
+
+  func listXCom(dagID: String?, runID: String?, limit: Int) async throws -> [XComEntry] {
+    if let scheduler {
+      return try await scheduler.listXCom(dagID: dagID, runID: runID, limit: limit)
+    }
+    let ledger = try openLedger()
+    return try await ledger.listXCom(dagID: dagID, runID: runID, limit: limit)
+  }
+
+  func pushXCom(_ entry: XComEntry) async throws {
+    if let scheduler {
+      try await scheduler.pushXCom(entry)
+      return
+    }
+    let ledger = try openLedger()
+    try await ledger.pushXCom(entry)
+  }
+
+  func deleteXCom(dagID: String, runID: String, taskID: String, key: String) async throws {
+    if let scheduler {
+      try await scheduler.deleteXCom(dagID: dagID, runID: runID, taskID: taskID, key: key)
+      return
+    }
+    let ledger = try openLedger()
+    try await ledger.deleteXCom(dagID: dagID, runID: runID, taskID: taskID, key: key)
+  }
+
+  func listVariables() async throws -> [VariableRecord] {
+    if let scheduler {
+      return try await scheduler.listVariables()
+    }
+    let ledger = try openLedger()
+    return try await ledger.listVariables()
+  }
+
+  func setVariable(key: String, value: String, description: String?) async throws {
+    if let scheduler {
+      try await scheduler.setVariable(key: key, value: value, description: description)
+      return
+    }
+    let ledger = try openLedger()
+    try await ledger.setVariable(key: key, value: value, description: description)
+  }
+
+  func deleteVariable(key: String) async throws {
+    if let scheduler {
+      try await scheduler.deleteVariable(key: key)
+      return
+    }
+    let ledger = try openLedger()
+    try await ledger.deleteVariable(key: key)
+  }
+
+  func listSecrets() async -> [SecretDescriptor] {
+    config.makeKeychainProvider().listSecretDescriptors()
+  }
+
+  func setSecret(name: String, value: String, namespace: String) async throws {
+    try config.makeKeychainProvider().setSecret(named: name, value: value, namespace: namespace)
+  }
+
+  func deleteSecret(name: String, namespace: String) async throws {
+    try config.makeKeychainProvider().deleteSecret(named: name, namespace: namespace)
+  }
+
+  private func openLedger() throws -> RunLedger {
+    let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+      .appendingPathComponent("runs.sqlite3").path
+    return try RunLedger(path: ledgerPath)
   }
 
   private func loadModelsSafe() -> [ModelSpec] {

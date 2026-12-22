@@ -310,3 +310,128 @@ public struct FederationSource: Sendable, Codable, Equatable {
     self.dataPath = dataPath
   }
 }
+
+/// Small structured value passed between tasks inside a DAG run (Airflow XCom equivalent).
+public struct XComEntry: Sendable, Codable, Equatable {
+  public let dagID: String
+  public let runID: String
+  public let taskID: String
+  public let key: String
+  public let value: JSONValue
+  public let createdAt: Date
+
+  public init(
+    dagID: String,
+    runID: String,
+    taskID: String,
+    key: String,
+    value: JSONValue,
+    createdAt: Date = .now
+  ) {
+    self.dagID = dagID
+    self.runID = runID
+    self.taskID = taskID
+    self.key = key
+    self.value = value
+    self.createdAt = createdAt
+  }
+}
+
+/// Non-secret runtime configuration variable stored in the Arisoo ledger.
+public struct VariableRecord: Sendable, Codable, Equatable {
+  public let key: String
+  public let value: String
+  public let description: String?
+  public let updatedAt: Date
+
+  public init(
+    key: String,
+    value: String,
+    description: String? = nil,
+    updatedAt: Date = .now
+  ) {
+    self.key = key
+    self.value = value
+    self.description = description
+    self.updatedAt = updatedAt
+  }
+}
+
+/// Metadata descriptor for a secret stored in macOS Keychain. Never contains raw values.
+public struct SecretDescriptor: Sendable, Codable, Equatable {
+  public let name: String
+  public let namespace: String
+  public let source: String
+  public let present: Bool
+
+  public init(name: String, namespace: String, source: String, present: Bool = true) {
+    self.name = name
+    self.namespace = namespace
+    self.source = source
+    self.present = present
+  }
+}
+
+/// Lightweight task descriptor exported inside `DAGMetadata`.
+public struct DAGTaskSummary: Sendable, Codable, Equatable {
+  public let id: String
+  public let kind: JobKind
+  public let pool: PoolName
+  public let dependsOn: [String]
+  public let schedule: String?
+  public let enabled: Bool
+
+  public init(
+    id: String,
+    kind: JobKind,
+    pool: PoolName,
+    dependsOn: [String] = [],
+    schedule: String? = nil,
+    enabled: Bool = true
+  ) {
+    self.id = id
+    self.kind = kind
+    self.pool = pool
+    self.dependsOn = dependsOn
+    self.schedule = schedule
+    self.enabled = enabled
+  }
+}
+
+/// Airflow/Dagster-style declarative DAG metadata exposed to UI and MCP clients.
+public struct DAGMetadata: Sendable, Codable, Equatable {
+  public let id: String
+  public let domain: String
+  public let description: String
+  public let owner: String
+  public let tags: [String]
+  public let schedule: String?
+  public let timezone: String
+  public let assetsIn: [String]
+  public let assetsOut: [String]
+  public let tasks: [DAGTaskSummary]
+
+  public init(
+    id: String,
+    domain: String = "core",
+    description: String = "",
+    owner: String = "arisoo",
+    tags: [String] = [],
+    schedule: String? = nil,
+    timezone: String = "UTC",
+    assetsIn: [String] = [],
+    assetsOut: [String] = [],
+    tasks: [DAGTaskSummary] = []
+  ) {
+    self.id = id
+    self.domain = domain
+    self.description = description
+    self.owner = owner
+    self.tags = tags
+    self.schedule = schedule
+    self.timezone = timezone
+    self.assetsIn = assetsIn
+    self.assetsOut = assetsOut
+    self.tasks = tasks
+  }
+}

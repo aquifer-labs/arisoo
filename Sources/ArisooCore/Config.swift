@@ -140,18 +140,20 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     max(1, poolLimits[pool] ?? pool.defaultConcurrency)
   }
 
+  public func makeKeychainProvider() -> MacOSKeychainProvider {
+    MacOSKeychainProvider(
+      account: keychainAccount,
+      keychainPath: keychainPath.map(resolvedPath),
+      unlockPasswordSystemItem: keychainUnlockItem
+    )
+  }
+
   public func makeSecretProvider() -> ChainedSecretProvider {
     var providers: [any SecretProvider] = [EnvSecretProvider()]
     if let tfvarsPath {
       providers.append(FileSecretProvider(path: resolvedPath(tfvarsPath)))
     }
-    providers.append(
-      MacOSKeychainProvider(
-        account: keychainAccount,
-        keychainPath: keychainPath.map(resolvedPath),
-        unlockPasswordSystemItem: keychainUnlockItem
-      )
-    )
+    providers.append(makeKeychainProvider())
     return ChainedSecretProvider(providers)
   }
 

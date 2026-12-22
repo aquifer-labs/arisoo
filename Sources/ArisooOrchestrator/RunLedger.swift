@@ -28,6 +28,22 @@ public actor RunLedger {
       );
       CREATE INDEX IF NOT EXISTS job_runs_started ON job_runs (started_at);
       CREATE INDEX IF NOT EXISTS job_runs_job_started ON job_runs (job_id, started_at);
+      CREATE TABLE IF NOT EXISTS xcom_entries (
+        dag_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        PRIMARY KEY (dag_id, run_id, task_id, key)
+      );
+      CREATE INDEX IF NOT EXISTS xcom_dag_created ON xcom_entries (dag_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS variables (
+        key TEXT NOT NULL PRIMARY KEY,
+        value TEXT NOT NULL,
+        description TEXT,
+        updated_at REAL NOT NULL
+      );
       """)
     try Self.migrateColumns(on: database)
     self.database = database
@@ -117,6 +133,172 @@ public actor RunLedger {
     return try database.statement(
       "DELETE FROM job_runs WHERE started_at < ? AND status <> 'running'",
       bindings: [.real(cutoff)]
+    ) { statement in
+      _ = try database.step(statement)
+      return Int(sqlite3_changes(database.handle))
+    }
+  }
+
+  /// Stores or replaces an XCom entry for a task attempt.
+  public func pushXCom(_ entry: XComEntry) throws {
+    let encoded = try String(decoding: JSONEncoder().encode(entry.value), as: UTF8.self)
+    try database.statement("""
+      INSERT INTO xcom_entries (dag_id, run_id, task_id, key, value_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(dag_id, run_id, task_id, key) DO UPDATE SET
+        value_json = excluded.value_json,
+        created_at = excluded.created_at
+      """, bindings: [
+        .text(entry.dagID), .text(entry.runID), .text(entry.taskID),
+        .text(entry.key), .text(encoded), .real(entry.createdAt.timeIntervalSince1970),
+      ]) { statement in
+        _ = try database.step(statement)
+      }
+  }
+
+  /// Reads the newest matching XCom value for a DAG.
+  public func pullXCom(
+    dagID: String,
+    runID: String? = nil,
+    taskID: String? = nil,
+    key: String
+  ) throws -> JSONValue? {
+    var conditions = ["dag_id = ?", "key = ?"]
+    var bindings: [Value] = [.text(dagID), .text(key)]
+    if let runID, !runID.isEmpty {
+      conditions.append("run_id = ?")
+      bindings.append(.text(runID))
+    }
+    if let taskID, !taskID.isEmpty {
+      conditions.append("task_id = ?")
+      bindings.append(.text(taskID))
+    }
+    return try database.statement("""
+      SELECT value_json FROM xcom_entries
+      WHERE \(conditions.joined(separator: " AND "))
+      ORDER BY created_at DESC LIMIT 1
+      """, bindings: bindings) { statement in
+      guard try database.step(statement) == SQLITE_ROW,
+        let raw = Self.text(statement, 0),
+        let data = raw.data(using: .utf8)
+      else { return nil }
+      return try JSONValue.parse(data: data)
+    }
+  }
+
+  /// Lists recent XCom entries optionally scoped by DAG or run ID.
+  public func listXCom(dagID: String? = nil, runID: String? = nil, limit: Int = 100) throws -> [XComEntry] {
+    guard limit > 0 else { return [] }
+    var conditions: [String] = []
+    var bindings: [Value] = []
+    if let dagID, !dagID.isEmpty {
+      conditions.append("dag_id = ?")
+      bindings.append(.text(dagID))
+    }
+    if let runID, !runID.isEmpty {
+      conditions.append("run_id = ?")
+      bindings.append(.text(runID))
+    }
+    let whereSQL = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
+    bindings.append(.integer(Int64(limit)))
+    return try database.statement("""
+      SELECT dag_id, run_id, task_id, key, value_json, created_at
+      FROM xcom_entries \(whereSQL)
+      ORDER BY created_at DESC
+      LIMIT ?
+      """, bindings: bindings) { statement in
+      var items: [XComEntry] = []
+      while try database.step(statement) == SQLITE_ROW {
+        guard let d = Self.text(statement, 0), let r = Self.text(statement, 1),
+          let t = Self.text(statement, 2), let k = Self.text(statement, 3),
+          let raw = Self.text(statement, 4), let data = raw.data(using: .utf8),
+          let val = try? JSONValue.parse(data: data)
+        else { continue }
+        items.append(XComEntry(
+          dagID: d, runID: r, taskID: t, key: k, value: val,
+          createdAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 5))
+        ))
+      }
+      return items
+    }
+  }
+
+  /// Removes a single XCom entry by primary key.
+  @discardableResult
+  public func deleteXCom(dagID: String, runID: String, taskID: String, key: String) throws -> Int {
+    try database.statement(
+      "DELETE FROM xcom_entries WHERE dag_id = ? AND run_id = ? AND task_id = ? AND key = ?",
+      bindings: [.text(dagID), .text(runID), .text(taskID), .text(key)]
+    ) { statement in
+      _ = try database.step(statement)
+      return Int(sqlite3_changes(database.handle))
+    }
+  }
+
+  /// Lists all non-secret variables sorted by key.
+  public func listVariables() throws -> [VariableRecord] {
+    try database.statement(
+      "SELECT key, value, description, updated_at FROM variables ORDER BY key ASC",
+      bindings: []
+    ) { statement in
+      var out: [VariableRecord] = []
+      while try database.step(statement) == SQLITE_ROW {
+        guard let key = Self.text(statement, 0), let value = Self.text(statement, 1) else { continue }
+        out.append(VariableRecord(
+          key: key,
+          value: value,
+          description: Self.text(statement, 2),
+          updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 3))
+        ))
+      }
+      return out
+    }
+  }
+
+  /// Reads one variable by key.
+  public func getVariable(key: String) throws -> VariableRecord? {
+    try database.statement(
+      "SELECT key, value, description, updated_at FROM variables WHERE key = ? LIMIT 1",
+      bindings: [.text(key)]
+    ) { statement in
+      guard try database.step(statement) == SQLITE_ROW,
+        let found = Self.text(statement, 0), let value = Self.text(statement, 1)
+      else { return nil }
+      return VariableRecord(
+        key: found,
+        value: value,
+        description: Self.text(statement, 2),
+        updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 3))
+      )
+    }
+  }
+
+  /// Inserts or updates a runtime configuration variable.
+  public func setVariable(key: String, value: String, description: String? = nil) throws {
+    guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw ArisooError.invalidConfig("Variable key must not be empty.")
+    }
+    try database.statement("""
+      INSERT INTO variables (key, value, description, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        value = excluded.value,
+        description = COALESCE(excluded.description, variables.description),
+        updated_at = excluded.updated_at
+      """, bindings: [
+        .text(key), .text(value), description.map(Value.text) ?? .null,
+        .real(Date.now.timeIntervalSince1970),
+      ]) { statement in
+        _ = try database.step(statement)
+      }
+  }
+
+  /// Deletes a variable by key.
+  @discardableResult
+  public func deleteVariable(key: String) throws -> Int {
+    try database.statement(
+      "DELETE FROM variables WHERE key = ?",
+      bindings: [.text(key)]
     ) { statement in
       _ = try database.step(statement)
       return Int(sqlite3_changes(database.handle))
