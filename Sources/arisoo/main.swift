@@ -257,7 +257,8 @@ struct ArisooCLI {
       await engine.close()
     case "apply":
       let engine = try makeEngine(config: config, readOnly: false, poolSize: 1)
-      let only = flag("--only", in: rest).map { $0.split(separator: ",").map(String.init) }
+      let only = flag("--only", in: rest).map { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
+      let onlySchemas = flag("--schemas", in: rest).map { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
       let outcomes = try await ModelRunner.apply(
         models: models,
         audits: audits,
@@ -265,7 +266,8 @@ struct ArisooCLI {
         catalogPrefix: config.lake.alias,
         startDS: flag("--start-ds", in: rest),
         endDS: flag("--end-ds", in: rest),
-        onlyModels: only
+        onlyModels: only,
+        onlySchemas: onlySchemas
       )
       var failedAudits = 0
       for outcome in outcomes {
@@ -735,6 +737,7 @@ struct ArisooCLI {
     }
     let swiftJobs: [any ArisooJob] = [
       MaintenanceJob(makeEngine: engineFactory, alias: config.lake.alias),
+      DataFreshnessJob(makeEngine: engineFactory, alias: config.lake.alias),
       CatalogVacuumJob(
         catalogDSN: config.lake.catalogDSN,
         passwordSecret: config.lake.passwordSecret,
@@ -773,11 +776,20 @@ struct ArisooCLI {
         }
         let models = try SQLModelParser.loadModels(from: config.resolvedPath(config.lake.modelsDirectory))
         let audits = try SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))
+        let parseCSV: (String?) -> [String]? = { raw in
+          guard let raw, !raw.isEmpty else { return nil }
+          let items = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+          return items.isEmpty ? nil : items
+        }
+        let onlyModels = parseCSV(context.params["only_models"] ?? spec.params["only_models"])
+        let onlySchemas = parseCSV(context.params["only_schemas"] ?? spec.params["only_schemas"])
         let outcomes = try await ModelRunner.apply(
           models: models,
           audits: audits,
           executor: engine,
-          catalogPrefix: config.lake.alias
+          catalogPrefix: config.lake.alias,
+          onlyModels: onlyModels,
+          onlySchemas: onlySchemas
         )
         let failedAudits = outcomes.flatMap(\.auditResults).filter { !$0.passed }.count
         let elapsed = start.duration(to: .now)

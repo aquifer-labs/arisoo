@@ -523,6 +523,32 @@ struct ArisooSQLTests {
     #expect(matrix[0, 0] == 42.5)
     #expect(matrix.withUnsafeBufferPointer { $0.count == 1 && $0[0] == 42.5 })
   }
+
+  @Test func transitionsViewToTableAndTableToViewAndFiltersSchemas() async throws {
+    let stg = ModelSpec(name: "stg.events", kind: .table, sqlBody: "SELECT 1 AS id")
+    let fin = ModelSpec(name: "fin.summary", kind: .view, sqlBody: "SELECT * FROM stg.events")
+    let executor = RecordingExecutor(executeError: { sql in
+      if sql.hasPrefix("CREATE OR REPLACE TABLE \"stg\".\"events\"") {
+        throw ArisooError.executionFailed(
+          "Catalog Error: Existing object events is of type View, trying to replace with type Table")
+      }
+      if sql.hasPrefix("CREATE OR REPLACE VIEW \"fin\".\"summary\"") {
+        throw ArisooError.executionFailed(
+          "Catalog Error: Existing object summary is of type Table, trying to replace with type View")
+      }
+    }, failOnce: true)
+
+    let outcomes = try await ModelRunner.apply(
+      models: [fin, stg], audits: [], executor: executor, onlySchemas: ["STG", "FIN"])
+    #expect(outcomes.map(\.model) == ["stg.events", "fin.summary"])
+    let commands = await executor.commands
+    #expect(commands.contains(.execute("DROP VIEW IF EXISTS \"stg\".\"events\"")))
+    #expect(commands.contains(.execute("DROP TABLE IF EXISTS \"fin\".\"summary\"")))
+
+    let stgOnly = try await ModelRunner.apply(
+      models: [fin, stg], audits: [], executor: RecordingExecutor(), onlySchemas: ["stg"])
+    #expect(stgOnly.map(\.model) == ["stg.events"])
+  }
 }
 
 private actor RecordingExecutor: QueryExecutor {
@@ -537,11 +563,20 @@ private actor RecordingExecutor: QueryExecutor {
   }
 
   private let response: @Sendable (String, QueryBudget) throws -> QueryTable
+  private let executeError: (@Sendable (String) throws -> Void)?
+  private let failOnce: Bool
+  private var failedSQL: Set<String> = []
   private(set) var commands: [Command] = []
 
-  init(response: @escaping @Sendable (String, QueryBudget) throws -> QueryTable = { _, _ in
-    result()
-  }) {
+  init(
+    response: @escaping @Sendable (String, QueryBudget) throws -> QueryTable = { _, _ in
+      result()
+    },
+    executeError: (@Sendable (String) throws -> Void)? = nil,
+    failOnce: Bool = false
+  ) {
+    self.executeError = executeError
+    self.failOnce = failOnce
     self.response = response
   }
 
@@ -552,6 +587,14 @@ private actor RecordingExecutor: QueryExecutor {
 
   func execute(_ sql: String, timeoutSeconds: Double) async throws {
     commands.append(.execute(sql))
+    if let executeError, !(failOnce && failedSQL.contains(sql)) {
+      do {
+        try executeError(sql)
+      } catch {
+        failedSQL.insert(sql)
+        throw error
+      }
+    }
   }
 }
 

@@ -76,19 +76,36 @@ public enum ModelRunner {
     catalogPrefix: String? = nil,
     startDS: String? = nil,
     endDS: String? = nil,
-    onlyModels: [String]? = nil
+    onlyModels: [String]? = nil,
+    onlySchemas: [String]? = nil
   ) async throws -> [ModelRunOutcome] {
     let order = try LineageGraph(models: models).topologicalOrder()
-    let selection = onlyModels.map { Set($0.map { $0.lowercased() }) }
-    if let selection {
-      let missing = selection.subtracting(order.map { $0.name.lowercased() })
+    let modelSelection = onlyModels.map { Set($0.map { $0.lowercased() }) }
+    if let modelSelection {
+      let missing = modelSelection.subtracting(order.map { $0.name.lowercased() })
       guard missing.isEmpty else {
         throw ArisooError.notFound("Unknown models: \(missing.sorted().joined(separator: ", ")).")
       }
     }
+    let schemaSelection = onlySchemas.map { Set($0.map { $0.lowercased() }) }
+    let selected = order.filter { model in
+      if let modelSelection, !modelSelection.contains(model.name.lowercased()) {
+        return false
+      }
+      if let schemaSelection {
+        let parts = model.name.lowercased().split(separator: ".").map(String.init)
+        let schema = parts.count >= 2 ? parts[parts.count - 2] : ""
+        if !schemaSelection.contains(schema) { return false }
+      }
+      return true
+    }
+    if let schemaSelection, selected.isEmpty {
+      throw ArisooError.notFound(
+        "No models found in schema(s): \(schemaSelection.sorted().joined(separator: ", ")).")
+    }
     let auditIndex = try indexAudits(audits)
     let now = Date.now
-    let prepared = try order.filter { selection?.contains($0.name.lowercased()) ?? true }.map {
+    let prepared = try selected.map {
       let model = try prepare(
         $0, catalogPrefix: catalogPrefix, startDS: startDS, endDS: endDS, now: now)
       let attached = try attachedAudits(to: model.spec, in: auditIndex)
@@ -106,11 +123,11 @@ public enum ModelRunner {
 
       switch model.spec.kind {
       case .seed, .table:
-        try await execute(
-          "CREATE OR REPLACE TABLE \(model.target) AS\n\(model.query)", using: executor)
+        try await replaceObject(
+          target: model.target, kind: "TABLE", query: model.query, using: executor)
       case .view:
-        try await execute(
-          "CREATE OR REPLACE VIEW \(model.target) AS\n\(model.query)", using: executor)
+        try await replaceObject(
+          target: model.target, kind: "VIEW", query: model.query, using: executor)
       case .incremental:
         if schemas.insert(model.opsSchema).inserted {
           try await execute("CREATE SCHEMA IF NOT EXISTS \(model.opsSchema)", using: executor)
@@ -321,6 +338,30 @@ public enum ModelRunner {
 
   private static func execute(_ sql: String, using executor: any QueryExecutor) async throws {
     try await executor.execute(sql, timeoutSeconds: QueryBudget.internalDefault.timeoutSeconds)
+  }
+
+  private static func replaceObject(
+    target: String,
+    kind: String,
+    query: String,
+    using executor: any QueryExecutor
+  ) async throws {
+    let sql = "CREATE OR REPLACE \(kind) \(target) AS\n\(query)"
+    do {
+      try await execute(sql, using: executor)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      let lower = error.localizedDescription.lowercased()
+      let other = kind == "TABLE" ? "view" : "table"
+      guard lower.contains("type \(other)") || lower.contains("is a \(other)")
+        || lower.contains("existing \(other)")
+      else {
+        throw error
+      }
+      try await execute("DROP \(other.uppercased()) IF EXISTS \(target)", using: executor)
+      try await execute(sql, using: executor)
+    }
   }
 
   private static func explain(
