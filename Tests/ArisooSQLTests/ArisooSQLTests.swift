@@ -548,6 +548,27 @@ struct ArisooSQLTests {
     let stgOnly = try await ModelRunner.apply(
       models: [fin, stg], audits: [], executor: RecordingExecutor(), onlySchemas: ["stg"])
     #expect(stgOnly.map(\.model) == ["stg.events"])
+
+    // Redacted engine error ("DuckDB Error 13") falls back to information_schema probe.
+    let redacted = RecordingExecutor(
+      response: { sql, _ in
+        if sql.contains("information_schema.tables") {
+          return result([[.string("VIEW")]], columns: ["table_type"])
+        }
+        return result()
+      },
+      executeError: { sql in
+        if sql.hasPrefix("CREATE OR REPLACE TABLE \"stg\".\"events\"") {
+          throw ArisooError.databaseError("DuckDB Error 13 while executing the statement.")
+        }
+      },
+      failOnce: true
+    )
+    let redactedOut = try await ModelRunner.apply(
+      models: [stg], audits: [], executor: redacted)
+    #expect(redactedOut.map(\.model) == ["stg.events"])
+    let redactedCmds = await redacted.commands
+    #expect(redactedCmds.contains(.execute("DROP VIEW IF EXISTS \"stg\".\"events\"")))
   }
 }
 

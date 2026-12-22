@@ -124,10 +124,12 @@ public enum ModelRunner {
       switch model.spec.kind {
       case .seed, .table:
         try await replaceObject(
-          target: model.target, kind: "TABLE", query: model.query, using: executor)
+          parts: model.parts, target: model.target, kind: "TABLE",
+          query: model.query, using: executor)
       case .view:
         try await replaceObject(
-          target: model.target, kind: "VIEW", query: model.query, using: executor)
+          parts: model.parts, target: model.target, kind: "VIEW",
+          query: model.query, using: executor)
       case .incremental:
         if schemas.insert(model.opsSchema).inserted {
           try await execute("CREATE SCHEMA IF NOT EXISTS \(model.opsSchema)", using: executor)
@@ -192,6 +194,7 @@ public enum ModelRunner {
 
   private struct PreparedModel {
     let spec: ModelSpec
+    let parts: [String]
     let schema: String
     let target: String
     let opsSchema: String
@@ -239,7 +242,7 @@ public enum ModelRunner {
       query = SQLSyntax.replacing(["{{this_model}}": target], in: query)
     }
     return PreparedModel(
-      spec: model, schema: schema, target: target, opsSchema: opsSchema,
+      spec: model, parts: parts, schema: schema, target: target, opsSchema: opsSchema,
       query: query, window: window)
   }
 
@@ -341,6 +344,7 @@ public enum ModelRunner {
   }
 
   private static func replaceObject(
+    parts: [String],
     target: String,
     kind: String,
     query: String,
@@ -354,11 +358,30 @@ public enum ModelRunner {
     } catch {
       let lower = error.localizedDescription.lowercased()
       let other = kind == "TABLE" ? "view" : "table"
-      guard lower.contains("type \(other)") || lower.contains("is a \(other)")
+      var mismatch = lower.contains("type \(other)") || lower.contains("is a \(other)")
         || lower.contains("existing \(other)")
-      else {
-        throw error
+      if !mismatch, lower.contains("error 13") || lower.contains("catalog error") {
+        let catalog = parts.count >= 3 ? parts[parts.count - 3] : nil
+        let schema = parts.count >= 2 ? parts[parts.count - 2] : ""
+        let name = parts.last ?? ""
+        var conds = [
+          "lower(table_schema) = \(SQLSyntax.literal(schema.lowercased()))",
+          "lower(table_name) = \(SQLSyntax.literal(name.lowercased()))",
+        ]
+        if let catalog {
+          conds.append("lower(table_catalog) = \(SQLSyntax.literal(catalog.lowercased()))")
+        }
+        let probe =
+          "SELECT table_type FROM information_schema.tables WHERE \(conds.joined(separator: " AND ")) LIMIT 1"
+        if let table = try? await executor.query(
+          probe, budget: QueryBudget(maxRows: 1, maxBytes: 128, timeoutSeconds: 10)),
+          case .string(let existingType) = table.rows.first?.first
+        {
+          let t = existingType.uppercased()
+          mismatch = (kind == "TABLE" && t == "VIEW") || (kind == "VIEW" && t.contains("TABLE"))
+        }
       }
+      guard mismatch else { throw error }
       try await execute("DROP \(other.uppercased()) IF EXISTS \(target)", using: executor)
       try await execute(sql, using: executor)
     }

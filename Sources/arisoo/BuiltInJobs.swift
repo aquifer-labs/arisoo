@@ -334,9 +334,24 @@ struct DataFreshnessJob: ArisooJob {
         try await engine.execute(createSQL, timeoutSeconds: 180)
       } catch {
         let lower = error.localizedDescription.lowercased()
-        guard lower.contains("type view") || lower.contains("is a view") || lower.contains("existing view") else {
-          throw error
+        var isView = lower.contains("type view") || lower.contains("is a view")
+          || lower.contains("existing view")
+        if !isView, lower.contains("error 13") || lower.contains("catalog error") {
+          let probe = """
+            SELECT table_type FROM information_schema.tables
+            WHERE lower(table_catalog) = \(q(alias.lowercased()))
+              AND lower(table_schema) = 'ops'
+              AND lower(table_name) = 'data_freshness'
+            LIMIT 1
+            """
+          if let info = try? await engine.query(
+            probe, budget: QueryBudget(maxRows: 1, maxBytes: 128, timeoutSeconds: 10)),
+            case .string(let tableType) = info.rows.first?.first
+          {
+            isView = tableType.uppercased() == "VIEW"
+          }
         }
+        guard isView else { throw error }
         try await engine.execute("DROP VIEW IF EXISTS \(target)", timeoutSeconds: 30)
         try await engine.execute(createSQL, timeoutSeconds: 180)
       }
