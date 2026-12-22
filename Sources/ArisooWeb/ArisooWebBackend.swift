@@ -1,6 +1,7 @@
 import ArisooCore
+import ArisooSQL
 
-/// Supplies project data and operations for the local web server.
+/// Supplies project data and control-plane operations for the Arisoo web server.
 public protocol ArisooWebBackend: Sendable {
   var projectName: String { get }
   var executor: any QueryExecutor { get }
@@ -10,7 +11,7 @@ public protocol ArisooWebBackend: Sendable {
   func triggerJob(id: String) async throws -> JobRunRecord
   func listModels() async -> [ModelSpec]
 
-  /// Returns a graph with `nodes` (IDs and optional labels) and `edges` (`from` and `to` IDs).
+  /// Returns a graph with `nodes` (IDs or metadata objects) and `edges` (`from` and `to` IDs).
   func lineageGraph() async -> JSONValue
 
   func freshness() async throws -> [FreshnessStatus]
@@ -18,4 +19,91 @@ public protocol ArisooWebBackend: Sendable {
 
   /// Enforces the project's read-only SQL policy and applies the requested row limit.
   func runReadOnlySQL(_ sql: String, maxRows: Int) async throws -> QueryTable
+
+  // Extended Airflow/Dagster-grade control-plane methods with default implementations
+  // so lightweight mocks and existing conformances remain source-compatible.
+  func toggleJob(id: String, enabled: Bool) async throws -> JobSpec
+  func triggerJob(id: String, params: [String: String]) async throws -> JobRunRecord
+  func triggerAllJobs() async throws -> [JobRunRecord]
+  func recentRuns(jobID: String?, status: String?, limit: Int) async throws -> [JobRunRecord]
+  func listAudits() async -> [AuditSpec]
+  func runAudits() async throws -> [AuditOutcome]
+  func planModels() async throws -> [String]
+  func applyModels(only: [String]?, startDS: String?, endDS: String?) async throws -> [ModelRunOutcome]
+  func proposeModel(
+    name: String, kind: String, sql: String, doc: String?
+  ) async throws -> ModelProposalReport
+  func catalogMetadata() async throws -> JSONValue
+  func listSources() async -> [FederationSource]
+  func systemInfo() async throws -> JSONValue
+  func compileSQL(_ sql: String, params: [String: String]) throws -> JSONValue
+  func runMaintenance(deleteThreshold: Double, expireDays: Int) async throws -> JSONValue
+  func runCatalogVacuum() async throws -> JSONValue
+}
+
+public extension ArisooWebBackend {
+  func toggleJob(id: String, enabled: Bool) async throws -> JobSpec {
+    throw ArisooError.executionFailed("Job toggling is not supported by this backend.")
+  }
+
+  func triggerJob(id: String, params: [String: String]) async throws -> JobRunRecord {
+    try await triggerJob(id: id)
+  }
+
+  func triggerAllJobs() async throws -> [JobRunRecord] {
+    throw ArisooError.executionFailed("Bulk job triggering is not supported by this backend.")
+  }
+
+  func recentRuns(jobID: String?, status: String?, limit: Int) async throws -> [JobRunRecord] {
+    let all = try await recentRuns(limit: limit)
+    return all.filter { run in
+      (jobID == nil || run.jobID == jobID)
+        && (status == nil || run.status.rawValue == status)
+    }
+  }
+
+  func listAudits() async -> [AuditSpec] { [] }
+
+  func runAudits() async throws -> [AuditOutcome] { [] }
+
+  func planModels() async throws -> [String] { [] }
+
+  func applyModels(
+    only: [String]?, startDS: String?, endDS: String?
+  ) async throws -> [ModelRunOutcome] {
+    throw ArisooError.executionFailed("Model apply is not supported by this backend.")
+  }
+
+  func proposeModel(
+    name: String, kind: String, sql: String, doc: String?
+  ) async throws -> ModelProposalReport {
+    throw ArisooError.executionFailed("Model proposal is not supported by this backend.")
+  }
+
+  func catalogMetadata() async throws -> JSONValue {
+    .object(["schemas": .array([])])
+  }
+
+  func listSources() async -> [FederationSource] { [] }
+
+  func systemInfo() async throws -> JSONValue {
+    .object(["project": .string(projectName), "version": .string("0.2.0")])
+  }
+
+  func compileSQL(_ sql: String, params: [String: String]) throws -> JSONValue {
+    let compiled = try ArisooSQLCompiler.compile(sql, params: params)
+    return .object([
+      "sql": .string(compiled.sql),
+      "usedFeatures": .array(compiled.usedFeatures.map(JSONValue.string)),
+      "references": .array(compiled.references.map(JSONValue.string)),
+    ])
+  }
+
+  func runMaintenance(deleteThreshold: Double, expireDays: Int) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Maintenance is not supported by this backend.")
+  }
+
+  func runCatalogVacuum() async throws -> JSONValue {
+    throw ArisooError.executionFailed("Catalog vacuum is not supported by this backend.")
+  }
 }

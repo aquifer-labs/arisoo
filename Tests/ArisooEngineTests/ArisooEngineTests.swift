@@ -204,6 +204,31 @@ struct ArisooEngineTests {
       for: LakeConfig(catalogDSN: "postgres:dbname=mydb"), secretProvider: TestSecrets()
     )
     #expect(defaults.contains { $0.contains("PASSWORD 'example''secret'") })
+
+    let iceberg = LakeConfig(
+      engine: .iceberg,
+      alias: "ice",
+      catalogDSN: "iceberg:https://rest.example.org/v1",
+      passwordSecret: "ICEBERG_TOKEN"
+    )
+    let icebergSQL = try DuckLakeManager.attachStatements(
+      for: iceberg, secretProvider: TestSecrets(), readOnly: true
+    )
+    #expect(icebergSQL[0] == "LOAD iceberg")
+    #expect(icebergSQL[1].contains("TYPE iceberg, TOKEN"))
+    #expect(icebergSQL[2].contains("ATTACH 'https://rest.example.org/v1' AS \"ice\""))
+    #expect(icebergSQL[2].contains("TYPE iceberg"))
+    #expect(icebergSQL[2].contains("READ_ONLY"))
+
+    let duckdb = LakeConfig(engine: .duckdb, alias: "local_db", catalogDSN: "sample.duckdb")
+    let duckdbSQL = try DuckLakeManager.attachStatements(
+      for: duckdb, secretProvider: nil, readOnly: true
+    )
+    #expect(duckdbSQL == [
+      "ATTACH 'sample.duckdb' AS \"local_db\" (READ_ONLY)",
+      "USE \"local_db\"",
+      "SET TimeZone = 'UTC'",
+    ])
   }
 
   @Test func federationAndTenantSQL() throws {
@@ -212,6 +237,7 @@ struct ArisooEngineTests {
       .init(name: "sqlite", kind: .sqlite, uri: "events.db"),
       .init(name: "ducklake", kind: .ducklake, uri: "events.ducklake"),
       .init(name: "parquet", kind: .parquet, uri: "events.parquet"),
+      .init(name: "iceberg-src", kind: .iceberg, uri: "https://rest.example.org/iceberg"),
       .init(name: "clickhouse", kind: .clickhouse, uri: "http://localhost"),
     ]
     let statements = try DuckLakeManager.federationAttachStatements(
@@ -223,6 +249,7 @@ struct ArisooEngineTests {
     #expect(statements.contains { $0.contains("TYPE sqlite, READ_ONLY") })
     #expect(statements.contains { $0.contains("ATTACH 'ducklake:events.ducklake'") })
     #expect(statements.contains { $0.hasPrefix("CREATE TEMP VIEW \"parquet\"") })
+    #expect(statements.contains { $0.contains("TYPE iceberg, READ_ONLY") })
     #expect(statements.last?.hasPrefix("--") == true)
 
     let tenant = TenantConfig(id: "alpha", catalogDSN: "tenant.ducklake", dataPath: "tenant-data")
@@ -328,6 +355,10 @@ private func duckLakeIsInstalled() throws -> Bool {
 
 private struct TestSecrets: SecretProvider {
   func secret(named key: String) throws -> String? {
-    key == "PGPASSWORD" ? "example'secret" : nil
+    switch key {
+    case "PGPASSWORD": "example'secret"
+    case "ICEBERG_TOKEN": "iceberg'token"
+    default: nil
+    }
   }
 }

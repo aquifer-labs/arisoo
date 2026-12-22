@@ -37,7 +37,10 @@ public struct BackupVerificationReport: Sendable, Equatable {
   public var matches: Bool { tables.allSatisfy(\.matches) }
 }
 
-/// Generates trusted attachment SQL and manages attached DuckLake catalogs.
+/// Alias highlighting Arisoo's pluggable external catalog connector design.
+public typealias CatalogConnector = DuckLakeManager
+
+/// Generates trusted attachment SQL and manages external DuckLake, Iceberg, or DuckDB catalogs.
 public struct DuckLakeManager: Sendable {
   /// Attaches a DuckLake catalog and sets the session time zone.
   /// Startup SQL may carry credentials for temporary PostgreSQL secrets.
@@ -69,6 +72,12 @@ public struct DuckLakeManager: Sendable {
           for: lake, secretProvider: secretProvider, readOnly: source.readOnly, pgUser: nil,
           setTimeZone: false
         )
+      case .iceberg:
+        let uri = source.uri.hasPrefix("iceberg:")
+          ? String(source.uri.dropFirst("iceberg:".count))
+          : source.uri
+        let options = (["TYPE iceberg"] + readOnly).joined(separator: ", ")
+        return ["LOAD iceberg", "ATTACH \(quote(uri)) AS \(alias) (\(options))"]
       case .postgres:
         let secret = try postgresSecret(
           alias: source.name, key: source.passwordSecret, provider: secretProvider
@@ -255,28 +264,58 @@ public struct DuckLakeManager: Sendable {
     pgUser: String?,
     setTimeZone: Bool = true
   ) throws -> [String] {
-    guard !lake.alias.isEmpty, !lake.catalogDSN.isEmpty, lake.inliningRowLimit >= 0 else {
-      throw ArisooError.invalidConfig("Invalid DuckLake alias, catalog path, or inlining limit.")
+    guard !lake.alias.isEmpty, !lake.catalogDSN.isEmpty else {
+      throw ArisooError.invalidConfig("Invalid catalog alias or DSN.")
     }
-    let dsn =
-      lake.catalogDSN.hasPrefix("ducklake:") ? lake.catalogDSN : "ducklake:\(lake.catalogDSN)"
-    var statements = ["LOAD ducklake"]
-    var options = ["DATA_INLINING_ROW_LIMIT \(lake.inliningRowLimit)"]
-    if !lake.dataPath.isEmpty { options.insert("DATA_PATH \(quote(lake.dataPath))", at: 0) }
-    if dsn.hasPrefix("ducklake:postgres:") {
-      statements.append("LOAD postgres")
-      if let secret = try postgresSecret(
-        alias: lake.alias, key: lake.passwordSecret, provider: secretProvider, user: pgUser
-      ) {
-        statements.append(secret.sql)
-        options.append("META_SECRET \(quote(secret.name))")
-      }
-    }
-    if readOnly { options.append("READ_ONLY") }
-    if lake.automaticMigration { options.append("AUTOMATIC_MIGRATION true") }
-
     let alias = identifier(lake.alias)
-    statements.append("ATTACH \(quote(dsn)) AS \(alias) (\(options.joined(separator: ", ")))")
+    var statements: [String] = []
+    switch lake.engine {
+    case .ducklake:
+      guard lake.inliningRowLimit >= 0 else {
+        throw ArisooError.invalidConfig("Invalid DuckLake inlining limit.")
+      }
+      let dsn =
+        lake.catalogDSN.hasPrefix("ducklake:") ? lake.catalogDSN : "ducklake:\(lake.catalogDSN)"
+      statements.append("LOAD ducklake")
+      var options = ["DATA_INLINING_ROW_LIMIT \(lake.inliningRowLimit)"]
+      if !lake.dataPath.isEmpty { options.insert("DATA_PATH \(quote(lake.dataPath))", at: 0) }
+      if dsn.hasPrefix("ducklake:postgres:") {
+        statements.append("LOAD postgres")
+        if let secret = try postgresSecret(
+          alias: lake.alias, key: lake.passwordSecret, provider: secretProvider, user: pgUser
+        ) {
+          statements.append(secret.sql)
+          options.append("META_SECRET \(quote(secret.name))")
+        }
+      }
+      if readOnly { options.append("READ_ONLY") }
+      if lake.automaticMigration { options.append("AUTOMATIC_MIGRATION true") }
+      statements.append("ATTACH \(quote(dsn)) AS \(alias) (\(options.joined(separator: ", ")))")
+    case .iceberg:
+      let uri = lake.catalogDSN.hasPrefix("iceberg:")
+        ? String(lake.catalogDSN.dropFirst("iceberg:".count))
+        : lake.catalogDSN
+      statements.append("LOAD iceberg")
+      var options = ["TYPE iceberg"]
+      if let key = lake.passwordSecret,
+        let token = try (secretProvider ?? EnvSecretProvider()).secret(named: key),
+        !token.isEmpty
+      {
+        let secretName = "arisoo_iceberg_\(lake.alias)"
+        statements.append(
+          "CREATE OR REPLACE TEMPORARY SECRET \(identifier(secretName)) "
+            + "(TYPE iceberg, TOKEN \(quote(token)))"
+        )
+        options.append("SECRET \(quote(secretName))")
+      }
+      if readOnly { options.append("READ_ONLY") }
+      statements.append("ATTACH \(quote(uri)) AS \(alias) (\(options.joined(separator: ", ")))")
+    case .duckdb:
+      let options = readOnly ? " (READ_ONLY)" : ""
+      statements.append("ATTACH \(quote(lake.catalogDSN)) AS \(alias)\(options)")
+    case .memory:
+      statements.append("ATTACH ':memory:' AS \(alias)")
+    }
     if setTimeZone {
       statements.append("USE \(alias)")
       statements.append("SET TimeZone = \(quote(lake.timezone))")

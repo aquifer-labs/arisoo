@@ -44,12 +44,14 @@ public struct LineageGraph: Sendable {
   /// Finds schema-qualified relations in FROM and JOIN clauses, including nested queries.
   /// Unqualified CTE names and table functions do not introduce relation edges.
   public static func extractReferences(from sql: String) -> [String] {
-    let tokens = SQLSyntax.tokens(sql)
+    let compiled = (try? ArisooSQLCompiler.compile(sql))
+    let source = compiled?.sql ?? sql
+    let tokens = SQLSyntax.tokens(source)
     enum Clause {
       case other, query, from
     }
     var clauses: [Clause] = [.other]
-    var references: Set<String> = []
+    var references: Set<String> = Set(compiled?.references ?? [])
     var index = 0
 
     while index < tokens.count {

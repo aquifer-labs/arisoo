@@ -21,7 +21,7 @@ struct ArisooWebTests {
     let html = String(decoding: reply.body, as: UTF8.self)
     #expect(html.hasPrefix("<!doctype html>"))
     #expect(html.contains("<h1>Arisoo &lt;local&gt; &amp; ops</h1>"))
-    for tab in ["Overview", "DAG", "Jobs", "SQL Explorer", "Tenants"] {
+    for tab in ["Overview", "DAG", "Jobs", "Models", "SQL Explorer", "Tenants", "Operations"] {
       #expect(html.contains(">\(tab)</button>"))
     }
     #expect(html.contains("prefers-color-scheme"))
@@ -29,6 +29,74 @@ struct ArisooWebTests {
     #expect(!html.contains("<script "))
     #expect(!html.contains("<link "))
     #expect(!html.contains("innerHTML"))
+    #expect(html.contains("backdrop-filter"))
+    #expect(html.contains("arisooFlow"))
+  }
+
+  @Test
+  func allowsConfiguredHostAndHTTPSOrigin() async throws {
+    let backend = MockWebBackend()
+    var pair = [Int32](repeating: -1, count: 2)
+    try #require(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+    let client = pair[0]
+    let peer = pair[1]
+    ArisooWebServer.serveClient(
+      peer, using: backend, allowedHosts: ["arisoo.home.bifrost-fun.com"]
+    ) { _ = Darwin.close(peer) }
+    defer { _ = Darwin.close(client) }
+    let body = #"{"sql":"$a = SELECT 1 AS x, 2 AS y; SELECT * WITHOUT (y) FROM $a"}"#
+    let wire = "POST /api/sql/compile HTTP/1.1\r\n"
+      + "Host: arisoo.home.bifrost-fun.com\r\n"
+      + "Origin: https://arisoo.home.bifrost-fun.com\r\n"
+      + "Content-Type: application/json\r\n"
+      + "Content-Length: \(body.utf8.count)\r\n\r\n"
+      + body
+    try Data(wire.utf8).withUnsafeBytes { bytes in
+      let base = try #require(bytes.baseAddress)
+      var sent = 0
+      while sent < bytes.count {
+        let count = Darwin.send(client, base + sent, bytes.count - sent, 0)
+        try #require(count > 0)
+        sent += count
+      }
+    }
+    _ = Darwin.shutdown(client, SHUT_WR)
+    var response = Data()
+    var buffer = [UInt8](repeating: 0, count: 8192)
+    while true {
+      let count = Darwin.recv(client, &buffer, buffer.count, 0)
+      try #require(count >= 0)
+      if count == 0 { break }
+      response.append(contentsOf: buffer.prefix(count))
+    }
+    let reply = try Reply(response)
+    let compiled = try reply.json().objectValue
+    #expect(compiled?["sql"]?.stringValue?.contains("EXCLUDE (y)") == true)
+    #expect(compiled?["sql"]?.stringValue?.contains("WITH a AS") == true)
+  }
+
+  @Test
+  func extendedControlPlaneEndpoints() async throws {
+    let catalog = try await request("/api/catalog")
+    #expect(try catalog.json().objectValue?["schemas"] != nil)
+    let system = try await request("/api/system")
+    #expect(try system.json().objectValue?["version"]?.stringValue == "0.2.0")
+    let audits = try await request("/api/audits")
+    #expect(try audits.json().arrayValue?.isEmpty == true)
+    let plan = try await request("/api/models/plan", method: "POST")
+    #expect(try plan.json().objectValue?["plan"] == .array([]))
+    let compile = try await request(
+      "/api/sql/compile",
+      method: "POST",
+      body: #"{"sql":"$x = SELECT 1 AS a; SELECT * FROM $x"}"#
+    )
+    #expect(try compile.json().objectValue?["sql"]?.stringValue?.contains("WITH x AS") == true)
+    let toggle = try await request(
+      "/api/jobs/ops%2Fhost_metrics/toggle",
+      method: "POST",
+      body: #"{"enabled":false}"#
+    )
+    #expect(toggle.status == 500)
   }
 
   struct ReadEndpoint: Sendable {

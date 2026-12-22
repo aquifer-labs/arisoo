@@ -1,10 +1,11 @@
 import ArisooCore
+import ArisooSQL
 import Darwin
 import Dispatch
 import Foundation
 import os
 
-/// Serves the local Arisoo dashboard and REST API over HTTP/1.1.
+/// Serves the Arisoo Lavender Liquid Glass control plane and REST API over HTTP/1.1.
 public final class ArisooWebServer: Sendable {
   private struct Listener: Sendable {
     let descriptor: Int32
@@ -20,6 +21,8 @@ public final class ArisooWebServer: Sendable {
   private let backend: any ArisooWebBackend
   private let bindAddress: String
   private let requestedPort: UInt16
+  private let allowedHosts: [String]
+  private let allowNonLoopback: Bool
   private let acceptQueue = DispatchQueue(label: "arisoo.web.accept", qos: .utility)
   private let state = OSAllocatedUnfairLock(initialState: State())
 
@@ -27,11 +30,16 @@ public final class ArisooWebServer: Sendable {
   public init(
     backend: any ArisooWebBackend,
     bindAddress: String = "127.0.0.1",
-    port: UInt16 = 8780
+    port: UInt16 = 8780,
+    allowedHosts: [String] = [],
+    allowNonLoopback: Bool = false
   ) {
     self.backend = backend
     self.bindAddress = bindAddress
     self.requestedPort = port
+    self.allowedHosts = allowedHosts.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+      .filter { !$0.isEmpty }
+    self.allowNonLoopback = allowNonLoopback
   }
 
   deinit {
@@ -67,17 +75,17 @@ public final class ArisooWebServer: Sendable {
       state.listener = nil
       _ = Darwin.shutdown(listener.descriptor, SHUT_RDWR)
       listener.source.cancel()
-      // The handlers still own their descriptors and close them after the last socket operation.
       for client in state.clients { _ = Darwin.shutdown(client, SHUT_RDWR) }
     }
   }
 
   private func makeListener() throws -> (Int32, UInt16) {
-    guard bindAddress == "127.0.0.1" || bindAddress == "::1" else {
+    let isLoopback = bindAddress == "127.0.0.1" || bindAddress == "::1"
+    guard isLoopback || allowNonLoopback else {
       throw ArisooError.securityViolation("Web UI must bind to 127.0.0.1 or ::1.")
     }
 
-    let family = bindAddress == "::1" ? AF_INET6 : AF_INET
+    let family = bindAddress.contains(":") ? AF_INET6 : AF_INET
     let descriptor = Darwin.socket(family, SOCK_STREAM, 0)
     guard descriptor >= 0 else { throw Self.socketError("socket") }
     do {
@@ -96,7 +104,11 @@ public final class ArisooWebServer: Sendable {
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(family)
         address.sin_port = requestedPort.bigEndian
-        address.sin_addr = in_addr(s_addr: in_addr_t(INADDR_LOOPBACK).bigEndian)
+        var addr = in_addr()
+        guard bindAddress.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else {
+          throw ArisooError.invalidConfig("Invalid IPv4 bind address '\(bindAddress)'.")
+        }
+        address.sin_addr = addr
         try Self.bindSocket(descriptor, address: &address)
         port = UInt16(bigEndian: address.sin_port)
       } else {
@@ -104,11 +116,15 @@ public final class ArisooWebServer: Sendable {
         address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         address.sin6_family = sa_family_t(family)
         address.sin6_port = requestedPort.bigEndian
-        address.sin6_addr = in6addr_loopback
+        var addr6 = in6_addr()
+        guard bindAddress.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 else {
+          throw ArisooError.invalidConfig("Invalid IPv6 bind address '\(bindAddress)'.")
+        }
+        address.sin6_addr = addr6
         try Self.bindSocket(descriptor, address: &address)
         port = UInt16(bigEndian: address.sin6_port)
       }
-      guard Darwin.listen(descriptor, 32) == 0 else { throw Self.socketError("listen") }
+      guard Darwin.listen(descriptor, 64) == 0 else { throw Self.socketError("listen") }
       return (descriptor, port)
     } catch {
       _ = Darwin.close(descriptor)
@@ -138,7 +154,7 @@ public final class ArisooWebServer: Sendable {
       guard state.listener?.descriptor == descriptor else { return nil }
       let client = Darwin.accept(descriptor, nil, nil)
       guard client >= 0 else { return nil }
-      guard state.clients.count < 16 else {
+      guard state.clients.count < 64 else {
         _ = Darwin.close(client)
         return nil
       }
@@ -146,7 +162,8 @@ public final class ArisooWebServer: Sendable {
       return client
     }
     guard let client else { return }
-    Self.serveClient(client, using: backend) { [state] in
+    let allowedHosts = self.allowedHosts
+    Self.serveClient(client, using: backend, allowedHosts: allowedHosts) { [state] in
       state.withLock { state in
         state.clients.remove(client)
         _ = Darwin.close(client)
@@ -158,17 +175,17 @@ public final class ArisooWebServer: Sendable {
   static func serveClient(
     _ client: Int32,
     using backend: any ArisooWebBackend,
+    allowedHosts: [String] = [],
     close: @escaping @Sendable () -> Void
   ) {
     guard configureClient(client) else {
       close()
       return
     }
-    // Socket I/O runs on a bounded GCD path instead of blocking a Swift concurrency thread.
     let clientQueue = DispatchQueue.global(qos: .utility)
     clientQueue.async {
       do {
-        let request = try HTTPRequest.read(from: client)
+        let request = try HTTPRequest.read(from: client, allowedHosts: allowedHosts)
         Task {
           let response = await request.response(using: backend)
           clientQueue.async {
@@ -185,15 +202,16 @@ public final class ArisooWebServer: Sendable {
 
   private static func configureClient(_ client: Int32) -> Bool {
     var noSignal: Int32 = 1
-    var timeout = timeval(tv_sec: 5, tv_usec: 0)
+    var recvTimeout = timeval(tv_sec: 10, tv_usec: 0)
+    var sendTimeout = timeval(tv_sec: 60, tv_usec: 0)
     let timeoutLength = socklen_t(MemoryLayout<timeval>.size)
     return fcntl(client, F_SETFD, FD_CLOEXEC) == 0
       && fcntl(client, F_SETFL, 0) == 0
       && setsockopt(
         client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)
       ) == 0
-      && setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, timeoutLength) == 0
-      && setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, timeoutLength) == 0
+      && setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, timeoutLength) == 0
+      && setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, timeoutLength) == 0
   }
 }
 
@@ -202,11 +220,11 @@ private struct HTTPRequest {
   let target: String
   let body: Data
 
-  static func read(from descriptor: Int32) throws -> HTTPRequest {
+  static func read(from descriptor: Int32, allowedHosts: [String]) throws -> HTTPRequest {
     let maxHeaderBytes = 16 * 1024
     let maxBodyBytes = 1024 * 1024
     let delimiter = Data([13, 10, 13, 10])
-    let deadline = ContinuousClock.now + .seconds(5)
+    let deadline = ContinuousClock.now + .seconds(10)
     var buffer = [UInt8](repeating: 0, count: 8192)
     var bytes = Data()
 
@@ -264,14 +282,20 @@ private struct HTTPRequest {
     guard let host = headers["host"], !host.isEmpty else {
       throw HTTPFailure.badRequest("A Host header is required.")
     }
-    guard isLoopbackHost(host) else { throw HTTPFailure(403, "Host must be loopback.") }
+    guard isAllowedHost(host, allowedHosts: allowedHosts) else {
+      throw HTTPFailure(403, "Host must be loopback or explicitly allowed.")
+    }
 
     let method = String(requestLine[0])
     if method == "POST" {
-      let origin = headers["origin"]
-      guard origin == nil || origin?.lowercased() == "http://\(host.lowercased())",
-        headers["sec-fetch-site"] != "cross-site"
-      else { throw HTTPFailure(403, "Cross-origin POST requests are forbidden.") }
+      let origin = headers["origin"]?.lowercased()
+      let hostLower = host.lowercased()
+      let originOK = origin == nil
+        || origin == "http://\(hostLower)"
+        || origin == "https://\(hostLower)"
+      guard originOK, headers["sec-fetch-site"] != "cross-site" else {
+        throw HTTPFailure(403, "Cross-origin POST requests are forbidden.")
+      }
     }
 
     let length = headers["content-length"] ?? "0"
@@ -298,15 +322,17 @@ private struct HTTPRequest {
     return Int(text)
   }
 
-  private static func isLoopbackHost(_ host: String) -> Bool {
-    let host = host.lowercased()
-    let portStart = host.first == "["
-      ? host.firstIndex(of: "]").map { host.index(after: $0) }
-      : host.firstIndex(of: ":")
-    let end = portStart ?? host.endIndex
-    guard ["localhost", "127.0.0.1", "[::1]"].contains(String(host[..<end])) else { return false }
-    if end == host.endIndex { return true }
-    guard host[end] == ":", let port = decimal(String(host[host.index(after: end)...])) else {
+  private static func isAllowedHost(_ host: String, allowedHosts: [String]) -> Bool {
+    let lower = host.lowercased()
+    let portStart = lower.first == "["
+      ? lower.firstIndex(of: "]").map { lower.index(after: $0) }
+      : lower.firstIndex(of: ":")
+    let end = portStart ?? lower.endIndex
+    let hostname = String(lower[..<end])
+    let loopback = ["localhost", "127.0.0.1", "[::1]"].contains(hostname)
+    guard loopback || allowedHosts.contains(hostname) else { return false }
+    if end == lower.endIndex { return true }
+    guard lower[end] == ":", let port = decimal(String(lower[lower.index(after: end)...])) else {
       return false
     }
     return (1...65535).contains(port)
@@ -315,19 +341,40 @@ private struct HTTPRequest {
   func response(using backend: any ArisooWebBackend) async -> HTTPResponse {
     do {
       let parts = target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
-      switch parts[0] {
+      let path = String(parts[0])
+      let queryItems = URLComponents(string: target)?.queryItems ?? []
+
+      switch path {
       case "/":
         try require("GET")
         return .html(EmbeddedUI.page(projectName: backend.projectName))
       case "/api/health":
         try require("GET")
         return try await .json(backend.health())
+      case "/api/system":
+        try require("GET")
+        return try await .json(backend.systemInfo())
+      case "/api/catalog":
+        try require("GET")
+        return try await .json(backend.catalogMetadata())
+      case "/api/sources":
+        try require("GET")
+        return try await .json(backend.listSources().map { source in
+          JSONValue.object([
+            "name": .string(source.name),
+            "kind": .string(source.kind.rawValue),
+            "readOnly": .bool(source.readOnly),
+          ])
+        })
       case "/api/jobs":
         try require("GET")
         return try await .json(backend.listJobs())
+      case "/api/jobs/run-all":
+        try require("POST")
+        return try await .json(backend.triggerAllJobs())
       case "/api/runs":
         try require("GET")
-        let limits = URLComponents(string: target)?.queryItems?.filter { $0.name == "limit" } ?? []
+        let limits = queryItems.filter { $0.name == "limit" }
         let limit: Int
         if let item = limits.first {
           guard limits.count == 1, let value = item.value, let number = Self.decimal(value),
@@ -337,10 +384,41 @@ private struct HTTPRequest {
         } else {
           limit = 50
         }
-        return try await .json(backend.recentRuns(limit: limit))
+        let jobID = queryItems.first { $0.name == "job" }?.value
+        let status = queryItems.first { $0.name == "status" }?.value
+        if jobID == nil && status == nil {
+          return try await .json(backend.recentRuns(limit: limit))
+        }
+        return try await .json(backend.recentRuns(jobID: jobID, status: status, limit: limit))
       case "/api/models":
         try require("GET")
         return try await .json(backend.listModels())
+      case "/api/models/plan":
+        try require("POST")
+        let lines = try await backend.planModels()
+        return try .json(JSONValue.object(["plan": .array(lines.map(JSONValue.string))]))
+      case "/api/models/apply":
+        try require("POST")
+        let req = body.isEmpty ? ApplyModelsRequest()
+          : (try? JSONDecoder().decode(ApplyModelsRequest.self, from: body)) ?? ApplyModelsRequest()
+        return try await .json(
+          backend.applyModels(only: req.only, startDS: req.startDS, endDS: req.endDS)
+        )
+      case "/api/models/propose":
+        try require("POST")
+        guard let req = try? JSONDecoder().decode(ProposeModelRequest.self, from: body),
+          !req.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          !req.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw HTTPFailure.badRequest("Expected model name, kind, and sql.") }
+        return try await .json(
+          backend.proposeModel(name: req.name, kind: req.kind ?? "view", sql: req.sql, doc: req.doc)
+        )
+      case "/api/audits":
+        try require("GET")
+        return try await .json(backend.listAudits())
+      case "/api/audits/run":
+        try require("POST")
+        return try await .json(backend.runAudits())
       case "/api/lineage":
         try require("GET")
         return try await .json(backend.lineageGraph())
@@ -350,40 +428,76 @@ private struct HTTPRequest {
       case "/api/tenants":
         try require("GET")
         return try await .json(backend.listTenants())
+      case "/api/sql/compile":
+        try require("POST")
+        guard let query = try? JSONDecoder().decode(SQLRequest.self, from: body),
+          !query.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw HTTPFailure.badRequest("Expected SQL string.") }
+        return try .json(backend.compileSQL(query.sql, params: query.params ?? [:]))
       case "/api/sql":
         try require("POST")
         guard let query = try? JSONDecoder().decode(SQLRequest.self, from: body),
           !query.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
           (query.maxRows ?? 100) > 0
         else { throw HTTPFailure.badRequest("Expected SQL and a positive max_rows.") }
-        let table = try await backend.runReadOnlySQL(query.sql, maxRows: query.maxRows ?? 100)
-        return try .json(SQLResult(table: table))
+        let compiled = try ArisooSQLCompiler.compile(query.sql, params: query.params ?? [:])
+        let table = try await backend.runReadOnlySQL(compiled.sql, maxRows: query.maxRows ?? 100)
+        return try .json(SQLResult(
+          table: table,
+          compiledSql: compiled.usedFeatures.isEmpty ? nil : compiled.sql
+        ))
+      case "/api/ops/maintenance":
+        try require("POST")
+        let req = body.isEmpty ? MaintenanceRequest()
+          : (try? JSONDecoder().decode(MaintenanceRequest.self, from: body)) ?? MaintenanceRequest()
+        return try await .json(
+          backend.runMaintenance(
+            deleteThreshold: req.deleteThreshold ?? 0.25,
+            expireDays: req.expireDays ?? 2
+          )
+        )
+      case "/api/ops/vacuum":
+        try require("POST")
+        return try await .json(backend.runCatalogVacuum())
       default:
-        let segments = parts[0].split(separator: "/", omittingEmptySubsequences: false)
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false)
         guard segments.count == 5, segments[1] == "api", segments[2] == "jobs",
-          segments[4] == "trigger"
+          let id = segments[3].removingPercentEncoding, !id.isEmpty,
+          !id.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
         else { throw HTTPFailure(404, "Route not found.") }
         try require("POST")
-        guard let id = segments[3].removingPercentEncoding, !id.isEmpty,
-          !id.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
-        else { throw HTTPFailure.badRequest("Invalid job ID.") }
-        return try await .json(backend.triggerJob(id: id))
+        switch segments[4] {
+        case "trigger":
+          let req = body.isEmpty ? TriggerRequest()
+            : (try? JSONDecoder().decode(TriggerRequest.self, from: body)) ?? TriggerRequest()
+          if let params = req.params, !params.isEmpty {
+            return try await .json(backend.triggerJob(id: id, params: params))
+          }
+          return try await .json(backend.triggerJob(id: id))
+        case "toggle":
+          guard let req = try? JSONDecoder().decode(ToggleRequest.self, from: body) else {
+            throw HTTPFailure.badRequest("Expected {\"enabled\": true|false}.")
+          }
+          return try await .json(backend.toggleJob(id: id, enabled: req.enabled))
+        default:
+          throw HTTPFailure(404, "Route not found.")
+        }
       }
     } catch let failure as HTTPFailure {
       return failure.response
     } catch let error as ArisooError {
       switch error {
-      case .invalidData, .invalidSQL:
+      case .invalidData, .invalidSQL, .invalidConfig:
         return HTTPFailure.badRequest(error.localizedDescription).response
       case .securityViolation, .tenantViolation:
         return HTTPFailure(403, error.localizedDescription).response
       case .notFound:
         return HTTPFailure(404, error.localizedDescription).response
       default:
-        return HTTPFailure(500, "Backend request failed.").response
+        return HTTPFailure(500, error.localizedDescription).response
       }
     } catch {
-      return HTTPFailure(500, "Backend request failed.").response
+      return HTTPFailure(500, error.localizedDescription).response
     }
   }
 
@@ -395,18 +509,47 @@ private struct HTTPRequest {
 private struct SQLRequest: Decodable {
   let sql: String
   let maxRows: Int?
+  let params: [String: String]?
 
   enum CodingKeys: String, CodingKey {
     case sql
     case maxRows = "max_rows"
+    case params
   }
+}
+
+private struct TriggerRequest: Decodable {
+  var params: [String: String]? = nil
+}
+
+private struct ToggleRequest: Decodable {
+  let enabled: Bool
+}
+
+private struct ApplyModelsRequest: Decodable {
+  var only: [String]? = nil
+  var startDS: String? = nil
+  var endDS: String? = nil
+}
+
+private struct ProposeModelRequest: Decodable {
+  let name: String
+  let kind: String?
+  let sql: String
+  let doc: String?
+}
+
+private struct MaintenanceRequest: Decodable {
+  var deleteThreshold: Double? = nil
+  var expireDays: Int? = nil
 }
 
 private struct SQLResult: Encodable {
   let table: QueryTable
+  let compiledSql: String?
 
   enum CodingKeys: String, CodingKey {
-    case columns, rows, truncated, returnedRows, elapsedMs, estimatedBytes
+    case columns, rows, truncated, returnedRows, elapsedMs, estimatedBytes, compiledSql
   }
 
   func encode(to encoder: any Encoder) throws {
@@ -417,6 +560,7 @@ private struct SQLResult: Encodable {
     try values.encode(table.returnedRows, forKey: .returnedRows)
     try values.encode(table.elapsedMs, forKey: .elapsedMs)
     try values.encode(table.estimatedBytes, forKey: .estimatedBytes)
+    try values.encodeIfPresent(compiledSql, forKey: .compiledSql)
   }
 }
 
@@ -472,11 +616,11 @@ private struct HTTPResponse {
     if let allow { head += "Allow: \(allow)\r\n" }
     if contentType.hasPrefix("text/html") {
       head += "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; "
-      head += "style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
-      head += "frame-ancestors 'none'; form-action 'none'\r\n"
+      head += "style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+      head += "base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n"
     }
     head += "\r\n"
-    let deadline = ContinuousClock.now + .seconds(5)
+    let deadline = ContinuousClock.now + .seconds(60)
 
     func send(_ bytes: Data) -> Bool {
       bytes.withUnsafeBytes { buffer in

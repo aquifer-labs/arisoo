@@ -143,11 +143,70 @@ public actor Scheduler {
     for waiter in waiters { waiter.resume() }
   }
 
+  /// Validates and registers all tasks from a native Swift `ArisooDAG`.
+  public func register(dag: ArisooDAG) throws {
+    let built = try dag.buildSpecs()
+    var handlerMap: [String: any ArisooJob] = [:]
+    for handler in built.swiftHandlers {
+      handlerMap[handler.id] = handler
+    }
+    for spec in built.specs {
+      guard jobs[spec.id] == nil else {
+        throw ArisooError.invalidConfig("Duplicate job: \(spec.id)")
+      }
+    }
+    for spec in built.specs {
+      try register(spec, handler: handlerMap[spec.command] ?? handlerMap[spec.id])
+    }
+  }
+
+  /// Enables or pauses a registered job at runtime and refreshes the schedule timer.
+  @discardableResult
+  public func setJobEnabled(_ jobID: String, enabled: Bool) throws -> JobSpec {
+    guard let existing = jobs[jobID] else { throw ArisooError.notFound("Job \(jobID)") }
+    let old = existing.spec
+    let updated = JobSpec(
+      id: old.id,
+      kind: old.kind,
+      schedule: old.schedule,
+      timezone: old.timezone,
+      pool: old.pool,
+      command: old.command,
+      args: old.args,
+      workingDirectory: old.workingDirectory,
+      timeoutSeconds: old.timeoutSeconds,
+      maxRetries: old.maxRetries,
+      retryBackoffSeconds: old.retryBackoffSeconds,
+      jitterSeconds: old.jitterSeconds,
+      secretEnvMap: old.secretEnvMap,
+      params: old.params,
+      dependsOn: old.dependsOn,
+      tenant: old.tenant,
+      enabled: enabled,
+      minFreeMemoryMB: old.minFreeMemoryMB
+    )
+    jobs[jobID] = try Job(updated, handler: existing.handler)
+    if started {
+      if enabled {
+        nextTicks[jobID] = jobs[jobID]?.schedule?.nextFire(after: .now)
+      } else {
+        nextTicks.removeValue(forKey: jobID)
+        catchUp.remove(jobID)
+      }
+      restartTimer()
+    }
+    return updated
+  }
+
   /// Starts a job immediately, or joins an already queued or running attempt.
-  public func trigger(jobID: String, trigger: String = "manual") async throws -> JobRunRecord {
+  public func trigger(
+    jobID: String,
+    trigger: String = "manual",
+    paramOverrides: [String: String] = [:]
+  ) async throws -> JobRunRecord {
     guard let job = jobs[jobID] else { throw ArisooError.notFound("Job \(jobID)") }
     guard !stopping else { throw CancellationError() }
-    return try await enqueue(job, trigger: trigger).value
+    return try await enqueue(job, trigger: trigger, paramOverrides: paramOverrides).value
   }
 
   /// Triggers enabled jobs in dependency order and skips jobs whose prerequisites fail.
@@ -230,7 +289,8 @@ public actor Scheduler {
   private func enqueue(
     _ job: Job,
     trigger: String,
-    skipReason: String? = nil
+    skipReason: String? = nil,
+    paramOverrides: [String: String] = [:]
   ) -> Task<JobRunRecord, any Error> {
     let id = job.spec.id
     if let run = runs[id] { return run }
@@ -240,7 +300,7 @@ public actor Scheduler {
       if let skipReason {
         return try await skipped(job.spec, trigger: trigger, reason: skipReason)
       }
-      return try await execute(job, trigger: trigger)
+      return try await execute(job, trigger: trigger, paramOverrides: paramOverrides)
     }
     runs[id] = run
     return run
@@ -273,7 +333,11 @@ public actor Scheduler {
     }
   }
 
-  private func execute(_ job: Job, trigger: String) async throws -> JobRunRecord {
+  private func execute(
+    _ job: Job,
+    trigger: String,
+    paramOverrides: [String: String] = [:]
+  ) async throws -> JobRunRecord {
     let spec = job.spec
     guard spec.enabled else { return try await skipped(spec, trigger: trigger, reason: "Disabled") }
     try await acquire(spec.pool)
@@ -290,6 +354,9 @@ public actor Scheduler {
     }
 
     var attempt = 1
+    let mergedParams = paramOverrides.isEmpty
+      ? spec.params
+      : spec.params.merging(paramOverrides) { _, override in override }
     while true {
       try Task.checkCancellation()
       let startedAt = Date.now
@@ -300,7 +367,7 @@ public actor Scheduler {
         runID: runID,
         tenant: spec.tenant,
         configDir: configDir,
-        params: spec.params,
+        params: mergedParams,
         args: spec.args,
         timestampUTC: startedAt.ISO8601Format(),
         outputPath: outputsDir.appending(path: runID).path
@@ -338,7 +405,9 @@ public actor Scheduler {
         runID: runID, jobID: spec.id, pool: spec.pool, trigger: trigger,
         status: status, startedAt: startedAt, finishedAt: .now,
         durationMs: Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15,
-        attempt: attempt, exitCode: result?.exitCode, summary: result?.summary, errorDetail: detail
+        attempt: attempt, exitCode: result?.exitCode, summary: result?.summary, errorDetail: detail,
+        stdoutTail: result.flatMap { $0.stdoutTail.isEmpty ? nil : $0.stdoutTail },
+        stderrTail: result.flatMap { $0.stderrTail.isEmpty ? nil : $0.stderrTail }
       )
       try await ledger.recordFinish(record)
       if let onRunFinished {

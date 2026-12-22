@@ -1,7 +1,30 @@
 import Foundation
 
+/// Pluggable external lakehouse catalog engine attached by DuckDB.
+public enum CatalogEngineKind: String, Sendable, Codable, CaseIterable {
+  case ducklake
+  case iceberg
+  case duckdb
+  case memory
+
+  public static func infer(from dsn: String) -> CatalogEngineKind {
+    let lower = dsn.lowercased()
+    if lower == ":memory:" {
+      return .memory
+    }
+    if lower.hasPrefix("ducklake:") || lower.hasPrefix("postgres:") || lower.hasSuffix(".ducklake") {
+      return .ducklake
+    }
+    if lower.hasPrefix("iceberg:") || lower.contains("/iceberg") {
+      return .iceberg
+    }
+    return .duckdb
+  }
+}
+
 /// Lakehouse storage & catalog attachment settings.
 public struct LakeConfig: Sendable, Codable, Equatable {
+  public var engine: CatalogEngineKind
   public var alias: String
   public var catalogDSN: String
   public var dataPath: String
@@ -15,6 +38,7 @@ public struct LakeConfig: Sendable, Codable, Equatable {
   public var backupDirectory: String?
 
   public init(
+    engine: CatalogEngineKind? = nil,
     alias: String = "lake",
     catalogDSN: String = "local.ducklake",
     dataPath: String = "./data",
@@ -27,6 +51,7 @@ public struct LakeConfig: Sendable, Codable, Equatable {
     stateDirectory: String = "./.arisoo",
     backupDirectory: String? = nil
   ) {
+    self.engine = engine ?? .infer(from: catalogDSN)
     self.alias = alias
     self.catalogDSN = catalogDSN
     self.dataPath = dataPath
@@ -53,6 +78,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public var mcpPort: Int
   public var webHost: String
   public var webPort: Int
+  public var webAllowedHosts: [String]
+  public var webAllowNonLoopback: Bool
   public var keychainAccount: String
   public var keychainPath: String?
   public var keychainUnlockItem: String?
@@ -70,6 +97,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     mcpPort: Int = 8781,
     webHost: String = "127.0.0.1",
     webPort: Int = 8780,
+    webAllowedHosts: [String] = [],
+    webAllowNonLoopback: Bool = false,
     keychainAccount: String = "homelab",
     keychainPath: String? = nil,
     keychainUnlockItem: String? = nil,
@@ -86,6 +115,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     self.mcpPort = mcpPort
     self.webHost = webHost
     self.webPort = webPort
+    self.webAllowedHosts = webAllowedHosts
+    self.webAllowNonLoopback = webAllowNonLoopback
     self.keychainAccount = keychainAccount
     self.keychainPath = keychainPath
     self.keychainUnlockItem = keychainUnlockItem
@@ -143,9 +174,17 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     }
 
     if let lake = doc.tables["lake"] {
+      let catalogDSN = lake["catalog_dsn"]?.stringValue ?? "local.ducklake"
+      let explicitEngine = lake["engine"]?.stringValue.flatMap(CatalogEngineKind.init(rawValue:))
+      if let rawEngine = lake["engine"]?.stringValue, explicitEngine == nil {
+        throw ArisooError.invalidConfig(
+          "Unknown [lake] engine '\(rawEngine)'. Use: ducklake, iceberg, duckdb, memory."
+        )
+      }
       config.lake = LakeConfig(
+        engine: explicitEngine ?? .infer(from: catalogDSN),
         alias: lake["alias"]?.stringValue ?? "lake",
-        catalogDSN: lake["catalog_dsn"]?.stringValue ?? "local.ducklake",
+        catalogDSN: catalogDSN,
         dataPath: lake["data_path"]?.stringValue ?? "./data",
         inliningRowLimit: lake["inlining_row_limit"]?.intValue ?? 2000,
         timezone: lake["timezone"]?.stringValue ?? "UTC",
@@ -174,6 +213,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     if let web = doc.tables["web"] {
       config.webHost = web["host"]?.stringValue ?? config.webHost
       config.webPort = web["port"]?.intValue ?? config.webPort
+      config.webAllowedHosts = web["allowed_hosts"]?.arrayValue?.compactMap(\.stringValue) ?? []
+      config.webAllowNonLoopback = web["allow_non_loopback"]?.boolValue ?? false
     }
 
     if let secrets = doc.tables["secrets"] {

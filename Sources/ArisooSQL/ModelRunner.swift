@@ -19,6 +19,20 @@ public struct AuditOutcome: Sendable, Codable, Equatable {
   public let failingRowCount: Int
   public let sampleRows: [[JSONValue]]
   public let error: String?
+
+  public init(
+    audit: String,
+    passed: Bool,
+    failingRowCount: Int,
+    sampleRows: [[JSONValue]],
+    error: String?
+  ) {
+    self.audit = audit
+    self.passed = passed
+    self.failingRowCount = failingRowCount
+    self.sampleRows = sampleRows
+    self.error = error
+  }
 }
 
 /// Read-only explanation and audit preview for a proposed model.
@@ -191,7 +205,8 @@ public enum ModelRunner {
     if model.kind == .seed {
       query = try seedQuery(model)
     } else {
-      query = try SQLSyntax.readQuery(model.sqlBody)
+      let compiled = try ArisooSQLCompiler.compile(model.sqlBody, catalogPrefix: catalogPrefix)
+      query = try SQLSyntax.readQuery(compiled.sql)
       if model.kind == .incremental {
         let dates = try dateWindow(startDS, endDS, lookback: model.lookbackDays ?? 0, now: now)
         guard let column = model.timeColumn, !column.isEmpty else {

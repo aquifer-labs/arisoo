@@ -22,11 +22,14 @@ public actor RunLedger {
         attempt INTEGER NOT NULL,
         exit_code INTEGER,
         summary TEXT,
-        error_detail TEXT
+        error_detail TEXT,
+        stdout_tail TEXT,
+        stderr_tail TEXT
       );
       CREATE INDEX IF NOT EXISTS job_runs_started ON job_runs (started_at);
       CREATE INDEX IF NOT EXISTS job_runs_job_started ON job_runs (job_id, started_at);
       """)
+    try Self.migrateColumns(on: database)
     self.database = database
   }
 
@@ -41,7 +44,8 @@ public actor RunLedger {
       ON CONFLICT(run_id) DO UPDATE SET
         status = excluded.status, finished_at = excluded.finished_at,
         duration_ms = excluded.duration_ms, exit_code = excluded.exit_code,
-        summary = excluded.summary, error_detail = excluded.error_detail
+        summary = excluded.summary, error_detail = excluded.error_detail,
+        stdout_tail = excluded.stdout_tail, stderr_tail = excluded.stderr_tail
       """)
   }
 
@@ -66,7 +70,7 @@ public actor RunLedger {
     bindings.append(.integer(Int64(limit)))
     return try database.statement("""
       SELECT run_id, job_id, pool, trigger, status, started_at, finished_at,
-        duration_ms, attempt, exit_code, summary, error_detail
+        duration_ms, attempt, exit_code, summary, error_detail, stdout_tail, stderr_tail
       FROM job_runs \(filter)
       ORDER BY started_at DESC, rowid DESC
       LIMIT ?
@@ -91,7 +95,9 @@ public actor RunLedger {
           exitCode: sqlite3_column_type(statement, 9) == SQLITE_NULL
             ? nil : sqlite3_column_int(statement, 9),
           summary: Self.text(statement, 10),
-          errorDetail: Self.text(statement, 11)
+          errorDetail: Self.text(statement, 11),
+          stdoutTail: Self.text(statement, 12),
+          stderrTail: Self.text(statement, 13)
         ))
       }
       return runs
@@ -121,8 +127,8 @@ public actor RunLedger {
     try database.statement("""
       INSERT INTO job_runs (
         run_id, job_id, pool, trigger, status, started_at, finished_at,
-        duration_ms, attempt, exit_code, summary, error_detail
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        duration_ms, attempt, exit_code, summary, error_detail, stdout_tail, stderr_tail
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       \(onConflict)
       """, bindings: [
         .text(record.runID), .text(record.jobID), .text(record.pool.rawValue),
@@ -132,9 +138,38 @@ public actor RunLedger {
         record.durationMs.map(Value.real) ?? .null, .integer(Int64(record.attempt)),
         record.exitCode.map { .integer(Int64($0)) } ?? .null,
         record.summary.map(Value.text) ?? .null, record.errorDetail.map(Value.text) ?? .null,
+        record.stdoutTail.map { .text(Self.truncateTail($0)) } ?? .null,
+        record.stderrTail.map { .text(Self.truncateTail($0)) } ?? .null,
       ]) { statement in
         _ = try database.step(statement)
       }
+  }
+
+  private static let maxTailBytes = 8 * 1024
+
+  private static func truncateTail(_ value: String) -> String {
+    let utf8 = value.utf8
+    guard utf8.count > maxTailBytes else { return value }
+    let start = utf8.index(utf8.endIndex, offsetBy: -maxTailBytes)
+    let validStart = utf8[start...].firstIndex { $0 & 0xC0 != 0x80 } ?? utf8.endIndex
+    return String(decoding: utf8[validStart...], as: UTF8.self)
+  }
+
+  private static func migrateColumns(on database: Connection) throws {
+    var existing: Set<String> = []
+    try database.statement("PRAGMA table_info(job_runs)", bindings: []) { statement in
+      while try database.step(statement) == SQLITE_ROW {
+        if let name = text(statement, 1) {
+          existing.insert(name)
+        }
+      }
+    }
+    if !existing.contains("stdout_tail") {
+      try database.execute("ALTER TABLE job_runs ADD COLUMN stdout_tail TEXT")
+    }
+    if !existing.contains("stderr_tail") {
+      try database.execute("ALTER TABLE job_runs ADD COLUMN stderr_tail TEXT")
+    }
   }
 
   private static func text(_ statement: OpaquePointer, _ column: Int32) -> String? {

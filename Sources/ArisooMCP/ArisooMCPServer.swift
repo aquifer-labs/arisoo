@@ -1,4 +1,5 @@
 import ArisooCore
+import ArisooSQL
 import Foundation
 
 /// Controls whether mutation tools are available.
@@ -101,7 +102,7 @@ public struct ArisooMCPServer: Sendable {
       result = .object([
         "protocolVersion": .string(version),
         "capabilities": .object(["tools": .object([:])]),
-        "serverInfo": .object(["name": .string("arisoo"), "version": .string("0.1.1")]),
+        "serverInfo": .object(["name": .string("arisoo"), "version": .string("0.2.0")]),
       ])
     case "ping":
       result = .object([:])
@@ -159,9 +160,10 @@ public struct ArisooMCPServer: Sendable {
         includeFreshness: args.value("include_freshness", as: \.boolValue) ?? true
       )
     case .query:
-      let sql = try args.requiredString("sql")
+      let rawSQL = try args.requiredString("sql")
+      let compiled = try ArisooSQLCompiler.compile(rawSQL)
       try SQLReadOnlyGuard.validate(
-        sql, deniedCatalogPrefixes: deniedCatalogPrefixes, tenant: tenant
+        compiled.sql, deniedCatalogPrefixes: deniedCatalogPrefixes, tenant: tenant
       )
       let formatName = try args.value("format", as: \.stringValue) ?? OutputFormat.tsv.rawValue
       guard let format = OutputFormat(rawValue: formatName) else {
@@ -171,7 +173,7 @@ public struct ArisooMCPServer: Sendable {
         maxRows: args.value("max_rows", as: \.intValue),
         timeoutSeconds: args.value("timeout_sec", as: \.doubleValue)
       )
-      let table = try await backend.executor.query(sql, budget: budget)
+      let table = try await backend.executor.query(compiled.sql, budget: budget)
       return try CompactFormatter.format(table, as: format, maxBytes: budget.maxBytes)
     case .freshness:
       let records = try await backend.freshness(

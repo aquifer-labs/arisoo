@@ -329,6 +329,53 @@ struct ArisooOrchestratorTests {
     #expect(events[0].2 == .swift)
   }
 
+  @Test func swiftDAGValidatesCyclesAndRunsPolyglotSpecs() async throws {
+    let cyclic = ArisooDAG("cyclic") {
+      DAGTask.swift("a") { _, _ in JobExecutionResult(ok: true, exitCode: 0) }.after("b")
+      DAGTask.swift("b") { _, _ in JobExecutionResult(ok: true, exitCode: 0) }.after("a")
+    }
+    #expect(throws: ArisooError.self) { try cyclic.validateAcyclic() }
+
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let dag = ArisooDAG("daily", schedule: "0 0 6 * * *", timezone: "UTC") {
+      DAGTask.swift("extract") { context, _ in
+        JobExecutionResult(
+          ok: true,
+          exitCode: 0,
+          summary: context.params["mode"],
+          stdoutTail: "extracted-ok",
+          stderrTail: "note"
+        )
+      }
+      DAGTask.sql("transform", models: ["mart.daily"]).after("extract")
+      DAGTask.python("py_check", script: "check.py").after("transform")
+      DAGTask.rust("rs_agg", binary: "agg").after("transform")
+      DAGTask.java("jvm_export", jarOrClass: "Export.jar").after("transform")
+    }
+    let built = try dag.buildSpecs()
+    #expect(built.specs.count == 5)
+    #expect(built.specs.first?.schedule == "0 0 6 * * *")
+    #expect(built.specs.last?.dependsOn == ["transform"])
+
+    let scheduler = try Scheduler(configDir: directory.path, stateDir: directory.path)
+    try await scheduler.register(dag: dag)
+    let run = try await scheduler.trigger(
+      jobID: "extract", trigger: "manual", paramOverrides: ["mode": "backfill"]
+    )
+    #expect(run.status == .succeeded)
+    #expect(run.summary == "backfill")
+    #expect(run.stdoutTail == "extracted-ok")
+    #expect(run.stderrTail == "note")
+
+    let paused = try await scheduler.setJobEnabled("extract", enabled: false)
+    #expect(!paused.enabled)
+    let skipped = try await scheduler.trigger(jobID: "extract")
+    #expect(skipped.status == .skipped)
+    let resumed = try await scheduler.setJobEnabled("extract", enabled: true)
+    #expect(resumed.enabled)
+  }
+
   private func nativeSpec(_ id: String, pool: PoolName, schedule: String? = nil) -> JobSpec {
     JobSpec(
       id: id, kind: .swift, schedule: schedule, pool: pool, command: id, timeoutSeconds: 10,

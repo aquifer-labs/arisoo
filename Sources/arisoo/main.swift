@@ -19,7 +19,7 @@ struct ArisooCLI {
     do {
       switch command {
       case "version", "--version", "-v":
-        print("arisoo 0.1.1")
+        print("arisoo 0.2.0")
       case "help", "--help", "-h":
         printUsage()
       case "init":
@@ -58,7 +58,7 @@ struct ArisooCLI {
 
   private static func printUsage() {
     print("""
-      arisoo 0.1.1 — Native Swift 6.4 Data Lakehouse Engine
+      arisoo 0.2.0 — Native Swift 6.4 Data Lakehouse Engine
 
       Usage:
         arisoo init [dir]
@@ -88,6 +88,13 @@ struct ArisooCLI {
   private static func loadConfig(from args: [String]) throws -> ArisooConfig {
     let path = flag("--config", in: args) ?? "arisoo.toml"
     return try ArisooConfig.load(from: path)
+  }
+
+  static func makeReadWriteEngine(
+    for config: ArisooConfig,
+    includeFederation: Bool = true
+  ) throws -> ArisooEngine {
+    try makeEngine(config: config, readOnly: false, poolSize: 1, includeFederation: includeFederation)
   }
 
   private static func makeEngine(
@@ -403,7 +410,13 @@ struct ArisooCLI {
     }
     let engine = try makeEngine(config: config, readOnly: true, sandbox: true, poolSize: 2)
     let backend = LiveWebBackend(config: config, executor: engine, scheduler: nil)
-    let server = ArisooWebServer(backend: backend, bindAddress: host, port: port)
+    let server = ArisooWebServer(
+      backend: backend,
+      bindAddress: host,
+      port: port,
+      allowedHosts: config.webAllowedHosts,
+      allowNonLoopback: config.webAllowNonLoopback
+    )
     let bound = try server.start()
     print("Arisoo UI listening on http://\(host):\(bound)")
     try await Task.sleep(for: .seconds(365 * 86_400))
@@ -417,7 +430,9 @@ struct ArisooCLI {
     let webServer = ArisooWebServer(
       backend: webBackend,
       bindAddress: config.webHost,
-      port: UInt16(config.webPort)
+      port: UInt16(config.webPort),
+      allowedHosts: config.webAllowedHosts,
+      allowNonLoopback: config.webAllowNonLoopback
     )
     let bound = try webServer.start()
     await scheduler.start()

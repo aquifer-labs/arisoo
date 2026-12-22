@@ -239,6 +239,8 @@ public struct JobRunRecord: Sendable, Codable, Equatable {
   public let exitCode: Int32?
   public let summary: String?
   public let errorDetail: String?
+  public let stdoutTail: String?
+  public let stderrTail: String?
 
   public init(
     runID: String,
@@ -252,7 +254,9 @@ public struct JobRunRecord: Sendable, Codable, Equatable {
     attempt: Int = 1,
     exitCode: Int32? = nil,
     summary: String? = nil,
-    errorDetail: String? = nil
+    errorDetail: String? = nil,
+    stdoutTail: String? = nil,
+    stderrTail: String? = nil
   ) {
     self.runID = runID
     self.jobID = jobID
@@ -266,6 +270,8 @@ public struct JobRunRecord: Sendable, Codable, Equatable {
     self.exitCode = exitCode
     self.summary = summary
     self.errorDetail = errorDetail
+    self.stdoutTail = stdoutTail
+    self.stderrTail = stderrTail
   }
 }
 
@@ -275,6 +281,7 @@ public enum FederationSourceKind: String, Sendable, Codable {
   case sqlite
   case clickhouse
   case ducklake
+  case iceberg
   case parquet
 }
 

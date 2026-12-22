@@ -437,6 +437,92 @@ struct ArisooSQLTests {
     #expect(status.ageMinutes == 120)
     #expect(!status.isStale)
   }
+
+  @Test func compilesYQLNamedExpressionsDeclareWithoutAndRef() throws {
+    let sql = """
+      DECLARE $days AS INT = 7;
+      DEFINE SUBQUERY $recent($src) AS
+        SELECT * FROM $src WHERE age_days <= $days
+      END DEFINE;
+      $raw = SELECT id, age_days, secret FROM ref('stg.events');
+      $clean = SELECT * WITHOUT (secret) FROM $recent($raw);
+      SELECT * FROM $clean JOIN source('raw', 'lookup') USING (id)
+      """
+    let compiled = try ArisooSQLCompiler.compile(sql, params: ["days": "14"], catalogPrefix: "lake")
+    #expect(compiled.sql.contains("WITH raw AS"))
+    #expect(compiled.sql.contains("clean AS"))
+    #expect(compiled.sql.contains("EXCLUDE (secret)"))
+    #expect(compiled.sql.contains("age_days <= 14"))
+    #expect(compiled.sql.contains("\"lake\".\"stg\".\"events\""))
+    #expect(compiled.sql.contains("\"raw\".\"lookup\""))
+    #expect(compiled.references == ["raw.lookup", "stg.events"])
+    #expect(compiled.usedFeatures.contains("declare"))
+    #expect(compiled.usedFeatures.contains("named_query"))
+    #expect(compiled.usedFeatures.contains("without_exclude"))
+    #expect(compiled.usedFeatures.contains("define_subquery"))
+    #expect(compiled.usedFeatures.contains("ref"))
+    #expect(compiled.usedFeatures.contains("source"))
+
+    // Timestamp WITHOUT TIME ZONE must stay untouched.
+    let ts = "SELECT CAST('2026-12-22 10:00:00' AS TIMESTAMP WITHOUT TIME ZONE)"
+    let tsCompiled = try ArisooSQLCompiler.compile(ts)
+    #expect(tsCompiled.sql == ts)
+    #expect(tsCompiled.usedFeatures.isEmpty)
+
+    // Plain DuckDB SQL passes through unchanged.
+    let plain = "SELECT 1 AS a, 2 AS b"
+    let plainCompiled = try ArisooSQLCompiler.compile(plain)
+    #expect(plainCompiled.sql == plain)
+    #expect(plainCompiled.usedFeatures.isEmpty)
+
+    // LineageGraph picks up ref() and $named queries automatically.
+    let refs = LineageGraph.extractReferences(from: """
+      $base = SELECT * FROM ref('stg.orders');
+      SELECT * FROM $base JOIN source('dim', 'users') USING (user_id)
+      """)
+    #expect(refs.contains("stg.orders"))
+    #expect(refs.contains("dim.users"))
+  }
+
+  @Test func sparkStyleSessionDataFrameAndFloatMatrix() async throws {
+    struct MetricRow: ArisooModel, Equatable {
+      static let tableName = "ops.metrics"
+      let host: String
+      let value: Double
+    }
+    let executor = RecordingExecutor { sql, _ in
+      if sql.hasPrefix("SELECT \"value\"") {
+        return result([[.double(42.5)]], columns: ["value"])
+      }
+      return result([[.string("freljord-studio"), .double(42.5)]], columns: ["host", "value"])
+    }
+    let session = try ArisooSession.builder.engine(executor).catalog("lake").build()
+    let df = session.table("fin.tx")
+      .filter(col("amount") > 100 && col("category").isNotNull)
+      .groupBy("category")
+      .agg(.sum("amount", alias: "total"), .count())
+      .orderBy("total", descending: true)
+      .limit(10)
+    let sql = try df.buildSQL()
+    #expect(sql == """
+      SELECT "category", SUM("amount") AS "total", COUNT(*) AS "count" \
+      FROM "lake"."fin"."tx" \
+      WHERE ("amount" > 100 AND "category" IS NOT NULL) \
+      GROUP BY "category" ORDER BY "total" DESC LIMIT 10
+      """)
+
+    let excludedSQL = try session.table("raw.events").excluding("secret").buildSQL()
+    #expect(excludedSQL == "SELECT * EXCLUDE (\"secret\") FROM \"lake\".\"raw\".\"events\"")
+
+    let rows = try await session.table(MetricRow.self).collect(as: MetricRow.self)
+    #expect(rows == [MetricRow(host: "freljord-studio", value: 42.5)])
+
+    let matrix = try await session.table("ops.metrics").toFloatMatrix(columns: ["value"])
+    #expect(matrix.rowCount == 1)
+    #expect(matrix.columnCount == 1)
+    #expect(matrix[0, 0] == 42.5)
+    #expect(matrix.withUnsafeBufferPointer { $0.count == 1 && $0[0] == 42.5 })
+  }
 }
 
 private actor RecordingExecutor: QueryExecutor {

@@ -104,4 +104,65 @@ struct ArisooCoreTests {
     #expect(clamped.maxBytes == QueryBudget.mcpMaxBytes)
     #expect(clamped.timeoutSeconds == 60)
   }
+
+  @Test("Parses pluggable catalog engine and web allowed_hosts")
+  func parsePluggableEngineAndWebHosts() throws {
+    let toml = """
+      [lake]
+      engine = "iceberg"
+      alias = "warehouse"
+      catalog_dsn = "https://catalog.example.org/iceberg"
+
+      [web]
+      host = "127.0.0.1"
+      port = 8780
+      allowed_hosts = ["arisoo.home.bifrost-fun.com"]
+      allow_non_loopback = false
+      """
+    let config = try ArisooConfig.parse(toml: toml)
+    #expect(config.lake.engine == .iceberg)
+    #expect(config.webAllowedHosts == ["arisoo.home.bifrost-fun.com"])
+    #expect(!config.webAllowNonLoopback)
+    #expect(CatalogEngineKind.infer(from: "lake.ducklake") == .ducklake)
+    #expect(CatalogEngineKind.infer(from: "local.duckdb") == .duckdb)
+    #expect(CatalogEngineKind.infer(from: ":memory:") == .memory)
+    #expect(throws: ArisooError.self) {
+      try ArisooConfig.parse(toml: "[lake]\nengine = \"unknown\"\n")
+    }
+  }
+
+  @Test("Packs QueryTable into Arrow C Data Interface compatible columnar buffers")
+  func arrowColumnarBatch() {
+    let table = QueryTable(
+      columns: [
+        ColumnMeta(name: "id", type: "BIGINT"),
+        ColumnMeta(name: "score", type: "DOUBLE"),
+        ColumnMeta(name: "ok", type: "BOOLEAN"),
+        ColumnMeta(name: "label", type: "VARCHAR"),
+      ],
+      rows: [
+        [.int64(1), .double(2.5), .bool(true), .string("아리수")],
+        [.null, .double(4.0), .null, .null],
+      ],
+      truncated: false,
+      elapsedMs: 1.0
+    )
+    let batch = table.toColumnarBatch()
+    #expect(batch.rowCount == 2)
+    #expect(batch.fields.map(\.arrowFormat) == ["l", "g", "b", "u"])
+    #expect(batch.fields.map(\.nullable) == [true, false, true, true])
+    #expect(batch.columns[0].nullCount == 1)
+    #expect(batch.columns[0].isValid(at: 0))
+    #expect(!batch.columns[0].isValid(at: 1))
+    #expect(batch.columns[2].isValid(at: 0))
+    #expect(!batch.columns[2].isValid(at: 1))
+    #expect(batch.string(at: 0, column: 3) == "아리수")
+    #expect(batch.string(at: 1, column: 3) == nil)
+    if case .utf8(let offsets, let bytes, _, _) = batch.columns[3] {
+      #expect(Array(offsets) == [0, 9, 9])
+      #expect(bytes.count == 9)
+    } else {
+      Issue.record("Expected UTF-8 column buffer")
+    }
+  }
 }
