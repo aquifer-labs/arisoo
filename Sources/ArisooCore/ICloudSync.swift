@@ -91,11 +91,6 @@ public enum ICloudSync {
       let relPath = String(std.path.dropFirst(srcPrefix.count))
       let dstURL = dstRoot.appendingPathComponent(relPath, isDirectory: false)
 
-      if try isDatalessOrEvicted(std) {
-        try hydrate(std, timeoutSeconds: options.hydrateTimeoutSeconds)
-        hydrated += 1
-      }
-
       var srcStat = stat()
       guard stat(std.path, &srcStat) == 0 else {
         throw ArisooError.executionFailed("stat failed for \(relPath): errno=\(errno)")
@@ -107,6 +102,11 @@ public enum ICloudSync {
       {
         skipped += 1
         continue
+      }
+
+      if try isDatalessOrEvicted(std) {
+        try hydrate(std, timeoutSeconds: options.hydrateTimeoutSeconds)
+        hydrated += 1
       }
 
       let dstDir = dstURL.deletingLastPathComponent()
