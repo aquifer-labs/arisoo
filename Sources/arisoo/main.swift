@@ -42,6 +42,8 @@ struct ArisooCLI {
         try await runTenant(args: rest)
       case "doctor":
         try await runDoctor(args: rest)
+      case "icloud-sync":
+        try runICloudSync(args: rest)
       case "backup":
         try await runBackup(args: rest)
       case "deploy":
@@ -72,8 +74,48 @@ struct ArisooCLI {
         arisoo tenant <list|verify|init|bootstrap> [--config path]
         arisoo deploy <status|generate> [--runtime native|apple-container|docker|orbstack] [--out dir] [--config path]
         arisoo doctor [--config path]
+        arisoo icloud-sync --from <src> --to <dst> [--include <glob>] [--exclude <dir>] [--timeout <sec>]
         arisoo migrate-sqlmesh --from <sqlmesh-dir> --to <output-dir>
       """)
+  }
+
+  private static func runICloudSync(args: [String]) throws {
+    guard let from = flag("--from", in: args), let to = flag("--to", in: args) else {
+      throw ArisooError.invalidConfig("Usage: arisoo icloud-sync --from <src> --to <dst> [--include <glob>] [--exclude <dir>] [--timeout <sec>]")
+    }
+    var includes: [String] = []
+    var excludes: [String] = []
+    var i = 0
+    while i < args.count {
+      if args[i] == "--include", i + 1 < args.count {
+        includes.append(args[i + 1])
+        i += 2
+        continue
+      }
+      if args[i] == "--exclude", i + 1 < args.count {
+        excludes.append(args[i + 1])
+        i += 2
+        continue
+      }
+      i += 1
+    }
+    let timeout = flag("--timeout", in: args).flatMap(Double.init) ?? 45
+    let report = try ICloudSync.sync(
+      .init(
+        from: from,
+        to: to,
+        includeGlobs: includes,
+        excludeDirs: excludes,
+        hydrateTimeoutSeconds: timeout
+      )
+    )
+    print(
+      "icloud-sync ok: \(report.copied) files copied "
+        + "(hydrated=\(report.hydrated), skipped=\(report.skipped))"
+    )
+    for rel in report.copiedRelativePaths {
+      print("  \(rel)")
+    }
   }
 
   private static func flag(_ name: String, in args: [String]) -> String? {
@@ -272,6 +314,12 @@ struct ArisooCLI {
       let engine = try makeEngine(config: config, tenant: tenant, readOnly: false, poolSize: 1)
       let only = flag("--only", in: rest).map { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
       let onlySchemas = flag("--schemas", in: rest).map { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
+      let enabledDomains: Set<String>?
+      if case .tenant(let tid) = tenant, let doms = config.tenants[tid]?.domains, !doms.isEmpty {
+        enabledDomains = Set(doms.map { $0.lowercased() })
+      } else {
+        enabledDomains = nil
+      }
       let outcomes = try await ModelRunner.apply(
         models: models,
         audits: audits,
@@ -281,13 +329,15 @@ struct ArisooCLI {
         endDS: flag("--end-ds", in: rest),
         onlyModels: only,
         onlySchemas: onlySchemas,
-        onlyScope: tenant
+        onlyScope: tenant,
+        enabledDomains: enabledDomains
       )
       var failedAudits = 0
       for outcome in outcomes {
-        let auditFail = outcome.auditResults.filter { !$0.passed }.count
+        let auditFail = outcome.auditResults.filter(\.isBlockingFailure).count
         failedAudits += auditFail
-        let mark = auditFail == 0 ? "OK" : "AUDIT_FAIL(\(auditFail))"
+        let warns = outcome.auditResults.filter { !$0.passed && $0.severity == .warn }.count
+        let mark = auditFail == 0 ? (warns == 0 ? "OK" : "WARN(\(warns))") : "AUDIT_FAIL(\(auditFail))"
         print("\(outcome.status)\t\(mark)\t\(outcome.model)\t\(String(format: "%.1fms", outcome.elapsedMs))")
       }
       print("Applied \(outcomes.count) models (scope=\(rawTenant), catalog=\(catalogAlias)), failed audits: \(failedAudits)")
@@ -395,10 +445,18 @@ struct ArisooCLI {
       catalogAlias: catalogAlias,
       stateDir: config.lake.stateDirectory
     )
+    let sharedAllowedSchemas: [String]
+    if case .tenant(let tid) = tenant {
+      sharedAllowedSchemas = config.tenants[tid]?.sharedAllowedSchemas ?? []
+    } else {
+      sharedAllowedSchemas = []
+    }
     let server = ArisooMCPServer(
       backend: backend,
       mode: mode,
       deniedCatalogPrefixes: deniedPrefixes,
+      sharedCatalogAlias: config.lake.alias,
+      sharedAllowedSchemas: sharedAllowedSchemas,
       compatLegacyTools: hasFlag("--compat-ducklake-ro", in: args)
     )
 
@@ -844,6 +902,12 @@ struct ArisooCLI {
         }
         let onlyModels = parseCSV(context.params["only_models"] ?? spec.params["only_models"])
         let onlySchemas = parseCSV(context.params["only_schemas"] ?? spec.params["only_schemas"])
+        let enabledDomains: Set<String>?
+        if case .tenant(let tid) = tenant, let doms = config.tenants[tid]?.domains, !doms.isEmpty {
+          enabledDomains = Set(doms.map { $0.lowercased() })
+        } else {
+          enabledDomains = nil
+        }
         let outcomes = try await ModelRunner.apply(
           models: models,
           audits: audits,
@@ -851,7 +915,8 @@ struct ArisooCLI {
           catalogPrefix: catalogAlias,
           onlyModels: onlyModels,
           onlySchemas: onlySchemas,
-          onlyScope: tenant
+          onlyScope: tenant,
+          enabledDomains: enabledDomains
         )
         let failedAudits = outcomes.flatMap(\.auditResults).filter { !$0.passed }.count
         let elapsed = start.duration(to: .now)

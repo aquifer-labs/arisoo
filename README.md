@@ -30,7 +30,14 @@ arisoo mcp --stdio     # native Swift MCP server for AI agents
 | `arisoo maintenance [--delete-threshold 0.25] [--expire-days 2]` | Apply `[[retention]]`, flush, compact, merge, expire snapshots, and clean orphan Parquet files |
 | `arisoo tenant <list\|verify\|init\|bootstrap>` | Verify POSIX `0700` dirs, Postgres roles, tenant schemas, and isolation |
 | `arisoo doctor` | Check DuckDB/DuckLake versions, disk headroom, secrets, and freshness |
+| `arisoo icloud-sync --from <src> --to <dst>` | Native macOS additive iCloud Drive sync with APFS `SF_DATALESS` hydration & zero-`mmap` I/O |
 | `arisoo migrate-sqlmesh --from dir --to dir` | Import SQLMesh models, seeds, incremental tables, and audits |
+
+## Highlights in `v0.3.2`
+
+- **Native macOS `arisoo icloud-sync`** — Detects evicted APFS `SF_DATALESS` placeholders, hydrates via `startDownloadingUbiquitousItem`, and copies additively with 64 KB POSIX `read`/`write` + `fsync` + atomic `rename` (zero `mmap`).
+- **Multi-tenant blueprints (`scope: "tenant"`)** — Write domain models once (`domain: "health"`, `"media"`, etc.), enable per-tenant `domains = [...]`, and let tenant-specific models override blueprints cleanly.
+- **Per-tenant shared-schema ACLs (`shared_allowed_schemas`)** — Restrict tenant MCP SQL & catalog discovery strictly to permitted shared schemas (e.g. `["fin", "ref", "dim"]`) while blocking other users' private schemas.
 
 ## Highlights in `v0.3.1`
 

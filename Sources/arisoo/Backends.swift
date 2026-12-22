@@ -27,18 +27,36 @@ struct LiveMCPBackend: ArisooMCPBackend {
       models.compactMap { m in m.doc.map { (m.name.lowercased(), $0) } },
       uniquingKeysWith: { first, _ in first }
     )
+    let sharedAllowed: [String]
+    if case .tenant(let tid) = tenant {
+      sharedAllowed = (config.tenants[tid]?.sharedAllowedSchemas ?? [])
+        .map { $0.lowercased() }.filter { !$0.isEmpty }
+    } else {
+      sharedAllowed = []
+    }
+    let sharedAlias = config.lake.alias
+    var catalogCond: String
+    if !sharedAllowed.isEmpty {
+      let quotedSchemas = sharedAllowed.map(ArisooEngine.sqlSingleQuoted).joined(separator: ", ")
+      catalogCond =
+        "(lower(table_catalog) = \(ArisooEngine.sqlSingleQuoted(catalogAlias.lowercased()))"
+        + " OR (lower(table_catalog) = \(ArisooEngine.sqlSingleQuoted(sharedAlias.lowercased()))"
+        + " AND lower(table_schema) IN (\(quotedSchemas))))"
+    } else {
+      catalogCond = "table_catalog = \(ArisooEngine.sqlSingleQuoted(catalogAlias))"
+    }
     var whereClauses = [
-      "table_catalog = \(ArisooEngine.sqlSingleQuoted(catalogAlias))",
+      catalogCond,
       "table_schema NOT LIKE 'sqlmesh__%'",
     ]
     if let schema, !schema.isEmpty {
-      whereClauses.append("table_schema = \(ArisooEngine.sqlSingleQuoted(schema))")
+      whereClauses.append("lower(table_schema) = \(ArisooEngine.sqlSingleQuoted(schema.lowercased()))")
     }
     let sql = """
-      SELECT table_schema, table_name, table_type
+      SELECT table_catalog, table_schema, table_name, table_type
       FROM information_schema.tables
       WHERE \(whereClauses.joined(separator: " AND "))
-      ORDER BY table_schema, table_name
+      ORDER BY table_catalog, table_schema, table_name
       """
     let table = try await executor.query(sql, budget: QueryBudget(maxRows: 500, maxBytes: 32_768, timeoutSeconds: 10))
     let needle = search?.lowercased()
@@ -46,25 +64,27 @@ struct LiveMCPBackend: ArisooMCPBackend {
     var columnMap: [String: [String]] = [:]
     if includeColumns {
       let colSQL = """
-        SELECT table_schema, table_name, column_name, data_type
+        SELECT table_catalog, table_schema, table_name, column_name, data_type
         FROM information_schema.columns
         WHERE \(whereClauses.joined(separator: " AND "))
-        ORDER BY table_schema, table_name, ordinal_position
+        ORDER BY table_catalog, table_schema, table_name, ordinal_position
         """
       if let colTable = try? await executor.query(
         colSQL,
         budget: QueryBudget(maxRows: 5000, maxBytes: 262_144, timeoutSeconds: 10)
       ) {
-        for row in colTable.rows where row.count >= 4 {
-          let key = "\(row[0].textRepresentation).\(row[1].textRepresentation)"
-          columnMap[key, default: []].append("\(row[2].textRepresentation):\(row[3].textRepresentation)")
+        for row in colTable.rows where row.count >= 5 {
+          let key = "\(row[0].textRepresentation).\(row[1].textRepresentation).\(row[2].textRepresentation)"
+          columnMap[key, default: []].append("\(row[3].textRepresentation):\(row[4].textRepresentation)")
         }
       }
     }
 
     var freshnessMap: [String: String] = [:]
     if includeFreshness, !models.isEmpty {
-      if let statuses = try? await FreshnessChecker.check(models: models, executor: executor) {
+      if let statuses = try? await checkFreshnessWithTableFallback(
+        models: models, config: config, executor: executor
+      ) {
         for item in statuses {
           freshnessMap[item.model.lowercased()] = item.isStale ? "stale" : "fresh"
         }
@@ -72,27 +92,33 @@ struct LiveMCPBackend: ArisooMCPBackend {
     }
 
     var lines = ["catalog=\(catalogAlias) tenant=\(tenant.label)"]
-    for row in table.rows where row.count >= 3 {
-      let sName = row[0].textRepresentation
-      let tName = row[1].textRepresentation
-      let tType = row[2].textRepresentation == "VIEW" ? "V" : "T"
-      let full = "\(sName).\(tName)"
-      let doc = modelDocs[full.lowercased()] ?? ""
+    if !sharedAllowed.isEmpty {
+      lines[0] += " shared_schemas=\(sharedAllowed.joined(separator: ","))"
+    }
+    for row in table.rows where row.count >= 4 {
+      let cName = row[0].textRepresentation
+      let sName = row[1].textRepresentation
+      let tName = row[2].textRepresentation
+      let tType = row[3].textRepresentation == "VIEW" ? "V" : "T"
+      let shortName = "\(sName).\(tName)"
+      let colKey = "\(cName).\(shortName)"
+      let display = cName.lowercased() == catalogAlias.lowercased() ? shortName : "\(cName).\(shortName)"
+      let doc = modelDocs[shortName.lowercased()] ?? ""
       if let needle, !needle.isEmpty {
-        let matchesName = full.lowercased().contains(needle)
+        let matchesName = display.lowercased().contains(needle)
         let matchesDoc = doc.lowercased().contains(needle)
-        let matchesCol = columnMap[full]?.contains { $0.lowercased().contains(needle) } ?? false
+        let matchesCol = columnMap[colKey]?.contains { $0.lowercased().contains(needle) } ?? false
         if !matchesName && !matchesDoc && !matchesCol { continue }
       }
-      var line = "\(full)\t\(tType)"
-      if includeFreshness, let f = freshnessMap[full.lowercased()] {
+      var line = "\(display)\t\(tType)"
+      if includeFreshness, let f = freshnessMap[shortName.lowercased()] {
         line += "\t\(f)"
       }
       if !doc.isEmpty {
         let shortDoc = doc.replacingOccurrences(of: "\n", with: " ").prefix(80)
         line += "\t#\(shortDoc)"
       }
-      if includeColumns, let cols = columnMap[full], !cols.isEmpty {
+      if includeColumns, let cols = columnMap[colKey], !cols.isEmpty {
         line += "\t[\(cols.prefix(20).joined(separator: ","))]"
       }
       lines.append(line)

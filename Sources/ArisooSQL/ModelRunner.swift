@@ -86,11 +86,31 @@ public enum ModelRunner {
     endDS: String? = nil,
     onlyModels: [String]? = nil,
     onlySchemas: [String]? = nil,
-    onlyScope: TenantScope? = nil
+    onlyScope: TenantScope? = nil,
+    enabledDomains: Set<String>? = nil
   ) async throws -> [ModelRunOutcome] {
-    let scopedModels = onlyScope.map { targetScope in
-      models.filter { $0.scope == targetScope }
-    } ?? models
+    let scopedModels: [ModelSpec]
+    switch onlyScope {
+    case .none:
+      scopedModels = models
+    case .shared:
+      scopedModels = models.filter { $0.scope == .shared }
+    case .tenantTemplate:
+      scopedModels = models.filter { $0.scope == .tenantTemplate }
+    case .tenant(let id):
+      let explicit = models.filter { $0.scope == .tenant(id) }
+      let explicitNames = Set(explicit.map { $0.name.lowercased() })
+      let allowedDomains = enabledDomains.map { Set($0.map { $0.lowercased() }) }
+      let blueprints = models.filter { model in
+        guard model.scope == .tenantTemplate else { return false }
+        guard !explicitNames.contains(model.name.lowercased()) else { return false }
+        if let allowedDomains, !allowedDomains.isEmpty, let dom = model.domain?.lowercased() {
+          return allowedDomains.contains(dom)
+        }
+        return true
+      }
+      scopedModels = explicit + blueprints
+    }
     let order = try LineageGraph(models: scopedModels).topologicalOrder()
     let modelSelection = onlyModels.map { Set($0.map { $0.lowercased() }) }
     if let modelSelection {

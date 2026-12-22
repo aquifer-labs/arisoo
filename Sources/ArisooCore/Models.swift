@@ -49,6 +49,7 @@ public struct ModelSpec: Sendable, Codable, Equatable {
   public let audits: [String]
   public let freshnessMaxAgeMinutes: Int?
   public let dependencies: [String]
+  public let domain: String?
 
   public init(
     name: String,
@@ -65,7 +66,8 @@ public struct ModelSpec: Sendable, Codable, Equatable {
     grain: [String] = [],
     audits: [String] = [],
     freshnessMaxAgeMinutes: Int? = nil,
-    dependencies: [String] = []
+    dependencies: [String] = [],
+    domain: String? = nil
   ) {
     self.name = name
     self.kind = kind
@@ -82,6 +84,7 @@ public struct ModelSpec: Sendable, Codable, Equatable {
     self.audits = audits
     self.freshnessMaxAgeMinutes = freshnessMaxAgeMinutes
     self.dependencies = dependencies
+    self.domain = domain
   }
 
   public var schemaName: String {

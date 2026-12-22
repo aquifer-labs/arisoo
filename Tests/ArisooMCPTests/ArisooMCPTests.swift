@@ -29,6 +29,46 @@ struct ArisooMCPTests {
     try SQLReadOnlyGuard.validate(sql)
   }
 
+  @Test func enforcesSharedAllowedSchemasForTenant() throws {
+    let allowed = ["fin", "ref", "dim"]
+    try SQLReadOnlyGuard.validate(
+      "SELECT * FROM lake.fin.cashflow_monthly",
+      tenant: .tenant("partner"),
+      sharedCatalogAlias: "lake",
+      sharedAllowedSchemas: allowed
+    )
+    try SQLReadOnlyGuard.validate(
+      "SELECT * FROM lake_partner.marts.health_daily",
+      tenant: .tenant("partner"),
+      sharedCatalogAlias: "lake",
+      sharedAllowedSchemas: allowed
+    )
+    #expect(throws: ArisooError.self) {
+      try SQLReadOnlyGuard.validate(
+        "SELECT * FROM lake.mart.health_nights",
+        tenant: .tenant("partner"),
+        sharedCatalogAlias: "lake",
+        sharedAllowedSchemas: allowed
+      )
+    }
+    #expect(throws: ArisooError.self) {
+      try SQLReadOnlyGuard.validate(
+        "SELECT * FROM lake.\"raw\".events",
+        tenant: .tenant("partner"),
+        sharedCatalogAlias: "lake",
+        sharedAllowedSchemas: allowed
+      )
+    }
+    #expect(throws: ArisooError.self) {
+      try SQLReadOnlyGuard.validate(
+        "SELECT * FROM lake_owner.marts.private_table",
+        tenant: .tenant("partner"),
+        sharedCatalogAlias: "lake",
+        sharedAllowedSchemas: allowed
+      )
+    }
+  }
+
   @Test(arguments: [
     "ATTACH", "DETACH", "COPY", "EXPORT", "IMPORT", "INSTALL", "LOAD", "PRAGMA", "SET", "RESET",
     "CREATE", "DROP", "ALTER", "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CALL", "VACUUM",

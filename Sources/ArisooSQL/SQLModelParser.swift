@@ -35,7 +35,8 @@ public enum SQLModelParser {
       grain: header.array("grain"),
       audits: header.array("audits"),
       freshnessMaxAgeMinutes: header.integer("freshness_max_age_minutes"),
-      dependencies: header.array("depends_on")
+      dependencies: header.array("depends_on"),
+      domain: header.scalar("domain")?.lowercased()
     )
   }
 
@@ -113,6 +114,7 @@ public enum SQLModelParser {
       fields.append("freshness_max_age_minutes: \(maxAge)")
     }
     append("depends_on", model.dependencies, to: &fields)
+    append("domain", model.domain, to: &fields)
     append("doc", model.doc, to: &fields)
     return format("@model", fields: fields, body: model.sqlBody)
   }

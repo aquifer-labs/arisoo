@@ -2,7 +2,7 @@ import Foundation
 
 /// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
 public enum ArisooVersion {
-  public static let current = "0.3.1"
+  public static let current = "0.3.2"
 }
 
 /// Declarative rolling retention policy applied before DuckLake maintenance compaction.
@@ -302,7 +302,10 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
           pgUser: values["pg_user"]?.stringValue,
           passwordSecret: values["password_secret"]?.stringValue,
           ownerUID: values["owner_uid"]?.intValue.map { UInt32($0) },
-          readOnlyForShared: values["read_only_for_shared"]?.boolValue ?? true
+          readOnlyForShared: values["read_only_for_shared"]?.boolValue ?? true,
+          domains: values["domains"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+          sharedAllowedSchemas:
+            values["shared_allowed_schemas"]?.arrayValue?.compactMap(\.stringValue) ?? []
         )
       } else if section.hasPrefix("sources.") {
         let name = String(section.dropFirst("sources.".count))

@@ -30,7 +30,9 @@ public enum SQLReadOnlyGuard {
   public static func validate(
     _ sql: String,
     deniedCatalogPrefixes: [String] = [],
-    tenant: TenantScope? = nil
+    tenant: TenantScope? = nil,
+    sharedCatalogAlias: String = "lake",
+    sharedAllowedSchemas: [String] = []
   ) throws {
     let ownCatalog: String?
     if case .tenant(let identifier) = tenant {
@@ -40,12 +42,15 @@ public enum SQLReadOnlyGuard {
       ownCatalog = nil
     }
     let denied = deniedCatalogPrefixes.filter { !$0.isEmpty }.map { $0.lowercased() }
+    let sharedAlias = sharedCatalogAlias.lowercased()
+    let allowedShared = Set(sharedAllowedSchemas.filter { !$0.isEmpty }.map { $0.lowercased() })
     var lexer = SQLLexer(sql)
     guard case .word(let first) = try lexer.next(), leading.contains(first) else {
       throw ArisooError.invalidSQL("Expected a read-only SQL statement.")
     }
 
     var previousIdentifier: String?
+    var expectSharedSchema = false
     while let token = try lexer.next() {
       switch token {
       case .punctuation(59):
@@ -54,15 +59,39 @@ public enum SQLReadOnlyGuard {
         }
         return
       case .punctuation(40):
+        expectSharedSchema = false
         if let name = previousIdentifier, unsafeFunctions.contains(name) {
           throw ArisooError.securityViolation("Function \(name) is unavailable in queries.")
         }
+      case .punctuation(46):
+        expectSharedSchema =
+          !allowedShared.isEmpty && previousIdentifier?.lowercased() == sharedAlias
+        continue
       case .word(let word):
+        if expectSharedSchema {
+          let schema = word.lowercased()
+          expectSharedSchema = false
+          if !allowedShared.contains(schema) {
+            throw ArisooError.tenantViolation(
+              "Shared schema '\(schema)' is outside this tenant's scope."
+            )
+          }
+        }
         if forbidden.contains(word) {
           throw ArisooError.securityViolation("Keyword \(word) is unavailable in queries.")
         }
+      case .quotedIdentifier(let name):
+        if expectSharedSchema {
+          let schema = name.lowercased()
+          expectSharedSchema = false
+          if !allowedShared.contains(schema) {
+            throw ArisooError.tenantViolation(
+              "Shared schema '\(schema)' is outside this tenant's scope."
+            )
+          }
+        }
       default:
-        break
+        expectSharedSchema = false
       }
 
       previousIdentifier = token.identifier

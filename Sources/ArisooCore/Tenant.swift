@@ -3,11 +3,13 @@ import Foundation
 /// Ownership scope for tables, SQL models, and MCP sessions.
 public enum TenantScope: Sendable, Codable, Equatable, Hashable {
   case shared
+  case tenantTemplate
   case tenant(String)
 
   public var label: String {
     switch self {
     case .shared: "shared"
+    case .tenantTemplate: "tenant"
     case .tenant(let id): id
     }
   }
@@ -16,6 +18,10 @@ public enum TenantScope: Sendable, Codable, Equatable, Hashable {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty || trimmed == "shared" {
       self = .shared
+      return
+    }
+    if trimmed == "tenant" || trimmed == "template" {
+      self = .tenantTemplate
       return
     }
     guard Self.isValidIdentifier(trimmed) else {
@@ -43,6 +49,8 @@ public struct TenantConfig: Sendable, Codable, Equatable {
   public let passwordSecret: String?
   public let ownerUID: UInt32?
   public let readOnlyForShared: Bool
+  public let domains: [String]
+  public let sharedAllowedSchemas: [String]
 
   public init(
     id: String,
@@ -53,7 +61,9 @@ public struct TenantConfig: Sendable, Codable, Equatable {
     pgUser: String? = nil,
     passwordSecret: String? = nil,
     ownerUID: UInt32? = nil,
-    readOnlyForShared: Bool = true
+    readOnlyForShared: Bool = true,
+    domains: [String] = [],
+    sharedAllowedSchemas: [String] = []
   ) {
     self.id = id
     self.catalogAlias = catalogAlias ?? "lake_\(id)"
@@ -64,6 +74,8 @@ public struct TenantConfig: Sendable, Codable, Equatable {
     self.passwordSecret = passwordSecret
     self.ownerUID = ownerUID
     self.readOnlyForShared = readOnlyForShared
+    self.domains = domains
+    self.sharedAllowedSchemas = sharedAllowedSchemas
   }
 
   /// Verifies that the tenant Parquet directory exists and satisfies expected POSIX permissions.

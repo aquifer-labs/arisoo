@@ -34,16 +34,22 @@ public struct ArisooMCPServer: Sendable {
   public let compatLegacyTools: Bool
   private let backend: any ArisooMCPBackend
   private let deniedCatalogPrefixes: [String]
+  private let sharedCatalogAlias: String
+  private let sharedAllowedSchemas: [String]
 
   public init(
     backend: any ArisooMCPBackend,
     mode: MCPMode = .readOnly,
     deniedCatalogPrefixes: [String] = [],
+    sharedCatalogAlias: String = "lake",
+    sharedAllowedSchemas: [String] = [],
     compatLegacyTools: Bool = false
   ) {
     self.backend = backend
     self.mode = mode
     self.deniedCatalogPrefixes = deniedCatalogPrefixes
+    self.sharedCatalogAlias = sharedCatalogAlias
+    self.sharedAllowedSchemas = sharedAllowedSchemas
     self.compatLegacyTools = compatLegacyTools
   }
 
@@ -163,7 +169,11 @@ public struct ArisooMCPServer: Sendable {
       let rawSQL = try args.requiredString("sql")
       let compiled = try ArisooSQLCompiler.compile(rawSQL)
       try SQLReadOnlyGuard.validate(
-        compiled.sql, deniedCatalogPrefixes: deniedCatalogPrefixes, tenant: tenant
+        compiled.sql,
+        deniedCatalogPrefixes: deniedCatalogPrefixes,
+        tenant: tenant,
+        sharedCatalogAlias: sharedCatalogAlias,
+        sharedAllowedSchemas: sharedAllowedSchemas
       )
       let formatName = try args.value("format", as: \.stringValue) ?? OutputFormat.tsv.rawValue
       guard let format = OutputFormat(rawValue: formatName) else {

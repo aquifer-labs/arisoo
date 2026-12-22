@@ -583,6 +583,52 @@ struct ArisooSQLTests {
     #expect(partnerOnly.map(\.model) == ["marts.partner_days"])
   }
 
+  @Test func tenantBlueprintsFilterByDomainAndAllowOverride() async throws {
+    let healthBP = ModelSpec(
+      name: "mart.health_daily", kind: .view, scope: .tenantTemplate,
+      sqlBody: "SELECT 1 AS d", domain: "health")
+    let gamesBP = ModelSpec(
+      name: "mart.games_daily", kind: .view, scope: .tenantTemplate,
+      sqlBody: "SELECT 2 AS d", domain: "games")
+    let overrideHealth = ModelSpec(
+      name: "mart.health_daily", kind: .view, scope: .tenant("partner"),
+      sqlBody: "SELECT 99 AS d", domain: "health")
+    let partnerOwn = ModelSpec(
+      name: "marts.cycle_days", kind: .view, scope: .tenant("partner"),
+      sqlBody: "SELECT 3 AS d", domain: "cycle")
+
+    // Partner enables health+cycle -> gets overrideHealth + partnerOwn, NOT gamesBP.
+    let partnerOut = try await ModelRunner.apply(
+      models: [healthBP, gamesBP, overrideHealth, partnerOwn],
+      audits: [],
+      executor: RecordingExecutor(),
+      catalogPrefix: "lake_partner",
+      onlyScope: .tenant("partner"),
+      enabledDomains: ["health", "cycle"]
+    )
+    #expect(Set(partnerOut.map(\.model)) == ["mart.health_daily", "marts.cycle_days"])
+
+    // Owner enables health+games -> gets healthBP + gamesBP, NOT partnerOwn.
+    let ownerOut = try await ModelRunner.apply(
+      models: [healthBP, gamesBP, overrideHealth, partnerOwn],
+      audits: [],
+      executor: RecordingExecutor(),
+      catalogPrefix: "lake_owner",
+      onlyScope: .tenant("owner"),
+      enabledDomains: ["health", "games"]
+    )
+    #expect(Set(ownerOut.map(\.model)) == ["mart.health_daily", "mart.games_daily"])
+
+    // Shared run skips all blueprints and tenant models.
+    let sharedOut = try await ModelRunner.apply(
+      models: [healthBP, gamesBP, overrideHealth, partnerOwn],
+      audits: [],
+      executor: RecordingExecutor(),
+      onlyScope: .shared
+    )
+    #expect(sharedOut.isEmpty)
+  }
+
   @Test func auditDimensionAndWarnSeverityDoNotFailApply() async throws {
     let auditSQL = """
       -- @audit(

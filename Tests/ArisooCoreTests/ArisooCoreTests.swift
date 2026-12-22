@@ -137,7 +137,58 @@ struct ArisooCoreTests {
     #expect(config.freshnessSources == [
       FreshnessSourceSpec(source: "raw.events", timestampExpr: "max(ts)", job: "events/sync", maxAgeMinutes: 60)
     ])
-    #expect(ArisooVersion.current == "0.3.1")
+    #expect(ArisooVersion.current == "0.3.2")
+  }
+
+  @Test func iCloudSyncCopiesSkipsAndExcludesAdditively() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("arisoo-icloud-\(UUID().uuidString)")
+    let src = root.appendingPathComponent("src")
+    let dst = root.appendingPathComponent("dst")
+    defer { try? fm.removeItem(at: root) }
+    try fm.createDirectory(at: src.appendingPathComponent("Daily"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: src.appendingPathComponent("Automations"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: dst, withIntermediateDirectories: true)
+
+    let dataFile = src.appendingPathComponent("Daily/HealthAutoExport-2026-52.json")
+    try Data(#"{"ok":true}"#.utf8).write(to: dataFile)
+    try Data("secret".utf8).write(to: src.appendingPathComponent("Automations/skip.json"))
+    try Data("other".utf8).write(to: src.appendingPathComponent("Daily/notes.txt"))
+    try Data("keep".utf8).write(to: dst.appendingPathComponent("old-archive.json"))
+
+    let opts = ICloudSync.Options(
+      from: src.path,
+      to: dst.path,
+      includeGlobs: ["HealthAutoExport-*.json"],
+      excludeDirs: ["Automations"]
+    )
+    let first = try ICloudSync.sync(opts)
+    #expect(first.copied == 1)
+    #expect(first.skipped == 0)
+    #expect(fm.fileExists(atPath: dst.appendingPathComponent("Daily/HealthAutoExport-2026-52.json").path))
+    #expect(!fm.fileExists(atPath: dst.appendingPathComponent("Automations/skip.json").path))
+    #expect(!fm.fileExists(atPath: dst.appendingPathComponent("Daily/notes.txt").path))
+    #expect(fm.fileExists(atPath: dst.appendingPathComponent("old-archive.json").path))
+
+    let second = try ICloudSync.sync(opts)
+    #expect(second.copied == 0)
+    #expect(second.skipped == 1)
+  }
+
+  @Test func tenantParsesDomainsAndSharedAllowedSchemas() throws {
+    let toml = """
+      [tenants.partner]
+      catalog_dsn = "postgres:dbname=lake_partner host=127.0.0.1 port=5433 user=partner"
+      data_path = "/tmp/partner"
+      domains = ["health", "media", "cycle"]
+      shared_allowed_schemas = ["fin", "ref", "dim"]
+      """
+    let config = try ArisooConfig.parse(toml: toml)
+    #expect(config.tenants["partner"]?.domains == ["health", "media", "cycle"])
+    #expect(config.tenants["partner"]?.sharedAllowedSchemas == ["fin", "ref", "dim"])
+    #expect(try TenantScope(raw: "tenant") == .tenantTemplate)
+    #expect(try TenantScope(raw: "template") == .tenantTemplate)
+    #expect(TenantScope.tenantTemplate.label == "tenant")
     #expect(!config.webAllowNonLoopback)
     #expect(CatalogEngineKind.infer(from: "lake.ducklake") == .ducklake)
     #expect(CatalogEngineKind.infer(from: "local.duckdb") == .duckdb)
