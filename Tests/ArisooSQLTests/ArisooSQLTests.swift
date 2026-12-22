@@ -569,6 +569,18 @@ struct ArisooSQLTests {
     #expect(redactedOut.map(\.model) == ["stg.events"])
     let redactedCmds = await redacted.commands
     #expect(redactedCmds.contains(.execute("DROP VIEW IF EXISTS \"stg\".\"events\"")))
+
+    // Scope isolation: shared and tenant graphs never cross-contaminate.
+    let foxModel = ModelSpec(
+      name: "marts.clue_days", kind: .view, scope: .tenant("alwayshappyfox"),
+      sqlBody: "SELECT 1 AS day")
+    let sharedOnly = try await ModelRunner.apply(
+      models: [stg, fin, foxModel], audits: [], executor: RecordingExecutor(), onlyScope: .shared)
+    #expect(sharedOnly.map(\.model) == ["stg.events", "fin.summary"])
+    let foxOnly = try await ModelRunner.apply(
+      models: [stg, fin, foxModel], audits: [], executor: RecordingExecutor(),
+      catalogPrefix: "lake_alwayshappyfox", onlyScope: .tenant("alwayshappyfox"))
+    #expect(foxOnly.map(\.model) == ["marts.clue_days"])
   }
 }
 

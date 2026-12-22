@@ -77,9 +77,13 @@ public enum ModelRunner {
     startDS: String? = nil,
     endDS: String? = nil,
     onlyModels: [String]? = nil,
-    onlySchemas: [String]? = nil
+    onlySchemas: [String]? = nil,
+    onlyScope: TenantScope? = nil
   ) async throws -> [ModelRunOutcome] {
-    let order = try LineageGraph(models: models).topologicalOrder()
+    let scopedModels = onlyScope.map { targetScope in
+      models.filter { $0.scope == targetScope }
+    } ?? models
+    let order = try LineageGraph(models: scopedModels).topologicalOrder()
     let modelSelection = onlyModels.map { Set($0.map { $0.lowercased() }) }
     if let modelSelection {
       let missing = modelSelection.subtracting(order.map { $0.name.lowercased() })

@@ -39,7 +39,7 @@ struct ArisooCLI {
       case "maintenance":
         try await runMaintenance(args: rest)
       case "tenant":
-        try runTenant(args: rest)
+        try await runTenant(args: rest)
       case "doctor":
         try await runDoctor(args: rest)
       case "backup":
@@ -63,13 +63,13 @@ struct ArisooCLI {
       Usage:
         arisoo init [dir]
         arisoo run <job-id|--all> [--config path]
-        arisoo sql <plan|apply|audit|freshness|lineage|query> [--config path] [sql|model]
+        arisoo sql <plan|apply|audit|freshness|lineage|query> [--config path] [--tenant id] [--schemas a,b] [sql|model]
         arisoo mcp [--stdio | --http host:port] [--config path] [--tenant id] [--mode readonly|author]
         arisoo ui [--bind host:port] [--config path]
         arisoo daemon [--config path]
         arisoo maintenance [--delete-threshold 0.25] [--expire-days 2] [--config path]
         arisoo backup [--dest dir] [--pg-container name | --pg-dsn dsn] [--verify-hashes] [--config path]
-        arisoo tenant <list|verify|init> [--config path]
+        arisoo tenant <list|verify|init|bootstrap> [--config path]
         arisoo deploy <status|generate> [--runtime native|apple-container|docker|orbstack] [--out dir] [--config path]
         arisoo doctor [--config path]
         arisoo migrate-sqlmesh --from <sqlmesh-dir> --to <output-dir>
@@ -249,25 +249,39 @@ struct ArisooCLI {
     let models = try SQLModelParser.loadModels(from: config.resolvedPath(config.lake.modelsDirectory))
     let audits = try SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))
 
+    let rawTenant = flag("--tenant", in: rest) ?? "shared"
+    let tenant = try TenantScope(raw: rawTenant)
+    let catalogAlias: String
+    if case .tenant(let id) = tenant {
+      guard let tenantCfg = config.tenants[id] else {
+        throw ArisooError.tenantViolation("Unknown tenant '\(id)'.")
+      }
+      catalogAlias = tenantCfg.catalogAlias
+    } else {
+      catalogAlias = config.lake.alias
+    }
+    let scopedModels = models.filter { $0.scope == tenant }
+
     switch sub {
     case "plan":
-      let engine = try makeEngine(config: config, readOnly: true, poolSize: 1)
-      let lines = try await ModelRunner.plan(models: models, executor: engine)
+      let engine = try makeEngine(config: config, tenant: tenant, readOnly: true, poolSize: 1)
+      let lines = try await ModelRunner.plan(models: scopedModels, executor: engine)
       for line in lines { print(line) }
       await engine.close()
     case "apply":
-      let engine = try makeEngine(config: config, readOnly: false, poolSize: 1)
+      let engine = try makeEngine(config: config, tenant: tenant, readOnly: false, poolSize: 1)
       let only = flag("--only", in: rest).map { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
       let onlySchemas = flag("--schemas", in: rest).map { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
       let outcomes = try await ModelRunner.apply(
         models: models,
         audits: audits,
         executor: engine,
-        catalogPrefix: config.lake.alias,
+        catalogPrefix: catalogAlias,
         startDS: flag("--start-ds", in: rest),
         endDS: flag("--end-ds", in: rest),
         onlyModels: only,
-        onlySchemas: onlySchemas
+        onlySchemas: onlySchemas,
+        onlyScope: tenant
       )
       var failedAudits = 0
       for outcome in outcomes {
@@ -276,11 +290,11 @@ struct ArisooCLI {
         let mark = auditFail == 0 ? "OK" : "AUDIT_FAIL(\(auditFail))"
         print("\(outcome.status)\t\(mark)\t\(outcome.model)\t\(String(format: "%.1fms", outcome.elapsedMs))")
       }
-      print("Applied \(outcomes.count) models, failed audits: \(failedAudits)")
+      print("Applied \(outcomes.count) models (scope=\(rawTenant), catalog=\(catalogAlias)), failed audits: \(failedAudits)")
       await engine.close()
       if failedAudits > 0 { exit(1) }
     case "audit":
-      let engine = try makeEngine(config: config, readOnly: true, poolSize: 1)
+      let engine = try makeEngine(config: config, tenant: tenant, readOnly: true, poolSize: 1)
       var failed = 0
       for audit in audits {
         let sql = audit.sqlBody.replacingOccurrences(
@@ -298,23 +312,23 @@ struct ArisooCLI {
       await engine.close()
       if failed > 0 { exit(1) }
     case "freshness":
-      let engine = try makeEngine(config: config, readOnly: true, poolSize: 1)
-      let statuses = try await FreshnessChecker.check(models: models, executor: engine)
+      let engine = try makeEngine(config: config, tenant: tenant, readOnly: true, poolSize: 1)
+      let statuses = try await FreshnessChecker.check(models: scopedModels, executor: engine)
       for s in statuses {
         print("\(s.isStale ? "STALE" : "FRESH")\t\(s.model)\t\(s.latestTimestamp ?? "n/a")")
       }
       await engine.close()
     case "lineage":
-      guard let model = rest.first(where: { !$0.hasPrefix("-") && $0 != flag("--config", in: rest) }) else {
+      guard let model = rest.first(where: { !$0.hasPrefix("-") && $0 != flag("--config", in: rest) && $0 != flag("--tenant", in: rest) }) else {
         throw ArisooError.invalidConfig("Usage: arisoo sql lineage <model-name>")
       }
-      let graph = try LineageGraph(models: models)
+      let graph = try LineageGraph(models: scopedModels)
       print(try JSONValue.from(graph.lineage(for: model, direction: .both)).jsonString(prettyPrinted: true))
     case "query":
-      guard let sql = rest.first(where: { !$0.hasPrefix("-") && $0 != flag("--config", in: rest) }) else {
+      guard let sql = rest.first(where: { !$0.hasPrefix("-") && $0 != flag("--config", in: rest) && $0 != flag("--tenant", in: rest) }) else {
         throw ArisooError.invalidConfig("Usage: arisoo sql query \"SELECT ...\"")
       }
-      let engine = try makeEngine(config: config, readOnly: true, poolSize: 1)
+      let engine = try makeEngine(config: config, tenant: tenant, readOnly: true, poolSize: 1)
       let table = try await engine.query(sql, budget: QueryBudget.clampedMCP(maxRows: 200, maxBytes: 65_536))
       print(try CompactFormatter.format(table, as: .tsv, maxBytes: 65_536))
       await engine.close()
@@ -614,7 +628,7 @@ struct ArisooCLI {
     print("Marked backup complete at \(dest.appendingPathComponent(".complete").path)")
   }
 
-  private static func runTenant(args: [String]) throws {
+  private static func runTenant(args: [String]) async throws {
     let sub = args.first ?? "list"
     let config = try loadConfig(from: Array(args.dropFirst()))
     switch sub {
@@ -659,8 +673,35 @@ struct ArisooCLI {
         )
         print("INIT\t\(id)\t\(path)\tmode=\(String(format: "%04o", t.expectedMode))")
       }
+    case "bootstrap":
+      let sharedEngine = try makeEngine(config: config, tenant: .shared, readOnly: false, poolSize: 1, includeFederation: false)
+      do {
+        let sharedIdent = ArisooEngine.sqlIdentifier(config.lake.alias)
+        try await sharedEngine.execute("CREATE SCHEMA IF NOT EXISTS \(sharedIdent).\"sandbox\"")
+        print("BOOTSTRAP\tshared\t\(config.lake.alias)\tsandbox")
+      } catch {
+        await sharedEngine.close()
+        throw error
+      }
+      await sharedEngine.close()
+      let tenantSchemas = ["raw", "stg", "core", "marts", "sandbox"]
+      for id in config.tenants.keys.sorted() {
+        let t = config.tenants[id]!
+        let engine = try makeEngine(config: config, tenant: .tenant(id), readOnly: false, poolSize: 1, includeFederation: false)
+        do {
+          let aliasIdent = ArisooEngine.sqlIdentifier(t.catalogAlias)
+          for schema in tenantSchemas {
+            try await engine.execute("CREATE SCHEMA IF NOT EXISTS \(aliasIdent).\(ArisooEngine.sqlIdentifier(schema))")
+          }
+          print("BOOTSTRAP\t\(id)\t\(t.catalogAlias)\t\(tenantSchemas.joined(separator: ","))")
+        } catch {
+          await engine.close()
+          throw error
+        }
+        await engine.close()
+      }
     default:
-      throw ArisooError.invalidConfig("Unknown tenant subcommand '\(sub)'.")
+      throw ArisooError.invalidConfig("Unknown tenant subcommand '\(sub)'. Use: list, verify, init, bootstrap.")
     }
   }
 
@@ -752,11 +793,22 @@ struct ArisooCLI {
       swiftJobs: swiftJobs,
       sqlHandler: { spec, context, _ in
         let start = ContinuousClock.now
-        let engine = try makeEngine(config: config, readOnly: false, poolSize: 1)
+        let rawTenant = context.params["tenant"] ?? spec.params["tenant"] ?? "shared"
+        let tenant = try TenantScope(raw: rawTenant)
+        let catalogAlias: String
+        if case .tenant(let id) = tenant {
+          guard let tenantCfg = config.tenants[id] else {
+            throw ArisooError.tenantViolation("Unknown tenant '\(id)'.")
+          }
+          catalogAlias = tenantCfg.catalogAlias
+        } else {
+          catalogAlias = config.lake.alias
+        }
+        let engine = try makeEngine(config: config, tenant: tenant, readOnly: false, poolSize: 1)
         defer { Task { await engine.close() } }
         if spec.command == "sql_query", let rawSQL = context.params["sql"] ?? spec.params["sql"] {
           let compiled = try ArisooSQLCompiler.compile(
-            rawSQL, params: context.params, catalogPrefix: config.lake.alias
+            rawSQL, params: context.params, catalogPrefix: catalogAlias
           )
           let table = try await engine.query(
             compiled.sql,
@@ -787,9 +839,10 @@ struct ArisooCLI {
           models: models,
           audits: audits,
           executor: engine,
-          catalogPrefix: config.lake.alias,
+          catalogPrefix: catalogAlias,
           onlyModels: onlyModels,
-          onlySchemas: onlySchemas
+          onlySchemas: onlySchemas,
+          onlyScope: tenant
         )
         let failedAudits = outcomes.flatMap(\.auditResults).filter { !$0.passed }.count
         let elapsed = start.duration(to: .now)
@@ -798,7 +851,7 @@ struct ArisooCLI {
         return JobExecutionResult(
           ok: failedAudits == 0,
           exitCode: failedAudits == 0 ? 0 : 1,
-          summary: "Applied \(outcomes.count) models (failed audits: \(failedAudits))",
+          summary: "Applied \(outcomes.count) models [\(rawTenant)] (failed audits: \(failedAudits))",
           errorDetail: failedAudits == 0 ? nil : "\(failedAudits) audit(s) failed",
           outputBytes: 0,
           rowsProcessed: outcomes.count,
