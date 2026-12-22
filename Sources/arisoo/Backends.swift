@@ -373,6 +373,7 @@ struct LiveWebBackend: ArisooWebBackend {
     guard let graph = try? LineageGraph(models: models) else {
       return .object(["nodes": .array([]), "edges": .array([])])
     }
+    let stats = await loadDuckLakeStorageStats()
     let freshnessMap: [String: FreshnessStatus]
     if let statuses = try? await FreshnessChecker.check(models: models, executor: executor) {
       freshnessMap = Dictionary(
@@ -401,6 +402,7 @@ struct LiveWebBackend: ArisooWebBackend {
           "label": .string(m.name),
           "kind": .string(m.kind.rawValue),
           "schema": .string(m.schemaName),
+          "layer": .string(Self.medallionLayer(schema: m.schemaName, scope: m.scope.label)),
           "scope": .string(m.scope.label),
           "audits": .array(m.audits.map(JSONValue.string)),
           "sql": .string(m.sqlBody),
@@ -410,36 +412,65 @@ struct LiveWebBackend: ArisooWebBackend {
           obj["freshness"] = .string(f.isStale ? "stale" : "fresh")
           if let age = f.ageMinutes { obj["ageMinutes"] = .number(age) }
         }
+        if let st = stats.tables[m.name.lowercased()] {
+          obj["rowCount"] = .integer(st.rows)
+          obj["sizeMB"] = .number(st.sizeMB)
+          obj["dataFiles"] = .integer(st.dataFiles)
+          obj["deleteFiles"] = .integer(st.deleteFiles)
+        }
         return .object(obj)
       }
       let parts = id.split(separator: ".")
       let schema = parts.count >= 2 ? String(parts[parts.count - 2]) : "external"
-      return .object([
+      var obj: [String: JSONValue] = [
         "id": .string(id),
         "label": .string(id),
         "kind": .string("source"),
         "schema": .string(schema),
+        "layer": .string(Self.medallionLayer(schema: schema, scope: "shared")),
         "scope": .string("external"),
         "audits": .array([]),
-      ])
+      ]
+      if let st = stats.tables[id.lowercased()] {
+        obj["rowCount"] = .integer(st.rows)
+        obj["sizeMB"] = .number(st.sizeMB)
+        obj["dataFiles"] = .integer(st.dataFiles)
+        obj["deleteFiles"] = .integer(st.deleteFiles)
+      }
+      return .object(obj)
     }
     return .object(["nodes": .array(nodes), "edges": .array(edges)])
   }
 
   func catalogMetadata() async throws -> JSONValue {
     let alias = ArisooEngine.sqlSingleQuoted(config.lake.alias)
-    let sql = """
+    let tblSQL = """
+      SELECT table_schema, table_name, table_type
+      FROM information_schema.tables
+      WHERE table_catalog = \(alias)
+        AND table_schema NOT LIKE 'sqlmesh__%'
+      ORDER BY table_schema, table_name
+      """
+    let colSQL = """
       SELECT table_schema, table_name, column_name, data_type
       FROM information_schema.columns
       WHERE table_catalog = \(alias)
         AND table_schema NOT LIKE 'sqlmesh__%'
       ORDER BY table_schema, table_name, ordinal_position
       """
-    let table = try await executor.query(
-      sql, budget: QueryBudget(maxRows: 5000, maxBytes: 512_000, timeoutSeconds: 15)
+    let tblMeta = try await executor.query(
+      tblSQL, budget: QueryBudget(maxRows: 1000, maxBytes: 128_000, timeoutSeconds: 15)
     )
+    let colTable = try await executor.query(
+      colSQL, budget: QueryBudget(maxRows: 8000, maxBytes: 768_000, timeoutSeconds: 15)
+    )
+    var tableTypes: [String: String] = [:]
+    for row in tblMeta.rows where row.count >= 3 {
+      let key = "\(row[0].textRepresentation).\(row[1].textRepresentation)"
+      tableTypes[key] = row[2].textRepresentation == "VIEW" ? "VIEW" : "TABLE"
+    }
     var schemas: [String: [String: [JSONValue]]] = [:]
-    for row in table.rows where row.count >= 4 {
+    for row in colTable.rows where row.count >= 4 {
       let s = row[0].textRepresentation
       let t = row[1].textRepresentation
       let c = row[2].textRepresentation
@@ -448,13 +479,227 @@ struct LiveWebBackend: ArisooWebBackend {
         .object(["name": .string(c), "type": .string(ty)])
       )
     }
+
+    let models = loadModelsSafe()
+    let modelMap = Dictionary(
+      models.map { ($0.name.lowercased(), $0) },
+      uniquingKeysWith: { first, _ in first }
+    )
+    let freshnessMap: [String: FreshnessStatus]
+    if let statuses = try? await FreshnessChecker.check(models: models, executor: executor) {
+      freshnessMap = Dictionary(
+        statuses.map { ($0.model.lowercased(), $0) },
+        uniquingKeysWith: { first, _ in first }
+      )
+    } else {
+      freshnessMap = [:]
+    }
+    let stats = await loadDuckLakeStorageStats()
+
+    var totalObjects = 0
+    var totalTables = 0
+    var totalViews = 0
+    var totalRows: Int64 = 0
+    var totalSizeMB = 0.0
+    var compactionAlerts = 0
+
     let schemaList = schemas.keys.sorted().map { s -> JSONValue in
       let tables = (schemas[s] ?? [:]).keys.sorted().map { t -> JSONValue in
-        .object(["name": .string(t), "columns": .array(schemas[s]?[t] ?? [])])
+        let full = "\(s).\(t)"
+        let key = full.lowercased()
+        let tType = tableTypes[full] ?? "TABLE"
+        totalObjects += 1
+        if tType == "VIEW" { totalViews += 1 } else { totalTables += 1 }
+        let m = modelMap[key]
+        let f = freshnessMap[key]
+        let st = stats.tables[key]
+        let avgFileMB = (st?.dataFiles ?? 0) > 0
+          ? (st?.sizeMB ?? 0) / Double(st!.dataFiles) : 0
+        let needsCompaction = (st?.deleteFiles ?? 0) > 0
+          || ((st?.dataFiles ?? 0) > 10 && avgFileMB < 2.0)
+        if needsCompaction { compactionAlerts += 1 }
+        if let st {
+          totalRows += st.rows
+          totalSizeMB += st.sizeMB
+        }
+        var obj: [String: JSONValue] = [
+          "name": .string(t),
+          "fullName": .string(full),
+          "type": .string(tType),
+          "layer": .string(Self.medallionLayer(schema: s, scope: m?.scope.label ?? "shared")),
+          "managed": .bool(m != nil),
+          "needsCompaction": .bool(needsCompaction),
+          "columns": .array(schemas[s]?[t] ?? []),
+          "columnCount": .integer(Int64((schemas[s]?[t] ?? []).count)),
+        ]
+        if let m {
+          obj["kind"] = .string(m.kind.rawValue)
+          obj["scope"] = .string(m.scope.label)
+          obj["auditsCount"] = .integer(Int64(m.audits.count))
+          if let doc = m.doc { obj["doc"] = .string(doc) }
+        }
+        if let f {
+          obj["freshness"] = .string(f.isStale ? "stale" : "fresh")
+          if let age = f.ageMinutes { obj["ageMinutes"] = .number(age) }
+        }
+        if let st {
+          obj["rowCount"] = .integer(st.rows)
+          obj["sizeMB"] = .number((st.sizeMB * 100).rounded() / 100)
+          obj["dataFiles"] = .integer(st.dataFiles)
+          obj["deleteFiles"] = .integer(st.deleteFiles)
+          obj["partitioned"] = .bool(st.partitioned)
+          obj["sorted"] = .bool(st.sorted)
+        }
+        return .object(obj)
       }
       return .object(["name": .string(s), "tables": .array(tables)])
     }
-    return .object(["catalog": .string(config.lake.alias), "schemas": .array(schemaList)])
+
+    let summary: [String: JSONValue] = [
+      "totalObjects": .integer(Int64(totalObjects)),
+      "totalTables": .integer(Int64(totalTables)),
+      "totalViews": .integer(Int64(totalViews)),
+      "totalRows": .integer(totalRows),
+      "totalSizeMB": .number((totalSizeMB * 10).rounded() / 10),
+      "activeDataFiles": .integer(stats.activeDataFiles),
+      "activeDeleteFiles": .integer(stats.activeDeleteFiles),
+      "snapshotsCount": .integer(stats.snapshotsCount),
+      "partitionedTables": .integer(stats.partitionedTables),
+      "sortedTables": .integer(stats.sortedTables),
+      "compactionAlerts": .integer(Int64(compactionAlerts)),
+    ]
+    return .object([
+      "catalog": .string(config.lake.alias),
+      "summary": .object(summary),
+      "schemas": .array(schemaList),
+    ])
+  }
+
+  func explainSQL(_ sql: String, analyze: Bool) async throws -> JSONValue {
+    let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: config.lake.alias)
+    try SQLReadOnlyGuard.validate(compiled.sql)
+    let prefix = analyze ? "EXPLAIN (ANALYZE, FORMAT JSON) " : "EXPLAIN (FORMAT JSON) "
+    let budget = QueryBudget.clampedMCP(maxRows: 50, maxBytes: 512_000, timeoutSeconds: 20)
+    let table = try await executor.query(prefix + compiled.sql, budget: budget)
+    let raw = table.rows.compactMap { $0.last?.textRepresentation }.joined(separator: "\n")
+    let parsed = try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
+    var obj: [String: JSONValue] = [
+      "mode": .string(analyze ? "analyze" : "explain"),
+      "elapsedMs": .number(table.elapsedMs),
+    ]
+    if let parsed { obj["plan"] = parsed } else { obj["rawText"] = .string(raw) }
+    if !compiled.usedFeatures.isEmpty { obj["compiledSql"] = .string(compiled.sql) }
+    return .object(obj)
+  }
+
+  private struct TableStorageStats: Sendable {
+    let rows: Int64
+    let sizeMB: Double
+    let dataFiles: Int64
+    let deleteFiles: Int64
+    let partitioned: Bool
+    let sorted: Bool
+  }
+
+  private struct DuckLakeStorageStats: Sendable {
+    var tables: [String: TableStorageStats] = [:]
+    var activeDataFiles: Int64 = 0
+    var activeDeleteFiles: Int64 = 0
+    var snapshotsCount: Int64 = 0
+    var partitionedTables: Int64 = 0
+    var sortedTables: Int64 = 0
+  }
+
+  private func loadDuckLakeStorageStats() async -> DuckLakeStorageStats {
+    guard config.lake.engine == .ducklake else { return DuckLakeStorageStats() }
+    let meta = ArisooEngine.sqlIdentifier("__ducklake_metadata_\(config.lake.alias)")
+    var result = DuckLakeStorageStats()
+    let tableSQL = """
+      SELECT s.schema_name, t.table_name,
+             coalesce(st.record_count, 0)::BIGINT,
+             coalesce(df.cnt, 0)::BIGINT,
+             coalesce(del.cnt, 0)::BIGINT,
+             coalesce(df.bytes, 0)::BIGINT,
+             (p.table_id IS NOT NULL),
+             (sr.table_id IS NOT NULL)
+      FROM \(meta).ducklake_table t
+      JOIN \(meta).ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
+      LEFT JOIN \(meta).ducklake_table_stats st ON st.table_id = t.table_id
+      LEFT JOIN (
+        SELECT table_id, count(*)::BIGINT AS cnt, coalesce(sum(file_size_bytes), 0)::BIGINT AS bytes
+        FROM \(meta).ducklake_data_file WHERE end_snapshot IS NULL GROUP BY table_id
+      ) df ON df.table_id = t.table_id
+      LEFT JOIN (
+        SELECT table_id, count(*)::BIGINT AS cnt
+        FROM \(meta).ducklake_delete_file WHERE end_snapshot IS NULL GROUP BY table_id
+      ) del ON del.table_id = t.table_id
+      LEFT JOIN (
+        SELECT DISTINCT table_id FROM \(meta).ducklake_partition_info WHERE end_snapshot IS NULL
+      ) p ON p.table_id = t.table_id
+      LEFT JOIN (
+        SELECT DISTINCT table_id FROM \(meta).ducklake_sort_info WHERE end_snapshot IS NULL
+      ) sr ON sr.table_id = t.table_id
+      WHERE t.end_snapshot IS NULL
+      """
+    if let tbl = try? await executor.query(
+      tableSQL, budget: QueryBudget(maxRows: 1000, maxBytes: 262_144, timeoutSeconds: 8)
+    ) {
+      for row in tbl.rows where row.count >= 8 {
+        let key = "\(row[0].textRepresentation).\(row[1].textRepresentation)".lowercased()
+        let rows = Self.int64(row[2])
+        let dataFiles = Self.int64(row[3])
+        let delFiles = Self.int64(row[4])
+        let bytes = Self.int64(row[5])
+        let partitioned = Self.boolVal(row[6])
+        let sorted = Self.boolVal(row[7])
+        result.tables[key] = TableStorageStats(
+          rows: rows, sizeMB: Double(bytes) / 1_048_576.0,
+          dataFiles: dataFiles, deleteFiles: delFiles,
+          partitioned: partitioned, sorted: sorted
+        )
+        result.activeDataFiles += dataFiles
+        result.activeDeleteFiles += delFiles
+        if partitioned { result.partitionedTables += 1 }
+        if sorted { result.sortedTables += 1 }
+      }
+    }
+    let snapSQL = "SELECT count(*)::BIGINT FROM \(meta).ducklake_snapshot"
+    if let snapTbl = try? await executor.query(
+      snapSQL, budget: QueryBudget(maxRows: 1, maxBytes: 128, timeoutSeconds: 5)
+    ), let first = snapTbl.rows.first?.first {
+      result.snapshotsCount = Self.int64(first)
+    }
+    return result
+  }
+
+  private static func int64(_ cell: CellValue) -> Int64 {
+    switch cell {
+    case .int64(let v): v
+    case .double(let v): Int64(v)
+    case .string(let s): Int64(s) ?? 0
+    default: 0
+    }
+  }
+
+  private static func boolVal(_ cell: CellValue) -> Bool {
+    switch cell {
+    case .bool(let b): b
+    case .string(let s): s.lowercased() == "true"
+    default: false
+    }
+  }
+
+  private static func medallionLayer(schema: String, scope: String) -> String {
+    if scope != "shared" && scope != "external" { return "tenant" }
+    switch schema.lowercased() {
+    case "raw", "external": return "raw"
+    case "ref", "dim": return "ref"
+    case "stg": return "stg"
+    case "fin", "ops", "macray": return "dds"
+    case "mart", "marts": return "mart"
+    case "sandbox": return "sandbox"
+    default: return "other"
+    }
   }
 
   func listSources() async -> [FederationSource] {

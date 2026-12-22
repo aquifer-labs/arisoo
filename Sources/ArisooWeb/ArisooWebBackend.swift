@@ -1,5 +1,6 @@
 import ArisooCore
 import ArisooSQL
+import Foundation
 
 /// Supplies project data and control-plane operations for the Arisoo web server.
 public protocol ArisooWebBackend: Sendable {
@@ -19,6 +20,9 @@ public protocol ArisooWebBackend: Sendable {
 
   /// Enforces the project's read-only SQL policy and applies the requested row limit.
   func runReadOnlySQL(_ sql: String, maxRows: Int) async throws -> QueryTable
+
+  /// Returns a structured DuckDB JSON execution plan (`EXPLAIN [ANALYZE] (FORMAT JSON)`).
+  func explainSQL(_ sql: String, analyze: Bool) async throws -> JSONValue
 
   // Extended Airflow/Dagster-grade control-plane methods with default implementations
   // so lightweight mocks and existing conformances remain source-compatible.
@@ -92,6 +96,19 @@ public extension ArisooWebBackend {
 
   func catalogMetadata() async throws -> JSONValue {
     .object(["schemas": .array([])])
+  }
+
+  func explainSQL(_ sql: String, analyze: Bool) async throws -> JSONValue {
+    let prefix = analyze ? "EXPLAIN (ANALYZE, FORMAT JSON) " : "EXPLAIN (FORMAT JSON) "
+    let table = try await runReadOnlySQL(prefix + sql, maxRows: 50)
+    let raw = table.rows.compactMap { $0.last?.textRepresentation }.joined(separator: "\n")
+    let parsed = (try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8)))
+    var obj: [String: JSONValue] = [
+      "mode": .string(analyze ? "analyze" : "explain"),
+      "elapsedMs": .number(table.elapsedMs),
+    ]
+    if let parsed { obj["plan"] = parsed } else { obj["rawText"] = .string(raw) }
+    return .object(obj)
   }
 
   func listSources() async -> [FederationSource] { [] }

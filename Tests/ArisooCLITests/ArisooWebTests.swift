@@ -211,6 +211,19 @@ struct ArisooWebTests {
     #expect(try backendFailure.json(status: 500).objectValue?["error"] != nil)
   }
 
+  @Test
+  func explainEndpointValidatesReadOnlyAndReturnsPlan() async throws {
+    let forbidden = try await request(
+      "/api/sql/explain", method: "POST", body: #"{"sql":"DROP TABLE x"}"#
+    )
+    #expect(try forbidden.json(status: 403).objectValue?["error"] != nil)
+    let ok = try await request(
+      "/api/sql/explain", method: "POST", body: #"{"sql":"SELECT 1","analyze":false}"#
+    )
+    let payload = try ok.json(status: 200).objectValue
+    #expect(payload?["mode"] == .string("explain"))
+  }
+
   @Test(arguments: [
     "Content-Length: 8\r\n\r\n{}",
     "Content-Length: -1\r\n\r\n",
@@ -414,6 +427,17 @@ private struct MockWebBackend: ArisooWebBackend, QueryExecutor {
       truncated: false,
       elapsedMs: 1.25
     )
+  }
+
+  func explainSQL(_ sql: String, analyze: Bool) async throws -> JSONValue {
+    guard sql.uppercased().hasPrefix("SELECT") else {
+      throw ArisooError.securityViolation("Read-only.")
+    }
+    return .object([
+      "mode": .string(analyze ? "analyze" : "explain"),
+      "elapsedMs": .number(0.5),
+      "plan": .array([]),
+    ])
   }
 
   func query(_ sql: String, budget: QueryBudget) async throws -> QueryTable {

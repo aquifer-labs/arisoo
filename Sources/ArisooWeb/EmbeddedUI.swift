@@ -141,6 +141,7 @@ enum EmbeddedUI {
               <div class="toolbar">
                 <div id="dag-view-mode" class="segmented" role="group" aria-label="Lineage mode">
                   <button type="button" data-mode="domain" class="active" title="High-level architecture view grouped by domain schema">Domain Map</button>
+                  <button type="button" data-mode="medallion" title="Left-to-right medallion layers with table stats">Medallion</button>
                   <button type="button" data-mode="focus" title="Show only upstream and downstream neighbors of the selected asset">Focused Asset</button>
                   <button type="button" data-mode="full" title="Render all assets with crossing-reduced layer layout">Full Graph</button>
                 </div>
@@ -219,6 +220,7 @@ enum EmbeddedUI {
               <div class="toolbar">
                 <div id="model-subtabs" class="subtabs">
                   <button type="button" data-subtab="models" class="active">Models</button>
+                  <button type="button" data-subtab="catalog">Catalog</button>
                   <button type="button" data-subtab="audits">Audits</button>
                   <button type="button" data-subtab="plan">Plan</button>
                 </div>
@@ -269,7 +271,8 @@ enum EmbeddedUI {
                   <div class="toolbar" style="margin-top:.5rem;">
                     <button type="submit" class="btn primary" title="Execute read-only SQL query (Cmd+Enter)">Run Query</button>
                     <button type="button" id="sql-compile" class="btn sm" title="Show the compiled DuckDB SQL without running it">Compile Preview</button>
-                    <button type="button" id="sql-explain" class="btn ghost sm" title="Inspect query execution plan">Explain</button>
+                    <button type="button" id="sql-explain" class="btn ghost sm" title="Inspect structured physical execution plan">Explain</button>
+                    <button type="button" id="sql-analyze" class="btn ghost sm" title="Run query with operator timings and row counts">Analyze</button>
                     <select id="sql-limit" aria-label="Row limit" title="Maximum rows returned">
                       <option value="50">50 rows</option>
                       <option value="100" selected>100 rows</option>

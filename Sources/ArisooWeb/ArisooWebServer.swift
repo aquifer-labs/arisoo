@@ -434,6 +434,18 @@ private struct HTTPRequest {
           !query.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { throw HTTPFailure.badRequest("Expected SQL string.") }
         return try .json(backend.compileSQL(query.sql, params: query.params ?? [:]))
+      case "/api/sql/explain":
+        try require("POST")
+        guard let req = try? JSONDecoder().decode(ExplainRequest.self, from: body),
+          !req.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw HTTPFailure.badRequest("Expected SQL string.") }
+        let compiled = try ArisooSQLCompiler.compile(req.sql, params: req.params ?? [:])
+        var result = try await backend.explainSQL(compiled.sql, analyze: req.analyze ?? false)
+        if case .object(var dict) = result, !compiled.usedFeatures.isEmpty {
+          dict["compiledSql"] = .string(compiled.sql)
+          result = .object(dict)
+        }
+        return try .json(result)
       case "/api/sql":
         try require("POST")
         guard let query = try? JSONDecoder().decode(SQLRequest.self, from: body),
@@ -581,6 +593,12 @@ private struct SQLRequest: Decodable {
     case maxRows = "max_rows"
     case params
   }
+}
+
+private struct ExplainRequest: Decodable {
+  let sql: String
+  let analyze: Bool?
+  let params: [String: String]?
 }
 
 private struct TriggerRequest: Decodable {

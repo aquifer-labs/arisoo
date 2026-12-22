@@ -43,10 +43,16 @@ enum EmbeddedUIScript {
       modelSchema: '',
       modelKind: '',
       modelFresh: '',
+      catalog: null,
+      catLayer: '',
+      catType: '',
+      catHealth: '',
       opsSubTab: 'cluster',
       sqlTabs: [],
       activeSqlTab: 0,
       lastQueryResult: null,
+      explainResult: null,
+      explainView: 'tree',
       sqlSortCol: -1,
       sqlSortAsc: true,
       sqlResultFilter: '',
@@ -1185,8 +1191,19 @@ enum EmbeddedUIScript {
       if (state.dagInspectorTab === 'details') {
         const badges = el('div', null, 'chip-list');
         badges.append(el('span', node.kind, 'pill'), el('span', node.schema, 'pill'), el('span', 'scope: ' + node.scope, 'pill'));
+        if (node.layer) badges.append(el('span', node.layer, 'pill accent'));
+        if (node.rowCount != null) badges.append(el('span', fmtCount(node.rowCount) + ' rows', 'pill'));
+        if (node.sizeMB != null && node.sizeMB > 0) badges.append(el('span', node.sizeMB.toFixed(1) + ' MB', 'pill'));
+        if (node.deleteFiles > 0) badges.append(el('span', node.deleteFiles + ' del files', 'pill warn'));
         box.append(badges);
         if (node.doc) box.append(el('p', node.doc, 'muted'));
+        const qAct = el('div', null, 'toolbar'); qAct.style.marginBottom = '.55rem';
+        const prevBtn = el('button', 'Preview SQL', 'btn sm'); prevBtn.type = 'button';
+        prevBtn.addEventListener('click', () => openInSQLExplorer('SELECT * FROM ' + node.id + ' LIMIT 100', node.label));
+        const expBtn = el('button', 'Explain', 'btn ghost sm'); expBtn.type = 'button';
+        expBtn.addEventListener('click', () => { openInSQLExplorer('SELECT * FROM ' + node.id + ' LIMIT 100', node.label); setTimeout(() => runExplain(false), 60); });
+        qAct.append(prevBtn, expBtn);
+        box.append(qAct);
         const addLinks = (title, list) => {
           box.append(el('h3', title + ' (' + list.length + ')'));
           const chips = el('div', null, 'chip-list');
@@ -1287,6 +1304,81 @@ enum EmbeddedUIScript {
       renderInspector(null);
     }
 
+    function fmtCount(n) {
+      if (n == null) return '-';
+      const v = Number(n);
+      if (v >= 1e6) return (v / 1e6).toFixed(1) + 'M';
+      if (v >= 1e3) return (v / 1e3).toFixed(1) + 'k';
+      return String(v);
+    }
+
+    function drawMedallionMap(allNodes, area) {
+      const colsDef = [
+        ['raw', 'RAW / SOURCES'],
+        ['ref', 'REF / DIM'],
+        ['stg', 'STG'],
+        ['dds', 'DDS (FIN / OPS)'],
+        ['mart', 'MARTS'],
+        ['tenant', 'TENANTS'],
+      ];
+      const byCol = new Map(colsDef.map(([k]) => [k, []]));
+      for (const n of allNodes.values()) {
+        const lk = byCol.has(n.layer) ? n.layer : (n.kind === 'source' ? 'raw' : n.kind === 'seed' ? 'ref' : 'dds');
+        byCol.get(lk).push(n);
+      }
+      const activeCols = colsDef.filter(([k]) => byCol.get(k).length > 0);
+      const colW = 248, colGap = 44, nodeH = 54, nodeGap = 12, padX = 28, padTop = 52;
+      let maxRows = 1;
+      activeCols.forEach(([k], ci) => {
+        const arr = byCol.get(k).sort((a, b) => a.label.localeCompare(b.label));
+        maxRows = Math.max(maxRows, arr.length);
+        arr.forEach((n, ri) => {
+          n.x = padX + ci * (colW + colGap);
+          n.y = padTop + ri * (nodeH + nodeGap);
+        });
+      });
+      const w = Math.max(820, padX * 2 + activeCols.length * (colW + colGap));
+      const h = Math.max(380, padTop + maxRows * (nodeH + nodeGap) + 32);
+      const svg = svgEl('svg', { width: w, height: h, role: 'group', 'aria-label': 'Medallion layers lineage' });
+      svg.append(makeFlowDefs());
+      activeCols.forEach(([k, title], ci) => {
+        const x = padX + ci * (colW + colGap);
+        svg.append(svgEl('rect', { x: x - 8, y: 12, width: colW + 16, height: h - 24, rx: 12, fill: 'var(--bg-inset)', stroke: 'var(--border)', 'stroke-width': 1 }));
+        const hdr = svgEl('text', { class: 'dag-layer-hdr', x: x + 2, y: 34 });
+        hdr.textContent = title + ' (' + byCol.get(k).length + ')';
+        svg.append(hdr);
+      });
+      const sel = state.dagSelected ? allNodes.get(state.dagSelected) : null;
+      for (const from of allNodes.values()) {
+        for (const to of from.next) {
+          const x1 = from.x + colW, y1 = from.y + nodeH / 2, x2 = to.x, y2 = to.y + nodeH / 2, mx = (x1 + x2) / 2;
+          const d = 'M ' + x1 + ' ' + y1 + ' C ' + mx + ' ' + y1 + ' ' + mx + ' ' + y2 + ' ' + x2 + ' ' + y2;
+          const hot = sel && (from.id === sel.id || to.id === sel.id);
+          svg.append(svgEl('path', { d, class: 'edge-pipe' + (hot ? ' hot' : '') }));
+          if (hot) svg.append(svgEl('path', { d, class: 'edge-stream hot' }));
+        }
+      }
+      for (const n of allNodes.values()) {
+        const isSel = sel && sel.id === n.id;
+        const g = svgEl('g', { class: 'g-node' + (isSel ? ' selected' : ''), tabindex: 0, role: 'button', transform: 'translate(' + n.x + ' ' + n.y + ')' });
+        g.append(svgEl('rect', { class: 'bg', width: colW, height: nodeH, rx: 9 }));
+        const dotColor = n.freshness === 'stale' ? 'var(--bad-dot)' : n.deleteFiles > 0 ? 'var(--warn-dot)' : n.kind === 'source' ? 'var(--info-dot)' : n.kind === 'seed' ? 'var(--good-dot)' : 'var(--accent)';
+        g.append(svgEl('circle', { cx: 13, cy: nodeH / 2, r: 4, fill: dotColor }));
+        const lbl = svgEl('text', { class: 'title', x: 24, y: 22 }); lbl.textContent = n.label.length > 29 ? n.label.slice(0, 28) + '...' : n.label;
+        const parts = [n.kind];
+        if (n.rowCount != null) parts.push(fmtCount(n.rowCount) + ' rows');
+        if (n.sizeMB != null && n.sizeMB >= 0.1) parts.push(n.sizeMB.toFixed(1) + ' MB');
+        const meta = svgEl('text', { class: 'meta', x: 24, y: 39 }); meta.textContent = parts.join(' / ');
+        g.append(lbl, meta);
+        g.addEventListener('click', () => { state.dagSelected = state.dagSelected === n.id ? null : n.id; drawGraph(state.graph); });
+        svg.append(g);
+      }
+      area.replaceChildren(svg);
+      applyDagTransform();
+      renderInspector(sel);
+      byId('node-detail').textContent = 'Medallion Map: ' + allNodes.size + ' objects across ' + activeCols.length + ' layers. Click any asset to inspect storage stats, SQL, and lineage.';
+    }
+
     function drawGraph(graph) {
       state.graph = graph || { nodes: [], edges: [] };
       const area = byId('lineage');
@@ -1297,8 +1389,10 @@ enum EmbeddedUIScript {
         const schema = value.schema || (id.includes('.') ? id.split('.')[0] : 'main');
         allNodes.set(id, {
           id, label: String(value.label ?? id), kind: value.kind || 'model',
-          schema, scope: value.scope || 'shared', doc: value.doc || '',
+          schema, layer: value.layer || schema, scope: value.scope || 'shared', doc: value.doc || '',
           sql: value.sql || '', audits: value.audits || [], freshness: value.freshness || '',
+          rowCount: value.rowCount ?? null, sizeMB: value.sizeMB ?? null,
+          dataFiles: value.dataFiles ?? null, deleteFiles: value.deleteFiles ?? 0,
           depth: 0, pending: 0, next: [], previous: [],
         });
       }
@@ -1313,6 +1407,10 @@ enum EmbeddedUIScript {
 
       if (state.dagViewMode === 'domain') {
         drawDomainMap(allNodes, area);
+        return;
+      }
+      if (state.dagViewMode === 'medallion') {
+        drawMedallionMap(allNodes, area);
         return;
       }
 
@@ -1376,10 +1474,123 @@ enum EmbeddedUIScript {
       byId('node-detail').textContent = 'Showing ' + visible.length + ' assets across ' + layers.length + ' layers (crossing-reduced layout).';
     }
 
+    function openCatalogDrawer(schemaName, tbl) {
+      const box = el('div');
+      const badges = el('div', null, 'chip-list');
+      badges.append(el('span', tbl.type || 'TABLE', 'pill'), el('span', tbl.layer || schemaName, 'pill accent'));
+      if (tbl.scope) badges.append(el('span', 'scope: ' + tbl.scope, 'pill'));
+      if (tbl.partitioned) badges.append(el('span', 'partitioned', 'pill good'));
+      if (tbl.sorted) badges.append(el('span', 'sorted', 'pill good'));
+      if (tbl.needsCompaction) badges.append(el('span', 'needs compaction', 'pill warn'));
+      if (tbl.freshness) badges.append(statusPill(tbl.freshness));
+      box.append(badges);
+      if (tbl.doc) box.append(el('p', tbl.doc, 'muted'));
+
+      const kpis = el('div', null, 'cat-kpis');
+      const addKpi = (k, v, s) => { const c = el('div', null, 'cat-kpi'); c.append(el('div', k, 'k'), el('div', v, 'v'), s ? el('div', s, 's') : ''); kpis.append(c); };
+      if (tbl.rowCount != null) addKpi('Rows', fmtCount(tbl.rowCount), String(tbl.rowCount));
+      if (tbl.sizeMB != null) addKpi('Parquet Size', tbl.sizeMB.toFixed(2) + ' MB', '');
+      if (tbl.dataFiles != null) addKpi('Files', tbl.dataFiles + ' data', (tbl.deleteFiles || 0) + ' delete');
+      addKpi('Columns', String((tbl.columns || []).length), tbl.managed ? 'managed model' : 'source table');
+      box.append(kpis);
+
+      const act = el('div', null, 'toolbar'); act.style.marginBottom = '.75rem';
+      const q = 'SELECT * FROM "' + schemaName + '"."' + tbl.name + '" LIMIT 100';
+      const prevBtn = el('button', 'Preview 100 Rows', 'btn primary sm'); prevBtn.type = 'button';
+      prevBtn.addEventListener('click', () => { closeDrawer(); openInSQLExplorer(q, tbl.fullName || tbl.name); runSQL(q); });
+      const expBtn = el('button', 'Explain', 'btn sm'); expBtn.type = 'button';
+      expBtn.addEventListener('click', () => { closeDrawer(); openInSQLExplorer(q, tbl.fullName || tbl.name); setTimeout(() => runExplain(false), 60); });
+      const linBtn = el('button', 'Lineage', 'btn ghost sm'); linBtn.type = 'button';
+      linBtn.addEventListener('click', () => { closeDrawer(); state.dagSelected = schemaName + '.' + tbl.name; state.dagViewMode = 'focus'; selectTab(byId('tab-dag')); });
+      act.append(prevBtn, expBtn, linBtn);
+      box.append(act);
+
+      box.append(el('h3', 'Columns (' + (tbl.columns || []).length + ')'));
+      table(box, ['Column', 'Type'], (tbl.columns || []).map(c => [el('span', c.name, 'mono'), el('span', c.type, 'mono muted')]), 'No columns.');
+      openDrawer(schemaName + '.' + tbl.name, box);
+    }
+
+    async function renderCatalogSubTab(list) {
+      if (!state.catalog) {
+        message(list, 'Loading catalog metadata...');
+        try { state.catalog = await api('catalog'); }
+        catch (e) { message(list, e.message, true); return; }
+      }
+      const cat = state.catalog;
+      const sum = cat.summary || {};
+      const wrap = el('div');
+
+      const kpis = el('div', null, 'cat-kpis');
+      const addKpi = (k, v, s) => { const c = el('div', null, 'cat-kpi'); c.append(el('div', k, 'k'), el('div', v, 'v'), el('div', s, 's')); kpis.append(c); };
+      addKpi('Objects', String(sum.totalObjects || 0), (sum.totalTables || 0) + ' tables / ' + (sum.totalViews || 0) + ' views');
+      addKpi('Total Rows', fmtCount(sum.totalRows || 0), 'across DuckLake tables');
+      addKpi('Parquet Size', (sum.totalSizeMB || 0).toFixed(1) + ' MB', (sum.snapshotsCount || 0) + ' snapshots');
+      addKpi('Data / Delete Files', String(sum.activeDataFiles || 0), (sum.activeDeleteFiles || 0) + ' delete files');
+      addKpi('Partitioned', String(sum.partitionedTables || 0), (sum.sortedTables || 0) + ' sorted tables');
+      addKpi('Compaction Alerts', String(sum.compactionAlerts || 0), 'delete files or small fragments');
+      wrap.append(kpis);
+
+      const bar = el('div', null, 'toolbar'); bar.style.marginBottom = '.65rem';
+      const layerSel = el('select');
+      ['', 'raw', 'ref', 'stg', 'dds', 'mart', 'sandbox', 'other'].forEach(l => { const o = el('option', l || 'All layers'); o.value = l; layerSel.append(o); });
+      layerSel.value = state.catLayer;
+      layerSel.addEventListener('change', () => { state.catLayer = layerSel.value; renderCatalogSubTab(list); });
+      const typeSel = el('select');
+      [['', 'All types'], ['TABLE', 'Tables'], ['VIEW', 'Views']].forEach(([v, t]) => { const o = el('option', t); o.value = v; typeSel.append(o); });
+      typeSel.value = state.catType;
+      typeSel.addEventListener('change', () => { state.catType = typeSel.value; renderCatalogSubTab(list); });
+      const hSel = el('select');
+      [['', 'All health'], ['compact', 'Needs compaction'], ['stale', 'Stale']].forEach(([v, t]) => { const o = el('option', t); o.value = v; hSel.append(o); });
+      hSel.value = state.catHealth;
+      hSel.addEventListener('change', () => { state.catHealth = hSel.value; renderCatalogSubTab(list); });
+      const rBtn = el('button', 'Refresh Stats', 'btn ghost sm'); rBtn.type = 'button';
+      rBtn.addEventListener('click', async () => { state.catalog = null; await renderCatalogSubTab(list); });
+      bar.append(layerSel, typeSel, hSel, rBtn);
+      wrap.append(bar);
+
+      const needle = (byId('model-search').value || '').toLowerCase();
+      const rows = [];
+      for (const s of cat.schemas || []) {
+        for (const t of s.tables || []) {
+          const full = (t.fullName || (s.name + '.' + t.name));
+          if (state.catLayer && t.layer !== state.catLayer) continue;
+          if (state.catType && t.type !== state.catType) continue;
+          if (state.catHealth === 'compact' && !t.needsCompaction) continue;
+          if (state.catHealth === 'stale' && t.freshness !== 'stale') continue;
+          if (needle && !full.toLowerCase().includes(needle) && !(t.doc || '').toLowerCase().includes(needle)) continue;
+          rows.push({ schema: s.name, tbl: t, full });
+        }
+      }
+      const tblWrap = el('div');
+      table(tblWrap, ['Object', 'Layer', 'Type', 'Rows', 'Size', 'Files', 'Flags'],
+        rows.map(({ tbl, full }) => {
+          const flags = el('div', null, 'toolbar');
+          if (tbl.partitioned) flags.append(el('span', 'PART', 'pill good'));
+          if (tbl.sorted) flags.append(el('span', 'SORT', 'pill'));
+          if (tbl.needsCompaction) flags.append(el('span', 'COMPACT', 'pill warn'));
+          if (tbl.freshness === 'stale') flags.append(statusPill('stale'));
+          return [
+            el('span', full, 'mono'),
+            el('span', tbl.layer || '-', 'pill'),
+            el('span', tbl.type, 'pill'),
+            tbl.rowCount != null ? fmtCount(tbl.rowCount) : '-',
+            tbl.sizeMB != null ? tbl.sizeMB.toFixed(2) + ' MB' : '-',
+            tbl.dataFiles != null ? tbl.dataFiles + (tbl.deleteFiles ? ' / ' + tbl.deleteFiles + 'd' : '') : '-',
+            flags,
+          ];
+        }), 'No catalog objects match filters.', idx => openCatalogDrawer(rows[idx].schema, rows[idx].tbl));
+      wrap.append(tblWrap);
+      list.replaceChildren(wrap);
+    }
+
     // Models & Audits
     function renderModelsView() {
       for (const b of byId('model-subtabs').querySelectorAll('button')) b.classList.toggle('active', b.dataset.subtab === state.modelSubTab);
       const list = byId('model-list');
+      if (state.modelSubTab === 'catalog') {
+        renderCatalogSubTab(list);
+        return;
+      }
       if (state.modelSubTab === 'audits') {
         if (state.auditResults) {
           table(list, ['Audit', 'Result', 'Failing Rows', 'Error'],
@@ -1508,17 +1719,25 @@ enum EmbeddedUIScript {
         for (const schema of cat.schemas || []) {
           const tbls = (schema.tables || []).filter(t => !needle || (schema.name + '.' + t.name).toLowerCase().includes(needle));
           if (!tbls.length) continue;
-          const det = el('details', null, 'cat-schema'); det.open = !!needle || frag.childNodes.length < 3;
+          const det = el('details', null, 'cat-schema'); det.open = !!needle || frag.childNodes.length < 2;
           det.append(el('summary', schema.name + ' (' + tbls.length + ')'));
           for (const tbl of tbls) {
-            const btn = el('button', tbl.name, 'cat-tbl mono'); btn.type = 'button';
-            btn.addEventListener('click', () => { const q = 'SELECT * FROM "' + schema.name + '"."' + tbl.name + '" LIMIT 50'; byId('query').value = q; state.sqlTabs[state.activeSqlTab].sql = q; saveSqlTabs(); });
-            det.append(btn);
-            for (const col of (tbl.columns || []).slice(0, 12)) {
+            const tw = el('details', null, 'cat-tbl-wrap');
+            const sum = el('summary');
+            const badge = el('span', tbl.type === 'VIEW' ? 'V' : 'T', 'cat-badge' + (tbl.type === 'VIEW' ? ' v' : ''));
+            const nm = el('button', tbl.name, 'cat-name mono'); nm.type = 'button'; nm.title = 'Load SELECT * LIMIT 50';
+            nm.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); const q = 'SELECT * FROM "' + schema.name + '"."' + tbl.name + '" LIMIT 50'; byId('query').value = q; state.sqlTabs[state.activeSqlTab].sql = q; saveSqlTabs(); });
+            const st = el('span', tbl.rowCount != null ? fmtCount(tbl.rowCount) : '', 'cat-stat mono');
+            const info = el('button', 'i', 'cat-info'); info.type = 'button'; info.title = 'Inspect table metadata';
+            info.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); openCatalogDrawer(schema.name, tbl); });
+            sum.append(badge, nm, st, info);
+            tw.append(sum);
+            for (const col of (tbl.columns || []).slice(0, 24)) {
               const c = el('div', col.name + ': ' + col.type, 'cat-col mono');
               c.addEventListener('click', () => { const ta = byId('query'); const s = ta.selectionStart ?? ta.value.length; ta.value = ta.value.slice(0, s) + col.name + ta.value.slice(ta.selectionEnd ?? s); ta.focus(); saveSqlTabs(); });
-              det.append(c);
+              tw.append(c);
             }
+            det.append(tw);
           }
           frag.append(det);
         }
@@ -1564,7 +1783,113 @@ enum EmbeddedUIScript {
     byId('query-form').addEventListener('submit', ev => { ev.preventDefault(); runSQL(byId('query').value); });
     byId('query').addEventListener('keydown', ev => { if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') { ev.preventDefault(); runSQL(byId('query').value); } });
     byId('sql-compile').addEventListener('click', async () => { try { const res = await api('sql/compile', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sql: byId('query').value }) }); byId('compiled-preview').hidden = false; byId('compiled-sql').textContent = res.sql; byId('query-status').textContent = 'Features: ' + ((res.usedFeatures || []).join(', ') || 'plain DuckDB'); } catch (e) { toast(e.message, true); } });
-    byId('sql-explain').addEventListener('click', () => runSQL('EXPLAIN ' + byId('query').value));
+    function opCategory(name) {
+      const n = String(name || '').toUpperCase();
+      if (n.includes('SCAN')) return 'scan';
+      if (n.includes('JOIN') || n.includes('CROSS_PRODUCT')) return 'join';
+      if (n.includes('AGGREGATE') || n.includes('GROUP')) return 'agg';
+      if (n.includes('FILTER')) return 'filter';
+      if (n.includes('CTE')) return 'cte';
+      return '';
+    }
+    function walkExplainStats(node, acc) {
+      if (!node || typeof node !== 'object') return;
+      acc.ops += 1;
+      const t = Number(node.operator_timing ?? node.timing ?? 0);
+      const card = Number(node.operator_cardinality ?? node.extra_info?.['Estimated Cardinality'] ?? 0);
+      if (card > acc.maxRows) acc.maxRows = card;
+      if (t >= acc.slowestTime && (t > 0 || !acc.slowest)) { acc.slowestTime = t; acc.slowest = node.operator_name || node.name || '-'; }
+      acc.totalTime += t;
+      for (const ch of node.children || []) walkExplainStats(ch, acc);
+    }
+    function buildExplainNode(node, totalTime, depth) {
+      const det = el('details', null, 'explain-node');
+      det.open = depth < 5;
+      const sum = el('summary');
+      const row = el('div', null, 'explain-row');
+      const opName = node.operator_name || node.name || 'OPERATOR';
+      const opPill = el('span', opName, 'explain-op ' + opCategory(opName));
+      row.append(opPill);
+      const card = node.operator_cardinality ?? node.extra_info?.['Estimated Cardinality'];
+      if (card != null && card !== '') row.append(el('span', fmtCount(card) + ' rows', 'pill'));
+      const timing = Number(node.operator_timing ?? 0);
+      if (timing > 0) {
+        const pct = totalTime > 0 ? Math.min(100, (timing / totalTime) * 100) : 0;
+        row.append(el('span', (timing * 1000).toFixed(2) + ' ms (' + pct.toFixed(0) + '%)', 'pill accent'));
+      }
+      sum.append(row);
+      const extra = node.extra_info || {};
+      const detailParts = [];
+      for (const [k, v] of Object.entries(extra)) {
+        if (k === 'Estimated Cardinality') continue;
+        const txt = Array.isArray(v) ? v.join(', ') : (typeof v === 'object' ? JSON.stringify(v) : String(v));
+        if (txt) detailParts.push(k + ': ' + (txt.length > 120 ? txt.slice(0, 118) + '...' : txt));
+      }
+      if (detailParts.length) sum.append(el('div', detailParts.join(' | '), 'explain-meta mono'));
+      if (timing > 0 && totalTime > 0) {
+        const bar = el('div', null, 'explain-bar');
+        const fill = el('div'); fill.style.width = Math.max(2, Math.min(100, (timing / totalTime) * 100)) + '%';
+        bar.append(fill); sum.append(bar);
+      }
+      det.append(sum);
+      const kids = node.children || [];
+      if (kids.length) {
+        const kidWrap = el('div', null, 'explain-children');
+        kids.forEach(k => kidWrap.append(buildExplainNode(k, totalTime, depth + 1)));
+        det.append(kidWrap);
+      }
+      return det;
+    }
+    function renderExplainPlan() {
+      const res = state.explainResult; if (!res) return;
+      const target = byId('query-result');
+      const card = el('div', null, 'surface-card explain-panel');
+      const head = el('div', null, 'explain-head');
+      head.append(el('strong', res.mode === 'analyze' ? 'Execution Plan (ANALYZE)' : 'Logical / Physical Plan (EXPLAIN)'));
+      const toggle = el('div', null, 'segmented');
+      for (const [k, lbl] of [['tree', 'Visual Tree'], ['raw', 'Raw JSON']]) {
+        const b = el('button', lbl, state.explainView === k ? 'active' : ''); b.type = 'button';
+        b.addEventListener('click', () => { state.explainView = k; renderExplainPlan(); });
+        toggle.append(b);
+      }
+      head.append(toggle);
+      card.append(head);
+      const roots = Array.isArray(res.plan) ? res.plan : (res.plan ? [res.plan] : []);
+      const acc = { ops: 0, totalTime: 0, maxRows: 0, slowest: '-', slowestTime: 0 };
+      roots.forEach(r => walkExplainStats(r, acc));
+      const kpis = el('div', null, 'cat-kpis');
+      const addKpi = (k, v, s) => { const c = el('div', null, 'cat-kpi'); c.append(el('div', k, 'k'), el('div', v, 'v'), el('div', s, 's')); kpis.append(c); };
+      addKpi('Operators', String(acc.ops), res.mode === 'analyze' ? 'actual execution' : 'estimated plan');
+      addKpi('Peak Rows', fmtCount(acc.maxRows), 'operator cardinality');
+      addKpi('Wall Time', fmtDuration(res.elapsedMs || 0), acc.totalTime > 0 ? (acc.totalTime * 1000).toFixed(1) + ' ms op sum' : 'no timings (use Analyze)');
+      addKpi('Heaviest Op', acc.slowest || '-', acc.slowestTime > 0 ? (acc.slowestTime * 1000).toFixed(2) + ' ms' : 'plan only');
+      card.append(kpis);
+      if (state.explainView === 'raw' || !roots.length) {
+        card.append(el('pre', res.plan ? JSON.stringify(res.plan, null, 2) : (res.rawText || 'No plan.'), 'explain-raw'));
+      } else {
+        const tree = el('div', null, 'explain-tree');
+        const denom = acc.totalTime > 0 ? acc.totalTime : 0;
+        roots.forEach(r => tree.append(buildExplainNode(r, denom, 0)));
+        card.append(tree);
+      }
+      target.replaceChildren(card);
+    }
+    async function runExplain(analyze) {
+      const sqlText = byId('query').value;
+      const status = byId('query-status'); byId('query-result').replaceChildren();
+      status.className = 'muted'; status.textContent = analyze ? 'Analyzing...' : 'Planning...';
+      try {
+        const res = await api('sql/explain', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sql: sqlText, analyze: !!analyze }) });
+        state.explainResult = res; state.explainView = 'tree';
+        byId('sql-copy-tsv').hidden = true; byId('sql-download-csv').hidden = true; byId('sql-result-filter').hidden = true;
+        byId('compiled-preview').hidden = !res.compiledSql;
+        if (res.compiledSql) byId('compiled-sql').textContent = res.compiledSql;
+        status.textContent = (analyze ? 'Analyzed' : 'Planned') + ' in ' + fmtDuration(res.elapsedMs || 0);
+        renderExplainPlan();
+      } catch (e) { status.className = 'error'; status.textContent = e.message; }
+    }
+    byId('sql-explain').addEventListener('click', () => runExplain(false));
+    byId('sql-analyze').addEventListener('click', () => runExplain(true));
     byId('sql-copy-tsv').addEventListener('click', async () => { const r = state.lastQueryResult; if (!r) return; await navigator.clipboard.writeText([r.columns.map(c => c.name).join('\t'), ...r.rows.map(row => row.map(v => v == null ? '' : String(v)).join('\t'))].join('\n')); toast('Copied TSV'); });
     byId('sql-download-csv').addEventListener('click', () => { const r = state.lastQueryResult; if (!r) return; const esc = v => '"' + String(v ?? '').replace(/"/g, '""') + '"'; const url = URL.createObjectURL(new Blob([[r.columns.map(c => esc(c.name)).join(','), ...r.rows.map(row => row.map(esc).join(','))].join('\n')], { type: 'text/csv' })); const a = el('a'); a.href = url; a.download = 'arisoo-query.csv'; a.click(); URL.revokeObjectURL(url); });
 
