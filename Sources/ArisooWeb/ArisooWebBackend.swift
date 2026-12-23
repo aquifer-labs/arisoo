@@ -50,6 +50,7 @@ public protocol ArisooWebBackend: Sendable {
   func listVariables() async throws -> [VariableRecord]
   func setVariable(key: String, value: String, description: String?) async throws
   func deleteVariable(key: String) async throws
+  func secretNamespaces() async -> [String]
   func listSecrets() async -> [SecretDescriptor]
   func setSecret(name: String, value: String, namespace: String) async throws
   func deleteSecret(name: String, namespace: String) async throws
@@ -155,6 +156,8 @@ public extension ArisooWebBackend {
   func deleteVariable(key: String) async throws {
     throw ArisooError.executionFailed("Variables storage is not supported by this backend.")
   }
+
+  func secretNamespaces() async -> [String] { [SecretNamespaceSpec.defaultArisoo.id] }
 
   func listSecrets() async -> [SecretDescriptor] { [] }
 

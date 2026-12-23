@@ -1932,7 +1932,12 @@ enum EmbeddedUIScript {
 
     async function loadSecrets() {
       try {
-        state.secrets = await api('secrets');
+        const [secrets, namespaces] = await Promise.all([
+          api('secrets'),
+          api('secrets/namespaces').catch(() => ['arisoo']),
+        ]);
+        state.secrets = secrets;
+        state.secretNamespaces = Array.isArray(namespaces) && namespaces.length ? namespaces : ['arisoo'];
         table(byId('secrets-list'), ['Secret Name', 'Namespace', 'Source', 'Status', 'Actions'],
           state.secrets.map(s => {
             const act = el('div', null, 'toolbar');
@@ -1949,11 +1954,13 @@ enum EmbeddedUIScript {
           }), 'No secrets found in macOS Keychain.');
       } catch (e) { message(byId('secrets-list'), e.message, true); }
     }
-    function openSecretDrawer(presetName = '', presetNS = 'homelab/arisoo') {
+    function openSecretDrawer(presetName = '', presetNS = '') {
+      const namespaces = state.secretNamespaces && state.secretNamespaces.length ? state.secretNamespaces : ['arisoo'];
+      const selectedNS = presetNS && namespaces.includes(presetNS) ? presetNS : namespaces[0];
       const form = el('form'); form.style.display = 'flex'; form.style.flexDirection = 'column'; form.style.gap = '.65rem';
       const nLbl = el('label', 'Secret Name', 'field'); const name = el('input'); name.type = 'text'; name.value = presetName; name.required = true; name.placeholder = 'postgres_password'; nLbl.append(name);
       const nsLbl = el('label', 'Keychain Namespace', 'field'); const ns = el('select');
-      ['homelab/arisoo', 'homelab/windmill'].forEach(v => { const o = el('option', v); o.value = v; ns.append(o); }); ns.value = presetNS; nsLbl.append(ns);
+      namespaces.forEach(v => { const o = el('option', v); o.value = v; ns.append(o); }); ns.value = selectedNS; nsLbl.append(ns);
       const vLbl = el('label', 'Secret Value (write-only, never shown again)', 'field'); const val = el('input'); val.type = 'password'; val.required = true; vLbl.append(val);
       const sub = el('button', 'Save to macOS Keychain', 'btn primary'); sub.type = 'submit';
       form.append(nLbl, nsLbl, vLbl, sub);

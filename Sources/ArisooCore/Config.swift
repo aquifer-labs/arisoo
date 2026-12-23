@@ -2,7 +2,7 @@ import Foundation
 
 /// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
 public enum ArisooVersion {
-  public static let current = "0.3.3"
+  public static let current = "0.3.4"
 }
 
 /// Declarative rolling retention policy applied before DuckLake maintenance compaction.
@@ -126,6 +126,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public var webAllowedHosts: [String]
   public var webAllowNonLoopback: Bool
   public var keychainAccount: String
+  public var keychainNamespaces: [SecretNamespaceSpec]
   public var keychainPath: String?
   public var keychainUnlockItem: String?
   public var tfvarsPath: String?
@@ -146,7 +147,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     webPort: Int = 8780,
     webAllowedHosts: [String] = [],
     webAllowNonLoopback: Bool = false,
-    keychainAccount: String = "homelab",
+    keychainAccount: String = "arisoo",
+    keychainNamespaces: [SecretNamespaceSpec] = [.defaultArisoo],
     keychainPath: String? = nil,
     keychainUnlockItem: String? = nil,
     tfvarsPath: String? = nil,
@@ -167,6 +169,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     self.webAllowedHosts = webAllowedHosts
     self.webAllowNonLoopback = webAllowNonLoopback
     self.keychainAccount = keychainAccount
+    self.keychainNamespaces = keychainNamespaces.isEmpty ? [.defaultArisoo] : keychainNamespaces
     self.keychainPath = keychainPath
     self.keychainUnlockItem = keychainUnlockItem
     self.tfvarsPath = tfvarsPath
@@ -192,6 +195,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public func makeKeychainProvider() -> MacOSKeychainProvider {
     MacOSKeychainProvider(
       account: keychainAccount,
+      namespaces: keychainNamespaces,
       keychainPath: keychainPath.map(resolvedPath),
       unlockPasswordSystemItem: keychainUnlockItem
     )
@@ -274,6 +278,36 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
       config.keychainPath = secrets["keychain_path"]?.stringValue
       config.keychainUnlockItem = secrets["keychain_unlock_item"]?.stringValue
       config.tfvarsPath = secrets["tfvars_path"]?.stringValue
+      if let ns = secrets["keychain_namespace"]?.stringValue, !ns.isEmpty {
+        let trimmed = ns.hasSuffix("/") ? String(ns.dropLast()) : ns
+        let acct = secrets["keychain_secret_account"]?.stringValue ?? "arisoo"
+        config.keychainNamespaces = [
+          SecretNamespaceSpec(id: trimmed, account: acct, servicePrefix: "\(trimmed)/", decodeBase64: true)
+        ]
+      }
+    }
+
+    if let rawNamespaces = doc.arrays["secrets.namespaces"], !rawNamespaces.isEmpty {
+      var parsed: [SecretNamespaceSpec] = []
+      for item in rawNamespaces {
+        guard let id = item["id"]?.stringValue, !id.isEmpty,
+          let account = item["account"]?.stringValue, !account.isEmpty,
+          let prefix = item["service_prefix"]?.stringValue, !prefix.isEmpty
+        else {
+          throw ArisooError.invalidConfig(
+            "Each [[secrets.namespaces]] entry requires id, account, and service_prefix."
+          )
+        }
+        parsed.append(
+          SecretNamespaceSpec(
+            id: id,
+            account: account,
+            servicePrefix: prefix,
+            decodeBase64: item["decode_base64"]?.boolValue ?? true
+          )
+        )
+      }
+      config.keychainNamespaces = parsed
     }
 
     for (section, values) in doc.tables {

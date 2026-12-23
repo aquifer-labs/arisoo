@@ -137,7 +137,42 @@ struct ArisooCoreTests {
     #expect(config.freshnessSources == [
       FreshnessSourceSpec(source: "raw.events", timestampExpr: "max(ts)", job: "events/sync", maxAgeMinutes: 60)
     ])
-    #expect(ArisooVersion.current == "0.3.3")
+    #expect(ArisooVersion.current == "0.3.4")
+  }
+
+  @Test("Parses configurable keychain namespaces and rejects unconfigured ones")
+  func parseAndEnforceSecretNamespaces() throws {
+    let singleTOML = """
+      [secrets]
+      keychain_account = "ops"
+      keychain_namespace = "org/arisoo"
+      """
+    let single = try ArisooConfig.parse(toml: singleTOML)
+    #expect(single.keychainNamespaces == [
+      SecretNamespaceSpec(id: "org/arisoo", account: "arisoo", servicePrefix: "org/arisoo/", decodeBase64: true)
+    ])
+
+    let multiTOML = """
+      [[secrets.namespaces]]
+      id = "primary"
+      account = "svc"
+      service_prefix = "acme/primary"
+      decode_base64 = true
+
+      [[secrets.namespaces]]
+      id = "secondary"
+      account = "legacy"
+      service_prefix = "acme/legacy/"
+      decode_base64 = false
+      """
+    let multi = try ArisooConfig.parse(toml: multiTOML)
+    let provider = multi.makeKeychainProvider()
+    #expect(provider.namespaces.map(\.id) == ["primary", "secondary"])
+    #expect(provider.namespaces[0].serviceName(for: "db_pass") == "acme/primary/db_pass")
+    #expect(provider.namespaces[1].serviceName(for: "db_pass") == "acme/legacy/db_pass")
+    #expect(throws: ArisooError.self) {
+      try provider.resolveNamespace("unconfigured")
+    }
   }
 
   @Test func iCloudSyncCopiesSkipsAndExcludesAdditively() throws {

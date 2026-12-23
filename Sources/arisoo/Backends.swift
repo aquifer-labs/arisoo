@@ -913,6 +913,10 @@ struct LiveWebBackend: ArisooWebBackend {
     try await ledger.deleteVariable(key: key)
   }
 
+  func secretNamespaces() async -> [String] {
+    config.makeKeychainProvider().namespaces.map(\.id)
+  }
+
   func listSecrets() async -> [SecretDescriptor] {
     config.makeKeychainProvider().listSecretDescriptors()
   }

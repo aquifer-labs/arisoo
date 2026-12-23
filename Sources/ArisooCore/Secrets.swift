@@ -60,21 +60,64 @@ public struct FileSecretProvider: SecretProvider {
   }
 }
 
+/// Describes one allowed macOS Keychain namespace for secret lookup, listing, and rotation.
+public struct SecretNamespaceSpec: Sendable, Codable, Equatable {
+  public let id: String
+  public let account: String
+  public let servicePrefix: String
+  public let decodeBase64: Bool
+
+  public static let defaultArisoo = SecretNamespaceSpec(
+    id: "arisoo",
+    account: "arisoo",
+    servicePrefix: "arisoo/",
+    decodeBase64: true
+  )
+
+  public init(
+    id: String,
+    account: String,
+    servicePrefix: String,
+    decodeBase64: Bool = true
+  ) {
+    self.id = id
+    self.account = account
+    self.servicePrefix = servicePrefix
+    self.decodeBase64 = decodeBase64
+  }
+
+  public func normalizedServicePrefix() -> String {
+    guard !servicePrefix.isEmpty else { return "" }
+    return servicePrefix.hasSuffix("/") ? servicePrefix : servicePrefix + "/"
+  }
+
+  public func serviceName(for key: String) -> String {
+    normalizedServicePrefix() + key
+  }
+}
+
 /// Reads generic password items from macOS Keychain via `/usr/bin/security`.
 ///
 /// For headless daemon keychains, pass `keychainPath` and `unlockPasswordSystemItem`
 /// so the keychain is unlocked before lookup without exposing credentials in argv.
 public struct MacOSKeychainProvider: SecretProvider {
   public let account: String
+  public let namespaces: [SecretNamespaceSpec]
   public let keychainPath: String?
   public let unlockPasswordSystemItem: String?
 
+  public var defaultNamespace: String {
+    namespaces.first?.id ?? SecretNamespaceSpec.defaultArisoo.id
+  }
+
   public init(
-    account: String = "homelab",
+    account: String = "arisoo",
+    namespaces: [SecretNamespaceSpec] = [.defaultArisoo],
     keychainPath: String? = nil,
     unlockPasswordSystemItem: String? = nil
   ) {
     self.account = account
+    self.namespaces = namespaces.isEmpty ? [.defaultArisoo] : namespaces
     self.keychainPath = keychainPath
     self.unlockPasswordSystemItem = unlockPasswordSystemItem
   }
@@ -84,11 +127,10 @@ public struct MacOSKeychainProvider: SecretProvider {
       if let keychainPath, let unlockItem = unlockPasswordSystemItem {
         unlockKeychainIfNeeded(path: keychainPath, systemItem: unlockItem)
       }
-      let candidates: [(account: String, service: String, decodeBase64: Bool)] = [
-        ("arisoo", "homelab/arisoo/\(key)", true),
-        (account, key, false),
-        ("windmill", "homelab/windmill/homelab/u/admin/\(key)", true),
-      ]
+      var candidates: [(account: String, service: String, decodeBase64: Bool)] = namespaces.map {
+        ($0.account, $0.serviceName(for: key), $0.decodeBase64)
+      }
+      candidates.append((account, key, false))
       for candidate in candidates {
         var args = ["find-generic-password", "-a", candidate.account, "-s", candidate.service, "-w"]
         if let keychainPath {
@@ -118,18 +160,15 @@ public struct MacOSKeychainProvider: SecretProvider {
     #endif
   }
 
-  /// Lists secret metadata descriptors stored in the configured macOS Keychain.
+  /// Lists secret metadata descriptors stored in the configured macOS Keychain namespaces.
   /// Never returns secret values.
   public func listSecretDescriptors() -> [SecretDescriptor] {
     #if os(macOS)
       var args = ["dump-keychain"]
       if let keychainPath { args.append(keychainPath) }
       guard let dump = runSecurity(args: args) else { return [] }
-      let prefixes: [(prefix: String, namespace: String, source: String)] = [
-        ("homelab/arisoo/", "homelab/arisoo", "keychain:arisoo"),
-        ("homelab/windmill/homelab/u/admin/", "homelab/windmill", "keychain:windmill"),
-      ]
-      var seen: [String: SecretDescriptor] = [:]
+      let priority = Dictionary(uniqueKeysWithValues: namespaces.enumerated().map { ($1.id, $0) })
+      var seen: [String: (rank: Int, descriptor: SecretDescriptor)] = [:]
       for rawLine in dump.split(whereSeparator: \.isNewline) {
         let line = rawLine.trimmingCharacters(in: .whitespaces)
         guard line.hasPrefix("\"svce\"<blob>=\""), line.hasSuffix("\"") else { continue }
@@ -137,20 +176,25 @@ public struct MacOSKeychainProvider: SecretProvider {
         let end = line.index(before: line.endIndex)
         guard start < end else { continue }
         let service = String(line[start..<end])
-        for match in prefixes where service.hasPrefix(match.prefix) {
-          let name = String(service.dropFirst(match.prefix.count))
-          guard !name.isEmpty else { continue }
-          if seen[name] == nil || match.namespace == "homelab/arisoo" {
-            seen[name] = SecretDescriptor(
+        for spec in namespaces {
+          let prefix = spec.normalizedServicePrefix()
+          guard !prefix.isEmpty, service.hasPrefix(prefix) else { continue }
+          let name = String(service.dropFirst(prefix.count))
+          guard !name.isEmpty, !name.contains("/") else { continue }
+          let rank = priority[spec.id] ?? Int.max
+          if let existing = seen[name], existing.rank <= rank { continue }
+          seen[name] = (
+            rank,
+            SecretDescriptor(
               name: name,
-              namespace: match.namespace,
-              source: match.source,
+              namespace: spec.id,
+              source: "keychain:\(spec.account)",
               present: true
             )
-          }
+          )
         }
       }
-      return seen.values.sorted {
+      return seen.values.map(\.descriptor).sorted {
         if $0.namespace != $1.namespace { return $0.namespace < $1.namespace }
         return $0.name < $1.name
       }
@@ -163,18 +207,17 @@ public struct MacOSKeychainProvider: SecretProvider {
   public func setSecret(
     named key: String,
     value: String,
-    namespace: String = "homelab/arisoo"
+    namespace: String? = nil
   ) throws {
     try Self.validateKey(key)
-    try Self.validateNamespace(namespace)
+    let spec = try resolveNamespace(namespace ?? defaultNamespace)
     #if os(macOS)
       if let keychainPath, let unlockItem = unlockPasswordSystemItem {
         unlockKeychainIfNeeded(path: keychainPath, systemItem: unlockItem)
       }
-      let encoded = Data(value.utf8).base64EncodedString()
-      let service = "\(namespace)/\(key)"
-      let targetAccount = namespace == "homelab/arisoo" ? "arisoo" : account
-      var cmd = "add-generic-password -U -a \"\(targetAccount)\" -s \"\(service)\" -w \"\(encoded)\""
+      let encoded = spec.decodeBase64 ? Data(value.utf8).base64EncodedString() : value
+      let service = spec.serviceName(for: key)
+      var cmd = "add-generic-password -U -a \"\(spec.account)\" -s \"\(service)\" -w \"\(encoded)\""
       if let keychainPath {
         let escapedPath = keychainPath.replacingOccurrences(of: "\"", with: "\\\"")
         cmd += " \"\(escapedPath)\""
@@ -189,22 +232,28 @@ public struct MacOSKeychainProvider: SecretProvider {
   }
 
   /// Deletes a secret entry from macOS Keychain.
-  public func deleteSecret(named key: String, namespace: String = "homelab/arisoo") throws {
+  public func deleteSecret(named key: String, namespace: String? = nil) throws {
     try Self.validateKey(key)
-    try Self.validateNamespace(namespace)
+    let spec = try resolveNamespace(namespace ?? defaultNamespace)
     #if os(macOS)
       if let keychainPath, let unlockItem = unlockPasswordSystemItem {
         unlockKeychainIfNeeded(path: keychainPath, systemItem: unlockItem)
       }
-      let targetAccount = namespace == "homelab/arisoo" ? "arisoo" : (namespace == "homelab/windmill" ? "windmill" : account)
-      var args = ["delete-generic-password", "-a", targetAccount, "-s", "\(namespace)/\(key)"]
+      var args = ["delete-generic-password", "-a", spec.account, "-s", spec.serviceName(for: key)]
       if let keychainPath { args.append(keychainPath) }
       guard runSecurity(args: args) != nil else {
-        throw ArisooError.notFound("Secret '\(key)' in '\(namespace)'")
+        throw ArisooError.notFound("Secret '\(key)' in '\(spec.id)'")
       }
     #else
       throw ArisooError.executionFailed("macOS Keychain is unavailable on this platform.")
     #endif
+  }
+
+  public func resolveNamespace(_ namespace: String) throws -> SecretNamespaceSpec {
+    guard let spec = namespaces.first(where: { $0.id == namespace }) else {
+      throw ArisooError.securityViolation("Secret namespace '\(namespace)' is not permitted.")
+    }
+    return spec
   }
 
   private static func validateKey(_ key: String) throws {
@@ -215,13 +264,6 @@ public struct MacOSKeychainProvider: SecretProvider {
       })
     else {
       throw ArisooError.invalidConfig("Invalid secret name '\(key)'. Use letters, digits, _, -, or .")
-    }
-  }
-
-  private static func validateNamespace(_ namespace: String) throws {
-    let allowed = ["homelab/arisoo", "homelab/windmill"]
-    guard allowed.contains(namespace) else {
-      throw ArisooError.securityViolation("Secret namespace '\(namespace)' is not permitted.")
     }
   }
 

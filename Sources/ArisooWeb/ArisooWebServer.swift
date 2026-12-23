@@ -518,6 +518,9 @@ private struct HTTPRequest {
         }
         try await backend.deleteVariable(key: req.key)
         return try .json(JSONValue.object(["ok": .bool(true)]))
+      case "/api/secrets/namespaces":
+        try require("GET")
+        return try await .json(backend.secretNamespaces())
       case "/api/secrets":
         if method == "GET" {
           return try await .json(backend.listSecrets())
@@ -526,7 +529,8 @@ private struct HTTPRequest {
         guard let req = try? JSONDecoder().decode(SecretSetRequest.self, from: body),
           !req.name.isEmpty, !req.value.isEmpty
         else { throw HTTPFailure.badRequest("Expected secret name and value.") }
-        let ns = req.namespace ?? "homelab/arisoo"
+        let defaultNS = await backend.secretNamespaces().first ?? SecretNamespaceSpec.defaultArisoo.id
+        let ns = req.namespace ?? defaultNS
         try await backend.setSecret(name: req.name, value: req.value, namespace: ns)
         return try .json(JSONValue.object(["ok": .bool(true), "name": .string(req.name), "namespace": .string(ns)]))
       case "/api/secrets/delete":
@@ -534,7 +538,8 @@ private struct HTTPRequest {
         guard let req = try? JSONDecoder().decode(SecretDeleteRequest.self, from: body), !req.name.isEmpty else {
           throw HTTPFailure.badRequest("Expected secret name.")
         }
-        try await backend.deleteSecret(name: req.name, namespace: req.namespace ?? "homelab/arisoo")
+        let defaultNS = await backend.secretNamespaces().first ?? SecretNamespaceSpec.defaultArisoo.id
+        try await backend.deleteSecret(name: req.name, namespace: req.namespace ?? defaultNS)
         return try .json(JSONValue.object(["ok": .bool(true)]))
       default:
         let segments = path.split(separator: "/", omittingEmptySubsequences: false)
