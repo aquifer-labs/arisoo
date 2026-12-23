@@ -139,6 +139,20 @@ struct ArisooCLI {
     try makeEngine(config: config, readOnly: false, poolSize: 1, includeFederation: includeFederation)
   }
 
+  static func makeReadOnlyEngine(
+    for config: ArisooConfig,
+    tenant: TenantScope = .shared,
+    includeFederation: Bool = false
+  ) throws -> ArisooEngine {
+    try makeEngine(
+      config: config,
+      tenant: tenant,
+      readOnly: true,
+      poolSize: 1,
+      includeFederation: includeFederation
+    )
+  }
+
   private static func makeEngine(
     config: ArisooConfig,
     tenant: TenantScope = .shared,
@@ -344,22 +358,46 @@ struct ArisooCLI {
       await engine.close()
       if failedAudits > 0 { exit(1) }
     case "audit":
+      let enabledDomains: Set<String>?
+      if case .tenant(let tid) = tenant, let doms = config.tenants[tid]?.domains, !doms.isEmpty {
+        enabledDomains = Set(doms.map { $0.lowercased() })
+      } else {
+        enabledDomains = nil
+      }
+      let scopedAudits = LakeDriftChecker.auditsForScope(
+        audits,
+        models: models,
+        scope: tenant,
+        enabledDomains: enabledDomains
+      )
       let engine = try makeEngine(config: config, tenant: tenant, readOnly: true, poolSize: 1)
       var failed = 0
-      for audit in audits {
-        let sql = audit.sqlBody.replacingOccurrences(
-          of: "{{this_model}}",
-          with: audit.modelName ?? ""
-        )
-        let table = try await engine.query(sql, budget: QueryBudget(maxRows: 10, maxBytes: 8192, timeoutSeconds: 60))
-        if table.returnedRows == 0 {
-          print("PASS\t\(audit.name)")
-        } else {
-          failed += 1
-          print("FAIL\t\(audit.name)\trows=\(table.returnedRows)")
+      do {
+        for audit in scopedAudits {
+          let sql = audit.sqlBody.replacingOccurrences(
+            of: "{{this_model}}",
+            with: audit.modelName ?? ""
+          )
+          let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: catalogAlias)
+          try SQLReadOnlyGuard.validate(compiled.sql)
+          let table = try await engine.query(
+            compiled.sql,
+            budget: QueryBudget(maxRows: 10, maxBytes: 8192, timeoutSeconds: 60)
+          )
+          if table.returnedRows == 0 {
+            print("PASS\t\(audit.name)")
+          } else if audit.severity == .warn {
+            print("WARN\t\(audit.name)\trows=\(table.returnedRows)")
+          } else {
+            failed += 1
+            print("FAIL\t\(audit.name)\trows=\(table.returnedRows)")
+          }
         }
+        await engine.close()
+      } catch {
+        await engine.close()
+        throw error
       }
-      await engine.close()
       if failed > 0 { exit(1) }
     case "drift":
       let parseCSV: (String?) -> Set<String> = { raw in

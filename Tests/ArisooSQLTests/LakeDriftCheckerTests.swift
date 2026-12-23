@@ -111,4 +111,72 @@ struct LakeDriftCheckerTests {
     #expect(byName["marts.media_top"] != nil)
     #expect(byName["marts.games_stats"] == nil)
   }
+
+  @Test func filtersAuditsByTargetCatalogScopeAndDomain() {
+    let models = [
+      ModelSpec(name: "fin.ledger", kind: .table, scope: .shared, audits: ["ledger_attached"]),
+      ModelSpec(
+        name: "marts.health_daily",
+        kind: .table,
+        scope: .tenantTemplate,
+        audits: ["health_attached"],
+        domain: "health"
+      ),
+      ModelSpec(
+        name: "marts.games_stats",
+        kind: .table,
+        scope: .tenantTemplate,
+        domain: "games"
+      ),
+      ModelSpec(
+        name: "marts.cycle_daily",
+        kind: .view,
+        scope: .tenant("alice"),
+        audits: ["cycle_attached"],
+        domain: "cycle"
+      ),
+    ]
+    let audits = [
+      AuditSpec(name: "fin.ledger.not_null", modelName: "fin.ledger", sqlBody: "SELECT 1 WHERE FALSE"),
+      AuditSpec(name: "ledger_attached", sqlBody: "SELECT 1 WHERE FALSE"),
+      AuditSpec(name: "ops.data_freshness.stale", modelName: "ops.data_freshness", sqlBody: "SELECT 1 WHERE FALSE"),
+      AuditSpec(name: "standalone_unattached", sqlBody: "SELECT 1 WHERE FALSE"),
+      AuditSpec(name: "marts.health_daily.not_null", modelName: "marts.health_daily", sqlBody: "SELECT 1 WHERE FALSE"),
+      AuditSpec(name: "health_attached", sqlBody: "SELECT 1 WHERE FALSE"),
+      AuditSpec(name: "marts.games_stats.not_null", modelName: "marts.games_stats", sqlBody: "SELECT 1 WHERE FALSE"),
+      AuditSpec(name: "marts.cycle_daily.not_null", modelName: "marts.cycle_daily", sqlBody: "SELECT 1 WHERE FALSE"),
+      AuditSpec(name: "cycle_attached", sqlBody: "SELECT 1 WHERE FALSE"),
+    ]
+
+    let shared = LakeDriftChecker.auditsForScope(audits, models: models, scope: .shared)
+    #expect(shared.map(\.name) == [
+      "fin.ledger.not_null",
+      "ledger_attached",
+      "ops.data_freshness.stale",
+      "standalone_unattached",
+    ])
+
+    let alice = LakeDriftChecker.auditsForScope(
+      audits,
+      models: models,
+      scope: .tenant("alice"),
+      enabledDomains: ["health"]
+    )
+    #expect(alice.map(\.name) == [
+      "marts.health_daily.not_null",
+      "health_attached",
+      "marts.cycle_daily.not_null",
+      "cycle_attached",
+    ])
+
+    let bob = LakeDriftChecker.auditsForScope(
+      audits,
+      models: models,
+      scope: .tenant("bob"),
+      enabledDomains: ["games"]
+    )
+    #expect(bob.map(\.name) == [
+      "marts.games_stats.not_null",
+    ])
+  }
 }

@@ -325,18 +325,75 @@ struct LiveWebBackend: ArisooWebBackend {
   }
 
   func runAudits() async throws -> [AuditOutcome] {
+    let models = loadModelsSafe()
     let audits = loadAuditsSafe()
+    let sharedAudits = LakeDriftChecker.auditsForScope(audits, models: models, scope: .shared)
+    var outcomes = await evaluateAudits(
+      sharedAudits,
+      catalogPrefix: config.lake.alias,
+      executor: executor
+    )
+    for id in config.tenants.keys.sorted() {
+      guard let tenantCfg = config.tenants[id] else { continue }
+      let enabledDomains = tenantCfg.domains.isEmpty
+        ? nil
+        : Set(tenantCfg.domains.map { $0.lowercased() })
+      let tenantAudits = LakeDriftChecker.auditsForScope(
+        audits,
+        models: models,
+        scope: .tenant(id),
+        enabledDomains: enabledDomains
+      )
+      guard !tenantAudits.isEmpty else { continue }
+      let prefix = "[\(id)]"
+      do {
+        let tenantEngine = try ArisooCLI.makeReadOnlyEngine(
+          for: config,
+          tenant: .tenant(id),
+          includeFederation: false
+        )
+        outcomes += await evaluateAudits(
+          tenantAudits,
+          catalogPrefix: tenantCfg.catalogAlias,
+          executor: tenantEngine,
+          namePrefix: prefix
+        )
+        await tenantEngine.close()
+      } catch {
+        for audit in tenantAudits {
+          outcomes.append(AuditOutcome(
+            audit: "\(prefix) \(audit.name)",
+            passed: false,
+            failingRowCount: 0,
+            sampleRows: [],
+            error: error.localizedDescription,
+            dimension: audit.dimension,
+            severity: audit.severity
+          ))
+        }
+      }
+    }
+    return outcomes
+  }
+
+  private func evaluateAudits(
+    _ audits: [AuditSpec],
+    catalogPrefix: String,
+    executor: any QueryExecutor,
+    namePrefix: String? = nil
+  ) async -> [AuditOutcome] {
     var outcomes: [AuditOutcome] = []
     for audit in audits {
+      let displayName = namePrefix.map { "\($0) \(audit.name)" } ?? audit.name
       let sql = audit.sqlBody.replacingOccurrences(of: "{{this_model}}", with: audit.modelName ?? "")
       do {
-        let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: config.lake.alias)
+        let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: catalogPrefix)
         try SQLReadOnlyGuard.validate(compiled.sql)
         let table = try await executor.query(
           compiled.sql, budget: QueryBudget(maxRows: 5, maxBytes: 16_384, timeoutSeconds: 30)
         )
         outcomes.append(AuditOutcome(
-          audit: audit.name,
+          audit: displayName,
           passed: table.returnedRows == 0,
           failingRowCount: table.returnedRows,
           sampleRows: table.rows.map { $0.map(\.jsonValue) },
@@ -346,7 +403,7 @@ struct LiveWebBackend: ArisooWebBackend {
         ))
       } catch {
         outcomes.append(AuditOutcome(
-          audit: audit.name,
+          audit: displayName,
           passed: false,
           failingRowCount: 0,
           sampleRows: [],

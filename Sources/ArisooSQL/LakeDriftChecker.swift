@@ -111,6 +111,45 @@ public enum LakeDriftChecker {
     }
   }
 
+  /// Returns audits that should run against the catalog for `scope`.
+  /// For `.shared`, preserves audits attached to shared models, standalone audits referencing
+  /// undeclared runtime/raw/ops tables, and truly unattached audits.
+  public static func auditsForScope(
+    _ audits: [AuditSpec],
+    models: [ModelSpec],
+    scope: TenantScope,
+    enabledDomains: Set<String>? = nil
+  ) -> [AuditSpec] {
+    let expected = expectedModels(
+      allModels: models,
+      scope: scope,
+      enabledDomains: enabledDomains
+    )
+    let expectedModelNames = Set(expected.map { $0.name.lowercased() })
+    let expectedAuditNames = Set(expected.flatMap(\.audits).map { $0.lowercased() })
+
+    switch scope {
+    case .shared:
+      let allDeclaredModelNames = Set(models.map { $0.name.lowercased() })
+      let allModelAttachedAuditNames = Set(models.flatMap(\.audits).map { $0.lowercased() })
+      return audits.filter { audit in
+        let auditKey = audit.name.lowercased()
+        if expectedAuditNames.contains(auditKey) { return true }
+        let modelKey = audit.modelName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if !modelKey.isEmpty {
+          return expectedModelNames.contains(modelKey) || !allDeclaredModelNames.contains(modelKey)
+        }
+        return !allModelAttachedAuditNames.contains(auditKey)
+      }
+    case .tenant, .tenantTemplate:
+      return audits.filter { audit in
+        if expectedAuditNames.contains(audit.name.lowercased()) { return true }
+        let modelKey = audit.modelName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return !modelKey.isEmpty && expectedModelNames.contains(modelKey)
+      }
+    }
+  }
+
   /// Checks one catalog alias against expected models, flagging missing objects, TABLE/VIEW mismatches,
   /// and unexpected objects inside `strictSchemas` (unless listed in `ignoredObjects`).
   public static func checkCatalog(
