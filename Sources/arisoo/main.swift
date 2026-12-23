@@ -65,7 +65,7 @@ struct ArisooCLI {
       Usage:
         arisoo init [dir]
         arisoo run <job-id|--all> [--config path]
-        arisoo sql <plan|apply|audit|freshness|lineage|query> [--config path] [--tenant id] [--schemas a,b] [sql|model]
+        arisoo sql <plan|apply|audit|drift|freshness|lineage|query> [--config path] [--tenant id] [--schemas a,b] [sql|model]
         arisoo mcp [--stdio | --http host:port] [--config path] [--tenant id] [--mode readonly|author]
         arisoo ui [--bind host:port] [--config path]
         arisoo daemon [--config path]
@@ -361,6 +361,60 @@ struct ArisooCLI {
       }
       await engine.close()
       if failed > 0 { exit(1) }
+    case "drift":
+      let parseCSV: (String?) -> Set<String> = { raw in
+        guard let raw, !raw.isEmpty else { return [] }
+        return Set(
+          raw.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        )
+      }
+      let strictSchemas = parseCSV(flag("--strict-schemas", in: rest))
+      let tenantStrictSchemas = parseCSV(flag("--tenant-strict-schemas", in: rest))
+      let ignoredObjects = parseCSV(flag("--ignore-objects", in: rest))
+      let includeTenants = !hasFlag("--no-tenants", in: rest)
+      var reports: [CatalogDriftReport] = []
+
+      let sharedEngine = try makeEngine(config: config, tenant: .shared, readOnly: true, poolSize: 1, includeFederation: false)
+      let sharedExpected = LakeDriftChecker.expectedModels(allModels: models, scope: .shared)
+      reports.append(
+        try await LakeDriftChecker.checkCatalog(
+          alias: config.lake.alias,
+          expectedModels: sharedExpected,
+          executor: sharedEngine,
+          strictSchemas: strictSchemas,
+          ignoredObjects: ignoredObjects
+        )
+      )
+      await sharedEngine.close()
+
+      if includeTenants, !hasFlag("--tenant", in: rest) {
+        for id in config.tenants.keys.sorted() {
+          guard let tenantCfg = config.tenants[id] else { continue }
+          let enabledDomains = tenantCfg.domains.isEmpty ? nil : Set(tenantCfg.domains.map { $0.lowercased() })
+          let expected = LakeDriftChecker.expectedModels(
+            allModels: models,
+            scope: .tenant(id),
+            enabledDomains: enabledDomains
+          )
+          let tenantEngine = try makeEngine(config: config, tenant: .tenant(id), readOnly: true, poolSize: 1, includeFederation: false)
+          reports.append(
+            try await LakeDriftChecker.checkCatalog(
+              alias: tenantCfg.catalogAlias,
+              expectedModels: expected,
+              executor: tenantEngine,
+              strictSchemas: tenantStrictSchemas,
+              ignoredObjects: ignoredObjects
+            )
+          )
+          await tenantEngine.close()
+        }
+      }
+
+      let driftReport = LakeDriftReport(catalogs: reports)
+      print(driftReport.compactSummary(maxLength: 2000))
+      if !driftReport.isClean { exit(1) }
     case "freshness":
       let engine = try makeEngine(config: config, tenant: tenant, readOnly: true, poolSize: 1)
       let statuses = try await FreshnessChecker.check(models: scopedModels, executor: engine)
@@ -834,6 +888,9 @@ struct ArisooCLI {
     let engineFactory: @Sendable (Bool) throws -> ArisooEngine = { readOnly in
       try makeEngine(config: config, readOnly: readOnly, poolSize: 1, includeFederation: false)
     }
+    let scopedEngineFactory: @Sendable (TenantScope, Bool) throws -> ArisooEngine = { scope, readOnly in
+      try makeEngine(config: config, tenant: scope, readOnly: readOnly, poolSize: 1, includeFederation: false)
+    }
     let swiftJobs: [any ArisooJob] = [
       MaintenanceJob(
         makeEngine: engineFactory,
@@ -850,6 +907,10 @@ struct ArisooCLI {
         catalogDSN: config.lake.catalogDSN,
         passwordSecret: config.lake.passwordSecret,
         defaultContainer: ProcessInfo.processInfo.environment["ARISOO_PG_CONTAINER"]
+      ),
+      LakeDriftJob(
+        config: config,
+        makeEngineForScope: scopedEngineFactory
       ),
     ]
     return try Scheduler(

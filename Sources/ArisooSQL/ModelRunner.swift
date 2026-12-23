@@ -90,26 +90,14 @@ public enum ModelRunner {
     enabledDomains: Set<String>? = nil
   ) async throws -> [ModelRunOutcome] {
     let scopedModels: [ModelSpec]
-    switch onlyScope {
-    case .none:
+    if let onlyScope {
+      scopedModels = LakeDriftChecker.expectedModels(
+        allModels: models,
+        scope: onlyScope,
+        enabledDomains: enabledDomains
+      )
+    } else {
       scopedModels = models
-    case .shared:
-      scopedModels = models.filter { $0.scope == .shared }
-    case .tenantTemplate:
-      scopedModels = models.filter { $0.scope == .tenantTemplate }
-    case .tenant(let id):
-      let explicit = models.filter { $0.scope == .tenant(id) }
-      let explicitNames = Set(explicit.map { $0.name.lowercased() })
-      let allowedDomains = enabledDomains.map { Set($0.map { $0.lowercased() }) }
-      let blueprints = models.filter { model in
-        guard model.scope == .tenantTemplate else { return false }
-        guard !explicitNames.contains(model.name.lowercased()) else { return false }
-        if let allowedDomains, !allowedDomains.isEmpty, let dom = model.domain?.lowercased() {
-          return allowedDomains.contains(dom)
-        }
-        return true
-      }
-      scopedModels = explicit + blueprints
     }
     let order = try LineageGraph(models: scopedModels).topologicalOrder()
     let modelSelection = onlyModels.map { Set($0.map { $0.lowercased() }) }

@@ -1,6 +1,7 @@
 import ArisooCore
 import ArisooEngine
 import ArisooPolyglot
+import ArisooSQL
 import Foundation
 
 /// Shared PostgreSQL CLI helper that works via local libpq binaries or `docker exec <container>`.
@@ -405,6 +406,103 @@ struct DataFreshnessJob: ArisooJob {
       rowsProcessed: total,
       durationMs: ms
     )
+  }
+}
+
+/// Built-in Swift job: compares declared Arisoo SQL models against live DuckLake catalog objects.
+struct LakeDriftJob: ArisooJob {
+  let id = "arisoo:lake_drift"
+  let config: ArisooConfig
+  let makeEngineForScope: @Sendable (TenantScope, Bool) throws -> ArisooEngine
+
+  func run(context: JobContext, secrets: any SecretProvider) async throws -> JobExecutionResult {
+    let start = ContinuousClock.now
+    let strictSchemas = Self.parseCSVSet(context.params["strict_schemas"])
+    let tenantStrictSchemas = Self.parseCSVSet(context.params["tenant_strict_schemas"])
+    let ignoredObjects = Self.parseCSVSet(context.params["ignore_objects"])
+    let includeTenants = Self.parseBool(context.params["include_tenants"], default: true)
+
+    let models = try SQLModelParser.loadModels(from: config.resolvedPath(config.lake.modelsDirectory))
+    var reports: [CatalogDriftReport] = []
+
+    let sharedExpected = LakeDriftChecker.expectedModels(allModels: models, scope: .shared)
+    let sharedEngine = try makeEngineForScope(.shared, true)
+    do {
+      reports.append(
+        try await LakeDriftChecker.checkCatalog(
+          alias: config.lake.alias,
+          expectedModels: sharedExpected,
+          executor: sharedEngine,
+          strictSchemas: strictSchemas,
+          ignoredObjects: ignoredObjects
+        )
+      )
+    } catch {
+      await sharedEngine.close()
+      throw error
+    }
+    await sharedEngine.close()
+
+    if includeTenants {
+      for id in config.tenants.keys.sorted() {
+        guard let tenantCfg = config.tenants[id] else { continue }
+        let enabledDomains: Set<String>? = tenantCfg.domains.isEmpty
+          ? nil
+          : Set(tenantCfg.domains.map { $0.lowercased() })
+        let expected = LakeDriftChecker.expectedModels(
+          allModels: models,
+          scope: .tenant(id),
+          enabledDomains: enabledDomains
+        )
+        let tenantEngine = try makeEngineForScope(.tenant(id), true)
+        do {
+          reports.append(
+            try await LakeDriftChecker.checkCatalog(
+              alias: tenantCfg.catalogAlias,
+              expectedModels: expected,
+              executor: tenantEngine,
+              strictSchemas: tenantStrictSchemas,
+              ignoredObjects: ignoredObjects
+            )
+          )
+        } catch {
+          await tenantEngine.close()
+          throw error
+        }
+        await tenantEngine.close()
+      }
+    }
+
+    let report = LakeDriftReport(catalogs: reports)
+    let summary = report.compactSummary()
+    let elapsed = start.duration(to: .now).components
+    let ms = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+    return JobExecutionResult(
+      ok: report.isClean,
+      exitCode: report.isClean ? 0 : 1,
+      summary: summary,
+      errorDetail: report.isClean ? nil : summary,
+      rowsProcessed: report.totalChecked,
+      durationMs: ms
+    )
+  }
+
+  private static func parseCSVSet(_ raw: String?) -> Set<String> {
+    guard let raw, !raw.isEmpty else { return [] }
+    return Set(
+      raw.split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        .filter { !$0.isEmpty }
+    )
+  }
+
+  private static func parseBool(_ raw: String?, default defaultValue: Bool) -> Bool {
+    guard let raw else { return defaultValue }
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "1", "true", "yes", "on": return true
+    case "0", "false", "no", "off": return false
+    default: return defaultValue
+    }
   }
 }
 

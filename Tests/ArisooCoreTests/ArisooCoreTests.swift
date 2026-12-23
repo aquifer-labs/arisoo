@@ -137,7 +137,7 @@ struct ArisooCoreTests {
     #expect(config.freshnessSources == [
       FreshnessSourceSpec(source: "raw.events", timestampExpr: "max(ts)", job: "events/sync", maxAgeMinutes: 60)
     ])
-    #expect(ArisooVersion.current == "0.3.2")
+    #expect(ArisooVersion.current == "0.3.3")
   }
 
   @Test func iCloudSyncCopiesSkipsAndExcludesAdditively() throws {
