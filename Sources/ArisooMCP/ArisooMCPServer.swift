@@ -59,7 +59,30 @@ public extension ArisooMCPBackend {
 
 /// Stateless MCP request handling shared by stdio and loopback HTTP.
 public struct ArisooMCPServer: Sendable {
-  public static let supportedProtocolVersions = ["2025-03-26", "2024-11-05"]
+  public static let modernProtocolVersion = "2026-07-28"
+  public static let legacyProtocolVersions = [
+    "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05",
+  ]
+  public static let supportedProtocolVersions = legacyProtocolVersions
+  public static let unsupportedProtocolVersionCode: Int64 = -32022
+  public static let metaProtocolVersionKey = "io.modelcontextprotocol/protocolVersion"
+  public static let metaClientCapabilitiesKey = "io.modelcontextprotocol/clientCapabilities"
+  public static let cacheableModernMethods = [
+    "server/discover", "tools/list", "prompts/list", "resources/list",
+    "resources/read", "resources/templates/list", "skills/list", "skills/get",
+  ]
+  public static let defaultSkills: [MCPSkill] = [
+    MCPSkill(
+      name: "arisoo-query-safety",
+      description: "Read-only DuckDB/DuckLake query guidelines and budget limits.",
+      content: """
+        # Arisoo Query Safety
+
+        Use `arisoo_catalog` before `arisoo_query`, keep queries bounded (`max_rows <= 500`), \
+        and prefer `tsv` or `compact_json` output formats.
+        """
+    ),
+  ]
   public static let maximumMessageBytes = 4 * 1024 * 1024
 
   public let mode: MCPMode
@@ -69,6 +92,8 @@ public struct ArisooMCPServer: Sendable {
   private let tenantCatalogAlias: String?
   private let sharedCatalogAlias: String
   private let sharedAllowedSchemas: [String]
+  private let skills: [MCPSkill]
+  private let taskStore: MCPTaskStore
 
   public init(
     backend: any ArisooMCPBackend,
@@ -77,7 +102,9 @@ public struct ArisooMCPServer: Sendable {
     tenantCatalogAlias: String? = nil,
     sharedCatalogAlias: String = "lake",
     sharedAllowedSchemas: [String] = [],
-    compatLegacyTools: Bool = false
+    compatLegacyTools: Bool = false,
+    skills: [MCPSkill] = ArisooMCPServer.defaultSkills,
+    taskStore: MCPTaskStore = MCPTaskStore()
   ) {
     self.backend = backend
     self.mode = mode
@@ -86,10 +113,17 @@ public struct ArisooMCPServer: Sendable {
     self.sharedCatalogAlias = sharedCatalogAlias
     self.sharedAllowedSchemas = sharedAllowedSchemas
     self.compatLegacyTools = compatLegacyTools
+    self.skills = skills
+    self.taskStore = taskStore
   }
 
   /// Handles a UTF-8 JSON-RPC frame, returning nil for notifications and client responses.
   public func handle(_ data: Data) async -> Data? {
+    await handle(data, protocolVersionHeader: nil)
+  }
+
+  /// Handles a UTF-8 JSON-RPC frame with an optional `MCP-Protocol-Version` header value.
+  public func handle(_ data: Data, protocolVersionHeader: String?) async -> Data? {
     guard data.count <= Self.maximumMessageBytes else {
       return try? Self.rpcError(-32600, "Message too large.").encoded()
     }
@@ -101,11 +135,13 @@ public struct ArisooMCPServer: Sendable {
     if case .array(let batch) = request, !batch.isEmpty {
       var responses: [JSONValue] = []
       for item in batch {
-        if let result = await handleRequest(item) { responses.append(result) }
+        if let result = await handleRequest(item, protocolVersionHeader: protocolVersionHeader) {
+          responses.append(result)
+        }
       }
       reply = responses.isEmpty ? nil : .array(responses)
     } else {
-      reply = await handleRequest(request)
+      reply = await handleRequest(request, protocolVersionHeader: protocolVersionHeader)
     }
     guard let reply else { return nil }
     if let encoded = try? reply.encoded(), encoded.count <= Self.maximumMessageBytes {
@@ -114,7 +150,10 @@ public struct ArisooMCPServer: Sendable {
     return try? Self.rpcError(-32603, "Response could not be encoded within the limit.").encoded()
   }
 
-  private func handleRequest(_ request: JSONValue) async -> JSONValue? {
+  private func handleRequest(
+    _ request: JSONValue,
+    protocolVersionHeader: String?
+  ) async -> JSONValue? {
     guard let fields = request.objectValue else {
       return Self.rpcError(-32600, "Invalid request.")
     }
@@ -129,22 +168,177 @@ public struct ArisooMCPServer: Sendable {
     else {
       return Self.rpcError(-32600, "Invalid request.")
     }
-    let params = fields["params"]?.objectValue ?? [:]
     if fields["params"] != nil, fields["params"]?.objectValue == nil {
       return Self.rpcError(-32602, "Expected params object.", id: id)
+    }
+    let params = fields["params"]?.objectValue ?? [:]
+    let meta = params["_meta"]?.objectValue
+    let metaVersionValue = meta?[Self.metaProtocolVersionKey]
+    let metaVersion = metaVersionValue?.stringValue
+    let isModernClaim = protocolVersionHeader == Self.modernProtocolVersion
+      || metaVersionValue != nil
+
+    // Check protocol version before envelope or method validation, returning era-scoped -32022.
+    if let header = protocolVersionHeader {
+      let knownModern = header == Self.modernProtocolVersion
+      let knownLegacy = Self.legacyProtocolVersions.contains(header)
+      if !knownModern && !knownLegacy {
+        let supported = isModernClaim ? [Self.modernProtocolVersion] : Self.legacyProtocolVersions
+        return Self.unsupportedVersionError(supported: supported, id: id)
+      }
+    }
+    if metaVersionValue != nil {
+      guard metaVersion == Self.modernProtocolVersion,
+        protocolVersionHeader == nil || protocolVersionHeader == metaVersion
+      else {
+        return Self.unsupportedVersionError(supported: [Self.modernProtocolVersion], id: id)
+      }
+    }
+    if isModernClaim, let capabilities = meta?[Self.metaClientCapabilitiesKey],
+      capabilities.objectValue == nil
+    {
+      return Self.rpcError(
+        -32602,
+        "Expected \(Self.metaClientCapabilitiesKey) object.",
+        id: id
+      )
     }
 
     let result: JSONValue
     switch method {
     case "initialize":
       let requested = params["protocolVersion"]?.stringValue ?? ""
-      let versions = Self.supportedProtocolVersions
-      let version = versions.contains(requested) ? requested : versions[0]
+      let versions = Self.legacyProtocolVersions
+      let fallback = "2025-03-26"
+      let version = versions.contains(requested) ? requested : fallback
       result = .object([
         "protocolVersion": .string(version),
         "capabilities": .object(["tools": .object([:])]),
         "serverInfo": .object(["name": .string("arisoo"), "version": .string(ArisooVersion.current)]),
       ])
+    case "server/discover":
+      guard isModernClaim else {
+        return Self.rpcError(-32601, "Method not found.", id: id)
+      }
+      result = .object([
+        "protocolVersion": .string(Self.modernProtocolVersion),
+        "supportedVersions": .array([.string(Self.modernProtocolVersion)]),
+        "capabilities": .object([
+          "tools": .object([:]),
+          "skills": .object([:]),
+          "resources": .object([:]),
+          "tasks": .object(["io.modelcontextprotocol/tasks": .object([:])]),
+        ]),
+        "cacheableMethods": .array(Self.cacheableModernMethods.map(JSONValue.string)),
+        "serverInfo": .object(["name": .string("arisoo"), "version": .string(ArisooVersion.current)]),
+      ])
+    case "skills/list":
+      guard isModernClaim else {
+        return Self.rpcError(-32601, "Method not found.", id: id)
+      }
+      result = .object(["skills": .array(skills.map(\.summaryJSON))])
+    case "skills/get":
+      guard isModernClaim else {
+        return Self.rpcError(-32601, "Method not found.", id: id)
+      }
+      guard let name = params["name"]?.stringValue,
+        let skill = skills.first(where: { $0.name == name })
+      else {
+        return Self.rpcError(-32602, "Unknown skill.", id: id)
+      }
+      result = skill.detailJSON
+    case "resources/list":
+      guard isModernClaim else {
+        return Self.rpcError(-32601, "Method not found.", id: id)
+      }
+      result = .object([
+        "resources": .array(skills.map { skill in
+          .object([
+            "uri": .string(skill.uri),
+            "name": .string(skill.name),
+            "description": .string(skill.description),
+            "mimeType": .string("text/markdown"),
+          ])
+        }),
+      ])
+    case "resources/read":
+      guard isModernClaim else {
+        return Self.rpcError(-32601, "Method not found.", id: id)
+      }
+      guard let uri = params["uri"]?.stringValue,
+        let skill = skills.first(where: { $0.uri == uri })
+      else {
+        return Self.rpcError(-32602, "Unknown resource URI.", id: id)
+      }
+      result = .object([
+        "contents": .array([
+          .object([
+            "uri": .string(skill.uri),
+            "mimeType": .string("text/markdown"),
+            "text": .string(skill.content),
+          ]),
+        ]),
+      ])
+    case "resources/templates/list":
+      guard isModernClaim else {
+        return Self.rpcError(-32601, "Method not found.", id: id)
+      }
+      result = .object(["resourceTemplates": .array([])])
+    case "prompts/list":
+      guard isModernClaim else {
+        return Self.rpcError(-32601, "Method not found.", id: id)
+      }
+      result = .object(["prompts": .array([])])
+    case "tasks/get":
+      guard isModernClaim else {
+        return Self.rpcError(-32601, "Method not found.", id: id)
+      }
+      guard let taskID = params["id"]?.stringValue,
+        let record = await taskStore.get(id: taskID)
+      else {
+        return Self.rpcError(-32602, "Unknown task.", id: id)
+      }
+      result = record.jsonValue
+    case "tasks/update":
+      guard isModernClaim else {
+        return Self.rpcError(-32601, "Method not found.", id: id)
+      }
+      guard let taskID = params["id"]?.stringValue else {
+        return Self.rpcError(-32602, "Expected task id.", id: id)
+      }
+      let nextStatus: MCPTaskStatus?
+      if let rawStatus = params["status"]?.stringValue {
+        guard let parsed = MCPTaskStatus(rawValue: rawStatus) else {
+          return Self.rpcError(-32602, "Invalid task status.", id: id)
+        }
+        nextStatus = parsed
+      } else {
+        nextStatus = nil
+      }
+      do {
+        let updated = try await taskStore.update(
+          id: taskID,
+          status: nextStatus,
+          summary: params["summary"]?.stringValue,
+          error: params["error"]?.stringValue
+        )
+        result = updated.jsonValue
+      } catch {
+        return Self.rpcError(-32602, error.localizedDescription, id: id)
+      }
+    case "tasks/cancel":
+      guard isModernClaim else {
+        return Self.rpcError(-32601, "Method not found.", id: id)
+      }
+      guard let taskID = params["id"]?.stringValue else {
+        return Self.rpcError(-32602, "Expected task id.", id: id)
+      }
+      do {
+        let cancelled = try await taskStore.cancel(id: taskID)
+        result = cancelled.jsonValue
+      } catch {
+        return Self.rpcError(-32602, error.localizedDescription, id: id)
+      }
     case "ping":
       result = .object([:])
     case "tools/list":
@@ -357,6 +551,21 @@ public struct ArisooMCPServer: Sendable {
     default:
       return nil
     }
+  }
+
+  private static func unsupportedVersionError(
+    supported: [String],
+    id: JSONValue
+  ) -> JSONValue {
+    .object([
+      "jsonrpc": .string("2.0"),
+      "id": id,
+      "error": .object([
+        "code": .integer(Self.unsupportedProtocolVersionCode),
+        "message": .string("Unsupported protocol version."),
+        "data": .object(["supported": .array(supported.map(JSONValue.string))]),
+      ]),
+    ])
   }
 
   private static func rpcError(

@@ -32,6 +32,7 @@ let package = Package(
     .library(name: "ArisooPolyglot", targets: ["ArisooPolyglot"]),
     .library(name: "ArisooMCP", targets: ["ArisooMCP"]),
     .library(name: "ArisooWeb", targets: ["ArisooWeb"]),
+    .library(name: "ArisooApple", targets: ["ArisooApple"]),
     .executable(name: "arisoo", targets: ["arisoo"]),
   ],
   targets: [
@@ -68,6 +69,11 @@ let package = Package(
       name: "ArisooWeb",
       dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator"],
       swiftSettings: duckdbSwiftSettings
+    ),
+    .target(
+      name: "ArisooApple",
+      dependencies: ["ArisooCore"],
+      linkerSettings: [.linkedLibrary("sqlite3")]
     ),
     .executableTarget(
       name: "arisoo",
@@ -110,6 +116,11 @@ let package = Package(
       name: "ArisooMCPTests",
       dependencies: ["ArisooMCP", "ArisooSQL", "ArisooOrchestrator", "ArisooEngine", "ArisooCore"],
       swiftSettings: duckdbSwiftSettings
+    ),
+    .testTarget(
+      name: "ArisooAppleTests",
+      dependencies: ["ArisooApple", "ArisooCore"],
+      linkerSettings: [.linkedLibrary("sqlite3")]
     ),
     .testTarget(
       name: "ArisooCLITests",

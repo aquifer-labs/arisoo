@@ -110,8 +110,8 @@ extension ArisooMCPServer {
     try Task.checkCancellation()
     let response: Data
     switch request {
-    case .body(let body):
-      if let reply = await handle(body) {
+    case .body(let body, let protocolVersion):
+      if let reply = await handle(body, protocolVersionHeader: protocolVersion) {
         response = HTTPStatus.ok.response(body: reply)
       } else {
         response = HTTPStatus.accepted.response()
@@ -128,7 +128,7 @@ extension ArisooMCPServer {
 }
 
 private enum HTTPRequest {
-  case body(Data)
+  case body(Data, protocolVersion: String?)
   case rejected(HTTPStatus)
 
   static func isLoopback(_ host: String) -> Bool {
@@ -185,11 +185,15 @@ private enum HTTPRequest {
       types[0].split(separator: ";", omittingEmptySubsequences: false).first?
         .trimmingCharacters(in: .whitespaces).lowercased() == "application/json"
     else { return .rejected(.unsupportedMedia) }
+    let protocolVersion: String?
     if let versions = headers["mcp-protocol-version"] {
-      let supported = ArisooMCPServer.supportedProtocolVersions
+      let supported = [ArisooMCPServer.modernProtocolVersion] + ArisooMCPServer.legacyProtocolVersions
       guard versions.count == 1, supported.contains(versions[0]) else {
         return .rejected(.badRequest)
       }
+      protocolVersion = versions[0]
+    } else {
+      protocolVersion = nil
     }
     guard headers["transfer-encoding"] == nil,
       let lengths = headers["content-length"], lengths.count == 1, !lengths[0].isEmpty,
@@ -204,7 +208,7 @@ private enum HTTPRequest {
       guard !chunk.isEmpty else { return .rejected(.badRequest) }
       body.append(chunk)
     }
-    return .body(body)
+    return .body(body, protocolVersion: protocolVersion)
   }
 
   private static func validAuthority(_ headers: [String: [String]]) -> Bool {
