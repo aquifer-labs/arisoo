@@ -1341,6 +1341,42 @@ enum EmbeddedUIScript {
       });
 
       // 3. READABLE EXPLAIN VISUALIZER
+      function opName(n) {
+        if (!n) return 'OPERATOR';
+        return String(n.operator_name || n.type || n.name || 'OPERATOR');
+      }
+      function opTiming(n) {
+        const v = Number(n?.operator_timing ?? n?.timing ?? 0);
+        return Number.isFinite(v) && v > 0 ? v : 0;
+      }
+      function opRows(n) {
+        const raw = n?.operator_cardinality ?? n?.intermediate_rows ?? n?.rows_scanned ?? n?.extra_info?.['Estimated Cardinality'];
+        if (raw == null || raw === '') return null;
+        const v = Number(String(raw).replace(/[^0-9.\-]/g, ''));
+        return Number.isFinite(v) ? v : null;
+      }
+      function opNote(n) {
+        const ex = n?.extra_info || {};
+        const pick = ex.Table || ex.Function || ex.Condition || ex.Predicate || ex.Groups || ex['Order By'] || ex.Projections || '';
+        if (Array.isArray(pick)) return pick.slice(0, 4).join(', ');
+        return String(pick);
+      }
+      function extractPlanRoots(plan) {
+        if (!plan) return [];
+        let roots = Array.isArray(plan) ? plan
+          : (Array.isArray(plan.operator) ? plan.operator
+            : (plan.operator && typeof plan.operator === 'object' ? [plan.operator] : [plan]));
+        // Unwrap empty top-level EXECUTE / EXPLAIN_ANALYZE shells
+        while (roots.length === 1 && Array.isArray(roots[0]?.children) && roots[0].children.length >= 1) {
+          const nm = opName(roots[0]).toUpperCase();
+          if (nm === 'EXECUTE' || nm === 'EXPLAIN_ANALYZE' || nm === 'QUERY' || (!roots[0].operator_name && !roots[0].type && roots[0].name === undefined)) {
+            roots = roots[0].children;
+          } else {
+            break;
+          }
+        }
+        return roots;
+      }
       function flattenPlan(roots) {
         const out = [];
         const visit = (node, depth, parentIdx) => {
@@ -1362,7 +1398,7 @@ enum EmbeddedUIScript {
           emptyState(body, 'No execution plan yet', 'Click Run Analyze above or run Explain from the ArisooSQL editor.');
           return;
         }
-        const roots = Array.isArray(res.plan) ? res.plan : (res.plan ? [res.plan] : []);
+        const roots = extractPlanRoots(res.plan);
         const flat = flattenPlan(roots);
         if (!flat.length) {
           summary.replaceChildren();
@@ -1370,12 +1406,13 @@ enum EmbeddedUIScript {
           return;
         }
         if (state.explainSelectedIdx >= flat.length) state.explainSelectedIdx = 0;
-        const maxTime = Math.max(...flat.map(r => Number(r.node.operator_timing || 0)), 0.0001);
-        const totalOpTime = Math.max(0.0001, flat.reduce((s, r) => s + Number(r.node.operator_timing || 0), 0));
-        const peakRows = Math.max(...flat.map(r => Number(r.node.operator_cardinality ?? r.node.extra_info?.['Estimated Cardinality'] ?? 0)));
-        const heaviest = flat.reduce((a, b) => (Number(b.node.operator_timing || 0) > Number(a.node.operator_timing || 0) ? b : a), flat[0]);
-        const heaviestName = heaviest.node.operator_name || heaviest.node.name || '-';
-        const sharePct = totalOpTime > 0.0001 && heaviest.node.operator_timing ? ' (' + ((heaviest.node.operator_timing / totalOpTime) * 100).toFixed(0) + '%)' : '';
+        const maxTime = Math.max(...flat.map(r => opTiming(r.node)), 0.000001);
+        const totalOpTime = Math.max(0.000001, flat.reduce((s, r) => s + opTiming(r.node), 0));
+        const peakRows = Math.max(0, ...flat.map(r => opRows(r.node) || 0));
+        const heaviest = flat.reduce((a, b) => (opTiming(b.node) > opTiming(a.node) ? b : a), flat[0]);
+        const heaviestName = opName(heaviest.node);
+        const hTime = opTiming(heaviest.node);
+        const sharePct = hTime > 0 ? ' (' + ((hTime / totalOpTime) * 100).toFixed(0) + '%)' : '';
 
         summary.replaceChildren(...[
           ['Wall time', fmtDur(res.elapsedMs || 0)],
@@ -1401,11 +1438,11 @@ enum EmbeddedUIScript {
         const drawInsp = idx => {
           const item = flat[idx];
           const n = item.node;
-          const timing = Number(n.operator_timing || 0);
-          const pct = totalOpTime > 0.0001 && timing > 0 ? ((timing / totalOpTime) * 100).toFixed(1) + '% of op time' : 'plan only';
-          const card = n.operator_cardinality ?? n.extra_info?.['Estimated Cardinality'];
+          const timing = opTiming(n);
+          const pct = timing > 0 ? ((timing / totalOpTime) * 100).toFixed(1) + '% of op time' : 'plan only';
+          const card = opRows(n);
           const head = el('div', null, 'insp-head');
-          head.append(el('div', n.operator_name || n.name || 'OPERATOR', 'insp-title'));
+          head.append(el('div', opName(n), 'insp-title'));
           const kv = el('div', null, 'insp-kv');
           const add = (k, v) => { kv.append(el('div', k, 'insp-k'), el('div', v, 'insp-v mono')); };
           add('Time', timing > 0 ? (timing * 1000).toFixed(2) + ' ms' : '-');
@@ -1418,13 +1455,12 @@ enum EmbeddedUIScript {
         if (state.explainView === 'tree') {
           flat.forEach((item, idx) => {
             const n = item.node;
-            const name = n.operator_name || n.name || 'OPERATOR';
+            const name = opName(n);
             const upper = name.toUpperCase();
-            const kindCls = upper.includes('SCAN') ? 'scan' : upper.includes('JOIN') ? 'join' : (upper.includes('GROUP') || upper.includes('AGG')) ? 'agg' : upper.includes('FILTER') ? 'filter' : '';
-            const extra = n.extra_info || {};
-            const note = extra.Table || extra.Condition || extra.Predicate || extra.Groups || extra['Order By'] || extra.Projections || '';
-            const card = n.operator_cardinality ?? extra['Estimated Cardinality'];
-            const timing = Number(n.operator_timing || 0);
+            const kindCls = (upper.includes('SCAN') || upper.includes('DUCKDB_')) ? 'scan' : upper.includes('JOIN') ? 'join' : (upper.includes('GROUP') || upper.includes('AGG')) ? 'agg' : upper.includes('FILTER') ? 'filter' : '';
+            const note = opNote(n);
+            const card = opRows(n);
+            const timing = opTiming(n);
 
             const row = el('button', null, 'exp-row' + (idx === state.explainSelectedIdx ? ' selected' : ''));
             row.type = 'button';
@@ -1432,7 +1468,7 @@ enum EmbeddedUIScript {
             const guide = el('span', null, 'exp-guide');
             guide.style.paddingLeft = (item.depth * 20) + 'px';
             if (item.depth > 0) guide.append(el('span', null, 'exp-elbow'));
-            treeCell.append(guide, el('span', name, 'exp-op-name ' + kindCls), el('span', String(note), 'exp-op-note'));
+            treeCell.append(guide, el('span', name, 'exp-op-name ' + kindCls), el('span', note, 'exp-op-note'));
 
             const rowsCol = el('div', card != null ? fmtCompact(card) + ' rows' : '-', 'exp-rows-col');
             const timeCol = el('div', null, 'exp-time-col');
@@ -1440,7 +1476,7 @@ enum EmbeddedUIScript {
             const fill = el('div', null, 'exp-bar-fill' + (timing > 0 && timing === maxTime ? ' hot' : ''));
             fill.style.width = (timing > 0 ? Math.max(4, Math.round((timing / maxTime) * 100)) : 2) + '%';
             track.append(fill);
-            timeCol.append(track, el('span', timing > 0 ? (timing * 1000).toFixed(1) + ' ms' : '-', 'exp-time-num'));
+            timeCol.append(track, el('span', timing > 0 ? (timing * 1000).toFixed(2) + ' ms' : '-', 'exp-time-num'));
 
             row.append(treeCell, rowsCol, timeCol);
             row.addEventListener('click', () => { state.explainSelectedIdx = idx; renderExplain(); });
@@ -1455,12 +1491,12 @@ enum EmbeddedUIScript {
           flat.forEach((r, i) => {
             if (r.parentIdx < 0) return;
             const p = coords[r.parentIdx], c = coords[i];
-            const card = Number(r.node.operator_cardinality ?? r.node.extra_info?.['Estimated Cardinality'] ?? 0);
+            const card = opRows(r.node) || 0;
             const ratio = Math.log10(Math.max(10, card)) / Math.log10(Math.max(100, peakRows));
             const sw = (1.2 + ratio * 2.8).toFixed(1);
             const vx = p.x + 22;
             const d = `M ${vx} ${p.y + rowH} V ${c.y + rowH / 2} H ${c.x}`;
-            const isHot = Number(r.node.operator_timing || 0) === maxTime && maxTime > 0.0001;
+            const isHot = opTiming(r.node) === maxTime && maxTime > 0.000001;
             svg.append(svgEl('path', { d, fill: 'none', stroke: isHot ? 'var(--accent)' : 'var(--conduit)', 'stroke-width': sw }));
             if (card > 0) {
               const lbl = svgEl('text', { x: (vx + c.x) / 2, y: c.y + rowH / 2 - 7, 'text-anchor': 'middle', class: 'dag-node-meta dag-halo' });
@@ -1470,14 +1506,14 @@ enum EmbeddedUIScript {
           });
           flat.forEach((r, i) => {
             const c = coords[i], n = r.node;
-            const timing = Number(n.operator_timing || 0);
-            const card = n.operator_cardinality ?? n.extra_info?.['Estimated Cardinality'];
+            const timing = opTiming(n);
+            const card = opRows(n);
             const g = svgEl('g', { class: 'dag-node' + (i === state.explainSelectedIdx ? ' selected' : ''), transform: `translate(${c.x} ${c.y})`, tabindex: 0, role: 'button' });
             g.append(svgEl('rect', { class: 'node-box', width: colW, height: rowH, rx: 6 }));
             const title = svgEl('text', { class: 'dag-node-title', x: 12, y: 22 });
-            title.textContent = n.operator_name || n.name || 'OPERATOR';
+            title.textContent = opName(n);
             const meta = svgEl('text', { class: 'dag-node-meta', x: 12, y: 39 });
-            meta.textContent = (timing > 0 ? (timing * 1000).toFixed(1) + ' ms · ' : '') + (card != null ? fmtCompact(card) + ' rows' : '');
+            meta.textContent = (timing > 0 ? (timing * 1000).toFixed(2) + ' ms · ' : '') + (card != null ? fmtCompact(card) + ' rows' : '');
             const barW = timing > 0 ? Math.max(4, Math.round((timing / maxTime) * (colW - 24))) : 4;
             g.append(svgEl('rect', { x: 12, y: 46, width: barW, height: 3, rx: 1.5, fill: (timing > 0 && timing === maxTime) ? 'var(--accent-fill)' : 'var(--ink-3)' }));
             g.append(title, meta);

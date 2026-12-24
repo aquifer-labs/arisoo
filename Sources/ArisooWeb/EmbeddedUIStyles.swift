@@ -751,7 +751,8 @@ enum EmbeddedUIStyles {
     .lineage-stage {
       display: grid;
       grid-template-columns: minmax(0, 1fr);
-      min-height: calc(100vh - var(--head-h) - 52px);
+      height: calc(100vh - var(--head-h) - 52px);
+      min-height: 540px;
     }
     .lineage-stage.has-inspector {
       grid-template-columns: minmax(0, 1fr) 320px;
@@ -761,10 +762,14 @@ enum EmbeddedUIStyles {
       overflow: hidden;
       background: var(--bg);
       cursor: grab;
-      min-height: 600px;
+      height: 100%;
+      min-height: 540px;
     }
     .lineage-canvas-wrap.panning { cursor: grabbing; }
     .lineage-canvas-wrap svg {
+      position: absolute;
+      top: 0;
+      left: 0;
       display: block;
       transform-origin: 0 0;
     }
