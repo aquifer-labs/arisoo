@@ -288,4 +288,48 @@ struct ArisooCoreTests {
       Issue.record("Expected UTF-8 column buffer")
     }
   }
+
+  @Test("Retries transient Keychain internal errors up to two times with backoff")
+  func keychainTransientRetry() {
+    #expect(MacOSKeychainProvider.isTransientInternalError(errSecInternalError))
+    #expect(MacOSKeychainProvider.isTransientInternalError(errSecInternalComponent))
+    #expect(!MacOSKeychainProvider.isTransientInternalError(errSecAuthFailed))
+
+    var attempts = 0
+    var sleeps: [UInt32] = []
+    let recovered = MacOSKeychainProvider.retryOnTransientError(
+      sleep: { sleeps.append($0) },
+      operation: {
+        attempts += 1
+        return attempts < 3 ? errSecInternalError : errSecSuccess
+      }
+    )
+    #expect(recovered == errSecSuccess)
+    #expect(attempts == 3)
+    #expect(sleeps == [50, 150])
+
+    var nonTransientAttempts = 0
+    var nonTransientSleeps: [UInt32] = []
+    let immediateFailure = MacOSKeychainProvider.retryOnTransientError(
+      sleep: { nonTransientSleeps.append($0) },
+      operation: {
+        nonTransientAttempts += 1
+        return errSecInteractionNotAllowed
+      }
+    )
+    #expect(immediateFailure == errSecInteractionNotAllowed)
+    #expect(nonTransientAttempts == 1)
+    #expect(nonTransientSleeps.isEmpty)
+
+    var exhaustedAttempts = 0
+    let exhausted = MacOSKeychainProvider.retryOnTransientError(
+      sleep: { _ in },
+      operation: {
+        exhaustedAttempts += 1
+        return errSecInternalError
+      }
+    )
+    #expect(exhausted == errSecInternalError)
+    #expect(exhaustedAttempts == 3)
+  }
 }

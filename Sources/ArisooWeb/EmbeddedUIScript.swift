@@ -282,10 +282,25 @@ enum EmbeddedUIScript {
 
       // Navigation
       const tabEls = Array.from(document.querySelectorAll('[role="tab"]'));
+      function activeConfiguredRuns() {
+        const jobIDs = new Set(state.jobs.map(j => j.id));
+        return jobIDs.size ? state.runs.filter(r => jobIDs.has(r.jobID)) : state.runs;
+      }
+
+      function latestRunsByJob(runs) {
+        const latest = new Map();
+        for (const r of runs) {
+          const prev = latest.get(r.jobID);
+          if (!prev || String(r.startedAt || '') > String(prev.startedAt || '')) {
+            latest.set(r.jobID, r);
+          }
+        }
+        return latest;
+      }
+
       function updateRailDots() {
         const stale = state.freshness.filter(f => f.isStale).length;
-        const latest = new Map();
-        for (const r of state.runs) if (!latest.has(r.jobID)) latest.set(r.jobID, r);
+        const latest = latestRunsByJob(activeConfiguredRuns());
         const failed = [...latest.values()].filter(r => r.status === 'failed' || r.status === 'timed_out').length;
         const assetsTab = byId('tab-assets');
         if (stale > 0) assetsTab.setAttribute('data-dot', 'warn'); else assetsTab.removeAttribute('data-dot');
@@ -309,8 +324,11 @@ enum EmbeddedUIScript {
 
       // 1. HOME
       function renderHome() {
-        const okCount = state.runs.filter(r => r.status === 'succeeded').length;
-        const failRuns = state.runs.filter(r => r.status === 'failed' || r.status === 'timed_out');
+        const activeRuns = activeConfiguredRuns();
+        const latest = latestRunsByJob(activeRuns);
+        const okCount = activeRuns.filter(r => r.status === 'succeeded').length;
+        const failRuns = activeRuns.filter(r => r.status === 'failed' || r.status === 'timed_out');
+        const latestFailed = [...latest.values()].filter(r => r.status === 'failed' || r.status === 'timed_out');
         const terminal = okCount + failRuns.length;
         const pct = terminal > 0 ? ((okCount / terminal) * 100) : 100;
         const circ = 2 * Math.PI * 36;
@@ -319,14 +337,15 @@ enum EmbeddedUIScript {
         const staleList = state.freshness.filter(f => f.isStale);
         const parts = [`${okCount} of ${terminal} recent terminal runs succeeded across ${state.jobs.length} pipelines.`];
         if (staleList.length) parts.push(`${staleList.length} model${staleList.length === 1 ? ' is' : 's are'} past freshness target.`);
-        if (failRuns.length) parts.push(`${failRuns.length} run${failRuns.length === 1 ? ' failed' : 's failed'}.`);
+        if (latestFailed.length) parts.push(`${latestFailed.length} job${latestFailed.length === 1 ? ' is' : 's are'} currently failing.`);
+        else if (failRuns.length) parts.push(`${failRuns.length} prior run${failRuns.length === 1 ? '' : 's'} recovered.`);
         byId('home-sub').textContent = parts.join(' ');
 
         byId('hs-assets').textContent = String(state.graph.nodes?.length || state.health?.models_count || '-');
         const staleEl = byId('hs-stale');
         staleEl.textContent = String(staleList.length);
         staleEl.style.color = staleList.length ? 'var(--warn)' : 'var(--ok)';
-        const durs = state.runs.map(r => Number(r.durationMs)).filter(v => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
+        const durs = activeRuns.map(r => Number(r.durationMs)).filter(v => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
         byId('hs-dur').textContent = durs.length ? fmtDur(durs[Math.floor(durs.length / 2)]) : '-';
         const freeMB = state.health?.available_memory_mb;
         byId('hs-mem').textContent = freeMB != null ? (freeMB >= 1024 ? (freeMB / 1024).toFixed(1) + ' GB' : fmtNum(freeMB) + ' MB') : '-';
@@ -341,10 +360,8 @@ enum EmbeddedUIScript {
             switchSpace('assets');
           }]);
         });
-        const seenFail = new Set();
-        failRuns.forEach(r => {
-          if (seenFail.has(r.jobID) || attn.length >= 6) return;
-          seenFail.add(r.jobID);
+        latestFailed.forEach(r => {
+          if (attn.length >= 6) return;
           attn.push([r.jobID, 'err', `Failed ${relTime(r.startedAt)}`, 'Open Log', () => {
             state.pipeSelJobId = r.jobID;
             state.pipeSelRun = r;
@@ -388,7 +405,7 @@ enum EmbeddedUIScript {
         }));
 
         const byJob = new Map();
-        state.runs.forEach(r => { if (!byJob.has(r.jobID)) byJob.set(r.jobID, []); byJob.get(r.jobID).push(r); });
+        activeRuns.forEach(r => { if (!byJob.has(r.jobID)) byJob.set(r.jobID, []); byJob.get(r.jobID).push(r); });
         const topJobs = [...state.jobs]
           .sort((a, b) => (byJob.get(b.id)?.length || 0) - (byJob.get(a.id)?.length || 0))
           .slice(0, 5);
@@ -1280,7 +1297,7 @@ enum EmbeddedUIScript {
         mountListbox(byId('pipe-pool-lb'), [{ value: '', label: 'All' }, ...pools.map(p => ({ value: p, label: p }))], state.pipePool, v => { state.pipePool = v; renderPipelines(); }, 'Pool');
         const q = (state.pipeSearch || '').toLowerCase();
         const byJob = new Map();
-        state.runs.forEach(r => { if (!byJob.has(r.jobID)) byJob.set(r.jobID, []); byJob.get(r.jobID).push(r); });
+        activeRuns.forEach(r => { if (!byJob.has(r.jobID)) byJob.set(r.jobID, []); byJob.get(r.jobID).push(r); });
         const list = state.jobs.filter(j => (!state.pipePool || j.pool === state.pipePool) && (!q || j.id.toLowerCase().includes(q)));
         const codeFor = st => st === 'succeeded' ? 'ok' : (st === 'failed' || st === 'timed_out') ? 'err' : st === 'running' ? 'run' : 'skip';
 
@@ -1492,8 +1509,8 @@ enum EmbeddedUIScript {
         if (!svg) return;
         const vw = wrap.clientWidth || 720, vh = wrap.clientHeight || 560;
         const sw = Number(svg.getAttribute('width')) || 720, sh = Number(svg.getAttribute('height')) || 520;
-        state.memGraphZoom = Math.min(1.15, Math.max(0.32, Math.min((vw * 0.92) / sw, (vh * 0.88) / sh)));
-        state.memGraphPan = { x: (vw - sw * state.memGraphZoom) / 2, y: (vh - sh * state.memGraphZoom) / 2 + 8 };
+        state.memGraphZoom = Math.min(1.15, Math.max(0.28, Math.min((vw * 0.95) / sw, (vh * 0.91) / sh)));
+        state.memGraphPan = { x: (vw - sw * state.memGraphZoom) / 2, y: (vh - sh * state.memGraphZoom) / 2 + 12 };
         applyMemGraphTransform();
       }
 
@@ -1506,7 +1523,7 @@ enum EmbeddedUIScript {
           byId('mem-graph-note').textContent = '';
           return;
         }
-        // Keep graph crisp & readable by spacing concentric rings based on node circumference.
+        // Space concentric elliptical rings with explicit radial separation so boxes never overlap.
         const allMems = g.nodes.filter(n => n.kind === 'memory');
         const mems = state.memGraphFocus ? allMems : allMems.slice(0, 24);
         const keptIds = new Set(mems.map(m => m.id));
@@ -1515,15 +1532,18 @@ enum EmbeddedUIScript {
         extras.forEach(ex => keptIds.add(ex.id));
         const visEdges = activeEdges.filter(e => keptIds.has(e.from) && keptIds.has(e.to));
 
-        const nw = 138, nh = 34;
-        const inner = state.memGraphFocus ? mems.filter(m => m.id !== state.memGraphFocus).slice(0, 8) : mems.slice(0, Math.min(6, mems.length));
+        const nw = 128, nh = 34;
+        const inner = state.memGraphFocus ? mems.filter(m => m.id !== state.memGraphFocus).slice(0, 8) : mems.slice(0, Math.min(8, mems.length));
         const mid = state.memGraphFocus ? mems.filter(m => m.id !== state.memGraphFocus).slice(8) : mems.slice(inner.length);
-        const rInner = Math.max(150, (inner.length * (nw + 24)) / (2 * Math.PI));
-        const rMid = Math.max(rInner + 125, (mid.length * (nw + 22)) / (2 * Math.PI));
-        const rExt = extras.length ? Math.max(rMid + 115, (extras.length * (nw + 20)) / (2 * Math.PI)) : rMid;
-        const pad = nw / 2 + 56;
-        const rxMax = rExt, ryMax = rExt * 0.72;
-        const W = Math.round(rxMax * 2 + pad * 2), H = Math.round(ryMax * 2 + pad * 2);
+        const rxInner = Math.max(152, (inner.length * (nw + 14)) / (2 * Math.PI));
+        const ryInner = Math.max(96, rxInner * 0.72);
+        const rxMid = Math.max(rxInner + nw + 26, (mid.length * (nw + 14)) / (2 * Math.PI));
+        const ryMid = Math.max(ryInner + nh + 64, rxMid * 0.72);
+        const rxExt = extras.length ? Math.max(rxMid + nw + 26, (extras.length * (nw + 14)) / (2 * Math.PI)) : rxMid;
+        const ryExt = extras.length ? Math.max(ryMid + nh + 64, rxExt * 0.72) : ryMid;
+        const padX = nw / 2 + 24;
+        const padY = nh / 2 + 28;
+        const W = Math.round(rxExt * 2 + padX * 2), H = Math.round(ryExt * 2 + padY * 2);
         const cx = W / 2, cy = H / 2;
         const pos = new Map();
         const placeRing = (arr, rx, ry, offsetAng) => {
@@ -1535,13 +1555,13 @@ enum EmbeddedUIScript {
         if (state.memGraphFocus && mems.some(m => m.id === state.memGraphFocus)) {
           const center = mems.find(m => m.id === state.memGraphFocus);
           pos.set(center.id, { x: cx, y: cy, n: center });
-          placeRing(inner, rInner, rInner * 0.72, 0);
-          placeRing(mid, rMid, rMid * 0.72, 0.2);
+          placeRing(inner, rxInner, ryInner, 0);
+          placeRing(mid, rxMid, ryMid, 0.2);
         } else {
-          placeRing(inner, inner.length <= 1 ? 0 : rInner, inner.length <= 1 ? 0 : rInner * 0.72, 0);
-          placeRing(mid, rMid, rMid * 0.72, 0.22);
+          placeRing(inner, inner.length <= 1 ? 0 : rxInner, inner.length <= 1 ? 0 : ryInner, 0);
+          placeRing(mid, rxMid, ryMid, 0.2);
         }
-        if (extras.length) placeRing(extras, rExt, rExt * 0.72, 0.45);
+        if (extras.length) placeRing(extras, rxExt, ryExt, 0.35);
 
         const sel = state.memSelectedId;
         const neigh = new Set();
@@ -1577,9 +1597,10 @@ enum EmbeddedUIScript {
             transform: `translate(${x - nw / 2} ${y - nh / 2})`,
             tabindex: 0, role: 'button'
           });
-          grp.append(svgEl('rect', { class: 'm-box', width: nw, height: nh, rx: n.kind === 'memory' ? 10 : 17 }));
-          const t = svgEl('text', { class: 'r-title r-halo', x: 10, y: 21, 'font-size': 11 });
-          t.textContent = String(n.label || n.id).slice(0, 17) + (String(n.label || n.id).length > 17 ? '...' : '');
+          grp.append(svgEl('rect', { class: 'm-box', width: nw, height: nh, rx: n.kind === 'memory' ? 9 : 17 }));
+          const t = svgEl('text', { class: 'm-label', x: nw / 2, y: 21, 'text-anchor': 'middle', 'font-size': 12 });
+          const rawLabel = String(n.label || n.id);
+          t.textContent = rawLabel.length > 15 ? rawLabel.slice(0, 14) + '…' : rawLabel;
           grp.append(t);
           grp.addEventListener('mouseenter', ev => showTip(ev, `${n.kind}: ${n.label}${n.namespace ? ' · ' + n.namespace : ''}`));
           grp.addEventListener('mouseleave', hideTip);
@@ -2117,16 +2138,25 @@ enum EmbeddedUIScript {
           const vac = el('button', 'Catalog Vacuum', 'btn capsule prominent sm'); vac.type = 'button';
           vac.addEventListener('click', async () => { vac.disabled = true; try { const r = await api('ops/vacuum', { method: 'POST' }); toast('Vacuum done'); openDrawer('Vacuum Receipt', el('pre', JSON.stringify(r, null, 2), 'sql-preview')); } catch (e) { toast(e.message, true); } finally { vac.disabled = false; } });
           acts.append(maint, vac);
-          const [iR, rR] = await Promise.allSettled([api('system'), api('runs?limit=60')]);
+          const [iR, hR, rR] = await Promise.allSettled([api('system'), api('health'), api('runs?limit=60')]);
           if (seq !== state.opsRenderSeq) return;
-          if (iR.status === 'rejected') { emptyBox(body, 'System unavailable', iR.reason?.message || 'Error'); return; }
-          const info = iR.value, runs = rR.status === 'fulfilled' ? rR.value : [];
+          if (iR.status === 'rejected' && hR.status === 'rejected') {
+            emptyBox(body, 'System unavailable', iR.reason?.message || 'Error');
+            return;
+          }
+          const info = iR.status === 'fulfilled' ? iR.value : {};
+          const health = hR.status === 'fulfilled' ? hR.value : {};
+          if (hR.status === 'fulfilled') state.health = health;
+          const runs = rR.status === 'fulfilled' ? rR.value : [];
+          const freeMB = info.availableMemoryMB ?? health.available_memory_mb ?? info.available_memory_mb;
+          const modelsVal = info.modelsCount ?? health.models_count ?? info.models_count ?? state.models.length ?? '-';
+          const jobsVal = info.jobsCount ?? health.jobs_count ?? info.jobs_count ?? state.jobs.length ?? '-';
           const grid = el('div', null, 'stat-grid');
           [
-            ['Version', info.version || '-'],
-            ['Models', String(info.models_count ?? state.models.length ?? '-')],
-            ['Jobs', String(info.jobs_count ?? state.jobs.length ?? '-')],
-            ['Memory Free', info.available_memory_mb != null ? (Number(info.available_memory_mb) / 1024).toFixed(1) + ' GB' : '-'],
+            ['Version', info.version || health.version || '-'],
+            ['Models', String(modelsVal)],
+            ['Jobs', String(jobsVal)],
+            ['Memory Free', freeMB != null ? (Number(freeMB) >= 1024 ? (Number(freeMB) / 1024).toFixed(1) + ' GB' : fmtNum(freeMB) + ' MB') : '-'],
           ].forEach(([lbl, val]) => {
             const c = el('div', null, 'stat-card');
             c.append(el('div', val, 'stat-val'), el('div', lbl, 'stat-lbl'));

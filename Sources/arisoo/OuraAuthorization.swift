@@ -4,23 +4,37 @@ import Dispatch
 import Foundation
 
 struct OuraAuthorization {
+  let host: String
   let port: UInt16
   let path: String
 
+  init(host: String = "127.0.0.1", port: UInt16, path: String) {
+    self.host = host
+    self.port = port
+    self.path = path
+  }
+
   func authorize(config: ArisooConfig, tenant: String) async throws {
     guard config.tenants[tenant] != nil, port > 0,
+      host == "127.0.0.1" || host == "localhost",
       path.wholeMatch(of: /\/[A-Za-z0-9_\/-]+/) != nil
-    else { throw ArisooError.invalidConfig("A configured tenant and valid callback are required.") }
+    else {
+      throw ArisooError.invalidConfig(
+        "A configured tenant, loopback host (127.0.0.1 or localhost), and valid callback are required."
+      )
+    }
     let secrets = config.makeSecretProvider()
     let client = OuraClient()
     let manager = try makeOuraManager(config: config, tenant: tenant, client: client, secrets: secrets)
-    guard let clientID = try secrets.secret(named: "oura.\(tenant).client_id") else {
+    guard let clientID = try resolveOuraSecret(
+      secrets: secrets, primary: "oura.\(tenant).client_id", fallback: "oura_client_id")
+    else {
       throw OuraError.authenticationRequired
     }
     try config.makeKeychainProvider().storageAcceptsWrites()
 
     let nonce = UUID().uuidString
-    let redirect = "http://127.0.0.1:\(port)\(path)"
+    let redirect = "http://\(host):\(port)\(path)"
     var authorization = URLComponents()
     authorization.scheme = "https"
     authorization.host = "cloud.ouraring.com"

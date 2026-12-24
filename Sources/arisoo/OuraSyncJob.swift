@@ -239,11 +239,25 @@ private actor OuraBatch {
   }
 }
 
+func resolveOuraSecret(
+  secrets: any SecretProvider, primary: String, fallback: String
+) throws -> String? {
+  if let value = try secrets.secret(named: primary), !value.isEmpty {
+    return value
+  }
+  if let value = try secrets.secret(named: fallback), !value.isEmpty {
+    return value
+  }
+  return nil
+}
+
 func makeOuraManager(
   config: ArisooConfig, tenant: String, client: OuraClient, secrets: any SecretProvider
 ) throws -> OuraTokenManager {
-  guard let id = try secrets.secret(named: "oura.\(tenant).client_id"),
-    let secret = try secrets.secret(named: "oura.\(tenant).client_secret")
+  guard let id = try resolveOuraSecret(
+    secrets: secrets, primary: "oura.\(tenant).client_id", fallback: "oura_client_id"),
+    let secret = try resolveOuraSecret(
+      secrets: secrets, primary: "oura.\(tenant).client_secret", fallback: "oura_client_secret")
   else { throw OuraError.authenticationRequired }
   return try OuraTokenManager(
     tenant: tenant,

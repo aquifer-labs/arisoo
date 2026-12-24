@@ -76,8 +76,12 @@ struct ArisooCLI {
         guard rest.first == "auth", let tenant = flag("--tenant", in: rest),
           let port = UInt16(flag("--port", in: rest) ?? "8765")
         else { throw ArisooError.invalidConfig("Usage: arisoo oura auth --tenant <tenant>") }
+        let host = flag("--host", in: rest) ?? "127.0.0.1"
+        guard host == "127.0.0.1" || host == "localhost" else {
+          throw ArisooError.invalidConfig("Oura callback --host must be '127.0.0.1' or 'localhost'.")
+        }
         let callback = OuraAuthorization(
-          port: port, path: flag("--path", in: rest) ?? "/oura-callback")
+          host: host, port: port, path: flag("--path", in: rest) ?? "/oura-callback")
         try await callback.authorize(config: loadConfig(from: rest), tenant: tenant)
       case "backup":
         try await runBackup(args: rest)
@@ -107,7 +111,7 @@ struct ArisooCLI {
         arisoo maintenance [--delete-threshold 0.25] [--expire-days 2] [--config path]
         arisoo doc-extract <file> --tenant <tenant> --domain <domain> [--id id] [--config path]
         arisoo semantic sync-metabase --url <url> [--config path]
-        arisoo oura auth --tenant <tenant> [--port 8765] [--path /oura-callback] [--config path]
+        arisoo oura auth --tenant <tenant> [--host 127.0.0.1|localhost] [--port 8765] [--path /oura-callback] [--config path]
         arisoo backup [--dest dir] [--pg-container name | --pg-dsn dsn] [--volume-uuid uuid] [--config path]
         arisoo tenant <list|verify|init|bootstrap> [--config path]
         arisoo deploy <status|generate> [--runtime native|apple-container|docker|orbstack] [--out dir] [--config path]

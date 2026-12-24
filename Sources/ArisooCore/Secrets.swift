@@ -324,12 +324,34 @@ public struct MacOSKeychainProvider: SecretProvider {
     baseQuery(account: account, service: service, keychain: keychain)
   }
 
+  private static let transientRetryDelaysMs: [UInt32] = [50, 150]
+
+  static func isTransientInternalError(_ status: OSStatus) -> Bool {
+    status == errSecInternalError || status == errSecInternalComponent
+  }
+
+  static func retryOnTransientError(
+    delaysMs: [UInt32] = transientRetryDelaysMs,
+    sleep: (UInt32) -> Void = { usleep($0 * 1000) },
+    operation: () -> OSStatus
+  ) -> OSStatus {
+    var status = operation()
+    for delay in delaysMs where isTransientInternalError(status) {
+      sleep(delay)
+      status = operation()
+    }
+    return status
+  }
+
   private static func read(_ identity: [String: Any]) throws -> Data? {
     var query = identity
     query[kSecMatchLimit as String] = kSecMatchLimitOne
     query[kSecReturnData as String] = true
     var result: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    let status = retryOnTransientError {
+      result = nil
+      return SecItemCopyMatching(query as CFDictionary, &result)
+    }
     if status == errSecItemNotFound { return nil }
     try check(status, operation: "read")
     guard let data = result as? Data else {
@@ -343,17 +365,29 @@ public struct MacOSKeychainProvider: SecretProvider {
     let keychain = try Self.open(keychainPath)
     if let unlockPasswordSystemItem {
       var keychainStatus: SecKeychainStatus = 0
-      try Self.check(SecKeychainGetStatus(keychain, &keychainStatus), operation: "status")
-      if keychainStatus & SecKeychainStatus(kSecUnlockStateStatus) != 0 { return keychain }
+      let statusResult = Self.retryOnTransientError {
+        keychainStatus = 0
+        return SecKeychainGetStatus(keychain, &keychainStatus)
+      }
+      if statusResult == errSecSuccess,
+        keychainStatus & SecKeychainStatus(kSecUnlockStateStatus) != 0
+      {
+        return keychain
+      }
+      if statusResult != errSecSuccess && !Self.isTransientInternalError(statusResult) {
+        try Self.check(statusResult, operation: "status")
+      }
       let system = try Self.open("/Library/Keychains/System.keychain")
       let query = Self.query(service: unlockPasswordSystemItem, keychain: system)
       guard let password = try Self.read(query), !password.isEmpty,
         let length = UInt32(exactly: password.count)
       else { throw ArisooError.executionFailed("Keychain unlock item is unavailable.") }
-      let status = password.withUnsafeBytes {
-        SecKeychainUnlock(keychain, length, $0.baseAddress, true)
+      let unlockStatus = Self.retryOnTransientError {
+        password.withUnsafeBytes {
+          SecKeychainUnlock(keychain, length, $0.baseAddress, true)
+        }
       }
-      try Self.check(status, operation: "unlock")
+      try Self.check(unlockStatus, operation: "unlock")
     }
     return keychain
   }
