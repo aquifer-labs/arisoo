@@ -332,8 +332,12 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
       if let ns = secrets["keychain_namespace"]?.stringValue, !ns.isEmpty {
         let trimmed = ns.hasSuffix("/") ? String(ns.dropLast()) : ns
         let acct = secrets["keychain_secret_account"]?.stringValue ?? "arisoo"
+        let trusted = secrets["trusted_apps"]?.arrayValue?.compactMap(\.stringValue) ?? []
         config.keychainNamespaces = [
-          SecretNamespaceSpec(id: trimmed, account: acct, servicePrefix: "\(trimmed)/", decodeBase64: true)
+          SecretNamespaceSpec(
+            id: trimmed, account: acct, servicePrefix: "\(trimmed)/",
+            decodeBase64: true, trustedApps: trusted
+          )
         ]
       }
     }
@@ -354,7 +358,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
             id: id,
             account: account,
             servicePrefix: prefix,
-            decodeBase64: item["decode_base64"]?.boolValue ?? true
+            decodeBase64: item["decode_base64"]?.boolValue ?? true,
+            trustedApps: item["trusted_apps"]?.arrayValue?.compactMap(\.stringValue) ?? []
           )
         )
       }

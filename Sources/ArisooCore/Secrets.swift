@@ -67,6 +67,7 @@ public struct SecretNamespaceSpec: Sendable, Codable, Equatable {
   public let account: String
   public let servicePrefix: String
   public let decodeBase64: Bool
+  public let trustedApps: [String]
 
   public static let defaultArisoo = SecretNamespaceSpec(
     id: "arisoo",
@@ -75,16 +76,31 @@ public struct SecretNamespaceSpec: Sendable, Codable, Equatable {
     decodeBase64: true
   )
 
+  private enum CodingKeys: String, CodingKey {
+    case id, account, servicePrefix, decodeBase64, trustedApps
+  }
+
   public init(
     id: String,
     account: String,
     servicePrefix: String,
-    decodeBase64: Bool = true
+    decodeBase64: Bool = true,
+    trustedApps: [String] = []
   ) {
     self.id = id
     self.account = account
     self.servicePrefix = servicePrefix
     self.decodeBase64 = decodeBase64
+    self.trustedApps = trustedApps
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(String.self, forKey: .id)
+    account = try container.decode(String.self, forKey: .account)
+    servicePrefix = try container.decode(String.self, forKey: .servicePrefix)
+    decodeBase64 = try container.decodeIfPresent(Bool.self, forKey: .decodeBase64) ?? true
+    trustedApps = try container.decodeIfPresent([String].self, forKey: .trustedApps) ?? []
   }
 
   public func normalizedServicePrefix() -> String {
@@ -203,15 +219,36 @@ public struct MacOSKeychainProvider: SecretProvider {
     }
   }
 
+  /// Builds a legacy Keychain `SecAccess` trusting the current binary and configured paths.
+  public static func buildAccess(label: String, trustedApps: [String]) -> SecAccess? {
+    guard !trustedApps.isEmpty else { return nil }
+    var apps: [SecTrustedApplication] = []
+    var selfApp: SecTrustedApplication?
+    if SecTrustedApplicationCreateFromPath(nil, &selfApp) == errSecSuccess, let selfApp {
+      apps.append(selfApp)
+    }
+    for path in trustedApps where !path.isEmpty && FileManager.default.fileExists(atPath: path) {
+      var app: SecTrustedApplication?
+      if SecTrustedApplicationCreateFromPath(path, &app) == errSecSuccess, let app {
+        apps.append(app)
+      }
+    }
+    guard !apps.isEmpty else { return nil }
+    var access: SecAccess?
+    guard SecAccessCreate(label as CFString, apps as CFArray, &access) == errSecSuccess else {
+      return nil
+    }
+    return access
+  }
+
   /// Stores a secret and checks that the exact bytes can be read back.
   public func putVerified(named key: String, value: String, namespace: String? = nil) throws {
     try Self.validateKey(key)
     let spec = try resolveNamespace(namespace ?? defaultNamespace)
     let keychain = try openKeychain() ?? Self.defaultKeychain()
-    let identity = Self.query(account: spec.account, service: spec.serviceName(for: key))
-    let match = Self.query(
-      account: spec.account, service: spec.serviceName(for: key), keychain: keychain
-    )
+    let service = spec.serviceName(for: key)
+    let identity = Self.query(account: spec.account, service: service)
+    let match = Self.query(account: spec.account, service: service, keychain: keychain)
     let plain = Data(value.utf8)
     let bytes = spec.decodeBase64 ? Data(plain.base64EncodedString().utf8) : plain
     let attributes = [kSecValueData as String: bytes] as CFDictionary
@@ -220,6 +257,9 @@ public struct MacOSKeychainProvider: SecretProvider {
       var add = identity
       add[kSecUseKeychain as String] = keychain
       add[kSecValueData as String] = bytes
+      if let access = Self.buildAccess(label: service, trustedApps: spec.trustedApps) {
+        add[kSecAttrAccess as String] = access
+      }
       status = SecItemAdd(add as CFDictionary, nil)
       if status == errSecDuplicateItem {
         status = SecItemUpdate(match as CFDictionary, attributes)

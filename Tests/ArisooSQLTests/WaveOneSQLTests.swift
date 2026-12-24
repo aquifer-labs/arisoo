@@ -164,6 +164,7 @@ struct WaveOneSQLTests {
         tenant VARCHAR, domain VARCHAR, document_id VARCHAR, digest VARCHAR, revoked BOOLEAN);
       INSERT INTO lake.raw.docs__evidence VALUES
         ('alpha', 'reports', 'ok', 'good', 'xml', false),
+        ('alpha', 'reports', 'doc:already_prefixed', 'good', 'xml', false),
         ('beta', 'reports', 'owner', 'good', 'xml', false),
         ('alpha', 'private', 'domain', 'good', 'xml', false),
         ('alpha', 'reports', 'revoked', 'good', 'xml', true),
@@ -182,7 +183,8 @@ struct WaveOneSQLTests {
     let ground = try await search.search(
       query: "привет", tenant: "alpha", domain: "reports", level: 2, limit: 25)
     let hits = try #require(ground.objectValue?["hits"]?.arrayValue)
-    #expect(hits.compactMap { $0.objectValue?["document_id"]?.stringValue } == ["ok"])
+    #expect(hits.compactMap { $0.objectValue?["document_id"]?.stringValue }.sorted() == ["doc:already_prefixed", "ok"])
+    #expect(hits.compactMap { $0.objectValue?["evidence_ref"]?.stringValue }.sorted() == ["doc:already_prefixed", "doc:ok"])
     let discovery = try await search.search(
       query: "привет", tenant: "alpha", domain: "reports", level: 0, limit: 25)
     #expect(discovery.objectValue?["hits"]?.arrayValue?.first?.objectValue?["text"] == nil)

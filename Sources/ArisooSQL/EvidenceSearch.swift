@@ -117,7 +117,8 @@ public struct EvidenceSearch: Sendable {
         var item = [
           "document_id": row[0].jsonValue, "digest": row[1].jsonValue, "kind": row[2].jsonValue,
         ]
-        item["evidence_ref"] = .string("doc:" + row[0].textRepresentation)
+        let docID = row[0].textRepresentation
+        item["evidence_ref"] = .string(docID.hasPrefix("doc:") ? docID : "doc:" + docID)
         if level > 0 {
           item["ordinal"] = row[3].jsonValue
           item["text"] = row[4].jsonValue

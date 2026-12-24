@@ -159,6 +159,7 @@ struct ArisooCoreTests {
       account = "svc"
       service_prefix = "acme/primary"
       decode_base64 = true
+      trusted_apps = ["/usr/bin/security"]
 
       [[secrets.namespaces]]
       id = "secondary"
@@ -170,7 +171,11 @@ struct ArisooCoreTests {
     let provider = multi.makeKeychainProvider()
     #expect(provider.namespaces.map(\.id) == ["primary", "secondary"])
     #expect(provider.namespaces[0].serviceName(for: "db_pass") == "acme/primary/db_pass")
+    #expect(provider.namespaces[0].trustedApps == ["/usr/bin/security"])
     #expect(provider.namespaces[1].serviceName(for: "db_pass") == "acme/legacy/db_pass")
+    #expect(provider.namespaces[1].trustedApps.isEmpty)
+    #expect(MacOSKeychainProvider.buildAccess(label: "test", trustedApps: []) == nil)
+    #expect(MacOSKeychainProvider.buildAccess(label: "test", trustedApps: ["/usr/bin/security"]) != nil)
     #expect(throws: ArisooError.self) {
       try provider.resolveNamespace("unconfigured")
     }
