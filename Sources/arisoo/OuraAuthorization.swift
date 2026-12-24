@@ -44,7 +44,7 @@ struct OuraAuthorization {
       URLQueryItem(name: "response_type", value: "code"),
       URLQueryItem(name: "redirect_uri", value: redirect),
       URLQueryItem(name: "state", value: nonce),
-      URLQueryItem(name: "scope", value: "personal daily heartrate workout session tag spo2"),
+      URLQueryItem(name: "scope", value: "email personal daily heartrate workout session tag spo2 stress heart_health ring_configuration"),
     ]
     guard let url = authorization.url else { throw OuraError.invalidResponse }
     let listener = try listenOnLoopback()
