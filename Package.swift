@@ -45,24 +45,29 @@ let package = Package(
     ),
     .target(
       name: "ArisooSQL",
-      dependencies: ["ArisooCore", "ArisooEngine"]
+      dependencies: ["ArisooCore", "ArisooEngine"],
+      swiftSettings: duckdbSwiftSettings
     ),
     .target(
       name: "ArisooPolyglot",
-      dependencies: ["ArisooCore", "ArisooEngine"]
+      dependencies: ["ArisooCore", "ArisooEngine"],
+      swiftSettings: duckdbSwiftSettings
     ),
     .target(
       name: "ArisooOrchestrator",
       dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooPolyglot"],
+      swiftSettings: duckdbSwiftSettings,
       linkerSettings: [.linkedLibrary("sqlite3")]
     ),
     .target(
       name: "ArisooMCP",
-      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator"]
+      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator"],
+      swiftSettings: duckdbSwiftSettings
     ),
     .target(
       name: "ArisooWeb",
-      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator"]
+      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator"],
+      swiftSettings: duckdbSwiftSettings
     ),
     .executableTarget(
       name: "arisoo",
@@ -93,22 +98,26 @@ let package = Package(
     ),
     .testTarget(
       name: "ArisooSQLTests",
-      dependencies: ["ArisooSQL", "ArisooEngine", "ArisooCore"]
+      dependencies: ["ArisooSQL", "ArisooEngine", "ArisooCore"],
+      swiftSettings: duckdbSwiftSettings
     ),
     .testTarget(
       name: "ArisooOrchestratorTests",
-      dependencies: ["ArisooOrchestrator", "ArisooPolyglot", "ArisooCore", "ArisooEngine"]
+      dependencies: ["ArisooOrchestrator", "ArisooPolyglot", "ArisooCore", "ArisooEngine"],
+      swiftSettings: duckdbSwiftSettings
     ),
     .testTarget(
       name: "ArisooMCPTests",
-      dependencies: ["ArisooMCP", "ArisooSQL", "ArisooOrchestrator", "ArisooEngine", "ArisooCore"]
+      dependencies: ["ArisooMCP", "ArisooSQL", "ArisooOrchestrator", "ArisooEngine", "ArisooCore"],
+      swiftSettings: duckdbSwiftSettings
     ),
     .testTarget(
       name: "ArisooCLITests",
       dependencies: [
         "arisoo", "ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooMCP", "ArisooWeb",
         "ArisooOrchestrator",
-      ]
+      ],
+      swiftSettings: duckdbSwiftSettings
     ),
   ],
   swiftLanguageModes: [.v6]
