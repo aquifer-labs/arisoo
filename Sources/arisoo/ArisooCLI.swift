@@ -660,7 +660,7 @@ struct ArisooCLI {
     await engine.close()
   }
 
-  private static func runBackup(args: [String]) async throws {
+  static func runBackup(args: [String]) async throws {
     let config = try loadConfig(from: args)
     let destRoot = flag("--dest", in: args)
       ?? config.lake.backupDirectory
@@ -1077,6 +1077,12 @@ struct ArisooCLI {
       ),
       OuraSyncJob(config: config, makeEngineForScope: scopedEngineFactory),
       HostMetricsJob(config: config, makeEngine: engineFactory),
+      LakeBackupJob(
+        config: config,
+        configPath: URL(fileURLWithPath: config.baseDirectory)
+          .appendingPathComponent("arisoo.toml").path),
+      BudgetImportJob(config: config, makeEngine: engineFactory),
+      ChangeWatchJob(config: config),
       EventKitSyncJob(config: config, makeEngineForScope: scopedEngineFactory),
       LakeDriftJob(
         config: config,

@@ -373,9 +373,19 @@ public struct MacOSKeychainProvider: SecretProvider {
     return keychain
   }
 
+  static func statusError(_ status: OSStatus, operation: String) -> ArisooError {
+    if status == errSecInteractionNotAllowed {
+      return .executionFailed(
+        "Keychain \(operation) failed (errSecInteractionNotAllowed / OSStatus -25308): "
+          + "non-interactive ACL or locked keychain."
+      )
+    }
+    return .executionFailed("Keychain \(operation) failed (OSStatus \(status)).")
+  }
+
   private static func check(_ status: OSStatus, operation: String) throws {
     guard status == errSecSuccess else {
-      throw ArisooError.executionFailed("Keychain \(operation) failed (OSStatus \(status)).")
+      throw statusError(status, operation: operation)
     }
   }
 }
