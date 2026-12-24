@@ -143,6 +143,41 @@ public actor RunLedger {
     try recentRuns(jobID: jobID, limit: 1).first
   }
 
+  /// Transitions orphaned running attempts to failed without skewing duration metrics.
+  @discardableResult
+  public func markInterrupted(
+    runIDs: [String],
+    finishedAt: Date = .now,
+    detail: String = "Interrupted: process terminated before run completed"
+  ) throws -> Int {
+    guard !runIDs.isEmpty else { return 0 }
+    try database.execute("BEGIN IMMEDIATE")
+    do {
+      var updated = 0
+      for runID in runIDs {
+        updated += try database.statement("""
+          UPDATE job_runs
+          SET status = ?, finished_at = ?, duration_ms = NULL, error_detail = ?
+          WHERE run_id = ? AND status = ?
+          """, bindings: [
+            .text(JobRunStatus.failed.rawValue),
+            .real(finishedAt.timeIntervalSince1970),
+            .text(detail),
+            .text(runID),
+            .text(JobRunStatus.running.rawValue),
+          ]) { statement in
+            _ = try database.step(statement)
+            return Int(sqlite3_changes(database.handle))
+          }
+      }
+      try database.execute("COMMIT")
+      return updated
+    } catch {
+      try? database.execute("ROLLBACK")
+      throw error
+    }
+  }
+
   /// Removes terminal attempts older than the age limit and returns the number removed.
   @discardableResult
   public func pruneOlderThan(days: Int) throws -> Int {

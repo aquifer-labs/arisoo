@@ -320,6 +320,55 @@ public actor Scheduler {
   /// Reports whether a run is queued, executing, or waiting to retry.
   public func isRunning(_ jobID: String) -> Bool { runs[jobID] != nil }
 
+  /// Marks orphaned `running` ledger rows from prior daemon processes as failed.
+  @discardableResult
+  public func reconcileOrphanedRuns() async throws -> Int {
+    let runningRows = try await ledger.recentRuns(status: .running, limit: 10_000)
+    guard !runningRows.isEmpty else { return 0 }
+
+    var latestCache: [String: JobRunRecord?] = [:]
+    var lockCache: [String: Bool] = [:]
+    var staleIDs: [String] = []
+
+    for row in runningRows {
+      if runs[row.jobID] != nil { continue }
+      let daemonOwned = row.trigger == "schedule" || row.trigger == "web"
+      let latest: JobRunRecord?
+      if let cached = latestCache[row.jobID] {
+        latest = cached
+      } else {
+        let fetched = try await ledger.lastRun(for: row.jobID)
+        latestCache[row.jobID] = fetched
+        latest = fetched
+      }
+      let superseded = latest.map { $0.runID != row.runID && $0.startedAt >= row.startedAt } ?? false
+      if !daemonOwned && !superseded {
+        let locked: Bool
+        if let cached = lockCache[row.jobID] {
+          locked = cached
+        } else {
+          let probed = isJobLockedExternally(row.jobID)
+          lockCache[row.jobID] = probed
+          locked = probed
+        }
+        if locked { continue }
+      }
+      staleIDs.append(row.runID)
+    }
+
+    return try await ledger.markInterrupted(runIDs: staleIDs)
+  }
+
+  private func isJobLockedExternally(_ id: String) -> Bool {
+    do {
+      guard let fd = try lockJob(id) else { return true }
+      close(fd)
+      return false
+    } catch {
+      return true
+    }
+  }
+
   private func restartTimer() {
     timer?.cancel()
     guard !nextTicks.isEmpty else {

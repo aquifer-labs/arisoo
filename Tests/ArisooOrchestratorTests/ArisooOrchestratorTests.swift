@@ -420,6 +420,80 @@ struct ArisooOrchestratorTests {
     )
   }
 
+  @Test func reconcileOrphanedRunsMarksStaleAndKeepsLockedCLI() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let ledger = try RunLedger(path: directory.appending(path: "runs.sqlite3").path)
+    let scheduler = try Scheduler(
+      configDir: directory.path,
+      stateDir: directory.path,
+      ledger: ledger
+    )
+    let locksDir = directory.appending(path: "locks", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: locksDir, withIntermediateDirectories: true)
+
+    let now = Date.now
+    // 1. Daemon-owned `schedule` run (unlocked -> must fail)
+    try await ledger.recordStart(JobRunRecord(
+      runID: "sched-orphan", jobID: "alpha", pool: .io, trigger: "schedule",
+      status: .running, startedAt: now.addingTimeInterval(-3600)
+    ))
+    // 2. Daemon-owned `web` run (unlocked -> must fail)
+    try await ledger.recordStart(JobRunRecord(
+      runID: "web-orphan", jobID: "beta", pool: .io, trigger: "web",
+      status: .running, startedAt: now.addingTimeInterval(-1800)
+    ))
+    // 3. Unlocked `cli` run (unlocked -> must fail)
+    try await ledger.recordStart(JobRunRecord(
+      runID: "cli-unlocked", jobID: "gamma", pool: .io, trigger: "cli",
+      status: .running, startedAt: now.addingTimeInterval(-600)
+    ))
+    // 4. Superseded `cli` run (newer terminal run exists -> must fail even if locked)
+    try await ledger.recordStart(JobRunRecord(
+      runID: "cli-superseded", jobID: "delta", pool: .io, trigger: "cli",
+      status: .running, startedAt: now.addingTimeInterval(-900)
+    ))
+    try await ledger.recordFinish(JobRunRecord(
+      runID: "cli-newer", jobID: "delta", pool: .io, trigger: "cli",
+      status: .succeeded, startedAt: now.addingTimeInterval(-300),
+      finishedAt: now.addingTimeInterval(-290), durationMs: 10_000
+    ))
+    // 5. Actively flock-locked, non-superseded `cli` run (must stay running)
+    try await ledger.recordStart(JobRunRecord(
+      runID: "cli-active", jobID: "epsilon", pool: .io, trigger: "cli",
+      status: .running, startedAt: now.addingTimeInterval(-60)
+    ))
+    let lockFile = locksDir.appending(path: "epsilon.lock")
+    let fd = open(lockFile.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    #expect(fd >= 0)
+    defer { if fd >= 0 { close(fd) } }
+    #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
+
+    let count = try await scheduler.reconcileOrphanedRuns()
+    #expect(count == 4)
+
+    let runsByID = Dictionary(
+      uniqueKeysWithValues: (try await ledger.recentRuns(limit: 20)).map { ($0.runID, $0) }
+    )
+    for id in ["sched-orphan", "web-orphan", "cli-unlocked", "cli-superseded"] {
+      let rec = try #require(runsByID[id])
+      #expect(rec.status == .failed)
+      #expect(rec.durationMs == nil)
+      #expect(rec.finishedAt != nil)
+      #expect((rec.errorDetail ?? "").isEmpty == false)
+    }
+    let active = try #require(runsByID["cli-active"])
+    #expect(active.status == .running)
+    #expect(active.finishedAt == nil)
+
+    // `markInterrupted` must never overwrite already succeeded rows.
+    let overwritten = try await ledger.markInterrupted(runIDs: ["cli-newer"])
+    #expect(overwritten == 0)
+    let newer = try #require(try await ledger.lastRun(for: "delta"))
+    #expect(newer.runID == "cli-newer")
+    #expect(newer.status == .succeeded)
+  }
+
   private func date(_ string: String) throws -> Date {
     try Date(string, strategy: .iso8601)
   }

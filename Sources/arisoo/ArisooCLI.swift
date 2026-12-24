@@ -5,6 +5,7 @@ import ArisooOrchestrator
 import ArisooPolyglot
 import ArisooSQL
 import ArisooWeb
+import Darwin
 import Foundation
 
 @main
@@ -661,10 +662,41 @@ struct ArisooCLI {
       allowedHosts: config.webAllowedHosts,
       allowNonLoopback: config.webAllowNonLoopback
     )
+    let reconciled = try await scheduler.reconcileOrphanedRuns()
+    if reconciled > 0 {
+      print("Reconciled \(reconciled) orphaned running job(s) from prior process.")
+    }
     let bound = try webServer.start()
     await scheduler.start()
     print("Arisoo daemon started (project=\(config.projectName), ui=http://\(config.webHost):\(bound))")
-    try await Task.sleep(for: .seconds(365 * 86_400))
+    await waitForShutdownSignal()
+    webServer.stop()
+    await scheduler.stop()
+    await uiEngine.close()
+  }
+
+  private static func waitForShutdownSignal() async {
+    let queue = DispatchQueue(label: "arisoo.signal-handler")
+    Darwin.signal(SIGTERM, SIG_IGN)
+    Darwin.signal(SIGINT, SIG_IGN)
+    let stream = AsyncStream<Void> { continuation in
+      let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: queue)
+      let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: queue)
+      let finish: @Sendable () -> Void = {
+        termSource.cancel()
+        intSource.cancel()
+        continuation.finish()
+      }
+      termSource.setEventHandler(handler: finish)
+      intSource.setEventHandler(handler: finish)
+      continuation.onTermination = { _ in
+        termSource.cancel()
+        intSource.cancel()
+      }
+      termSource.resume()
+      intSource.resume()
+    }
+    for await _ in stream {}
   }
 
   private static func runMaintenance(args: [String]) async throws {
