@@ -43,9 +43,9 @@ enum EmbeddedUIStyles {
       --skip-dot: #CBD5E1;
       --conduit: rgba(82, 92, 118, 0.36);
       --conduit-hot: #5A43D4;
-      --mem-edge: rgba(66, 76, 102, 0.50);
+      --mem-edge: rgba(58, 68, 94, 0.56);
       --mem-node-bg: #FFFFFF;
-      --mem-node-border: rgba(17, 18, 24, 0.30);
+      --mem-node-border: rgba(17, 18, 24, 0.36);
       --halo: #F5F6FB;
       --code-bg: rgba(17, 18, 24, 0.035);
       --syn-kw: #5238CC;
@@ -106,9 +106,9 @@ enum EmbeddedUIStyles {
       --skip-dot: #2D3342;
       --conduit: rgba(163, 171, 192, 0.28);
       --conduit-hot: #B0A3FF;
-      --mem-edge: rgba(168, 179, 206, 0.44);
+      --mem-edge: rgba(176, 188, 218, 0.48);
       --mem-node-bg: #1A1F2E;
-      --mem-node-border: rgba(255, 255, 255, 0.30);
+      --mem-node-border: rgba(255, 255, 255, 0.34);
       --halo: #0C0E14;
       --code-bg: rgba(10, 12, 18, 0.55);
       --syn-kw: #B0A3FF;
@@ -1343,14 +1343,14 @@ enum EmbeddedUIStyles {
     .mem-edge.evidence { stroke: var(--ok-dot); stroke-opacity: 0.9; }
     .mem-edge.shared_tag { stroke-dasharray: 2 3; opacity: 0.65; }
     .mem-edge.hot { stroke: var(--conduit-hot); stroke-width: 2.2; opacity: 1; }
-    .mem-edge.dim { opacity: 0.2; }
+    .mem-edge.dim { opacity: 0.34; }
     .mem-node { cursor: pointer; transition: opacity 150ms var(--ease); }
-    .mem-node rect.m-box { fill: var(--mem-node-bg); stroke: var(--mem-node-border); stroke-width: 1.45; }
-    .mem-node.kind-evidence rect.m-box { stroke: var(--ok-dot); stroke-width: 1.65; }
+    .mem-node rect.m-box { fill: var(--mem-node-bg); stroke: var(--mem-node-border); stroke-width: 1.5; }
+    .mem-node.kind-evidence rect.m-box { stroke: var(--ok-dot); stroke-width: 1.75; }
     .mem-node.kind-entity rect.m-box { stroke-dasharray: 4 2; }
     .mem-node:hover rect.m-box { stroke: var(--accent); }
-    .mem-node.selected rect.m-box { stroke: var(--accent); stroke-width: 2.2; fill: var(--accent-soft); }
-    .mem-node.dim { opacity: 0.34; }
+    .mem-node.selected rect.m-box { stroke: var(--accent); stroke-width: 2.3; fill: var(--accent-soft); }
+    .mem-node.dim { opacity: 0.78; }
     .mem-node text.m-label {
       fill: var(--ink);
       font-family: var(--font-mono);
@@ -1615,8 +1615,9 @@ enum EmbeddedUIStyles {
 
       .mem-list-wrap { flex: 0 0 auto; }
       .mem-cards { overflow-y: visible; padding-right: 0; }
-      .mem-ns-scroll { max-height: 144px; min-height: 60px; }
-      .mem-pills, .mem-tag-chips { max-height: 76px; }
+      .mem-head { flex-direction: column; align-items: flex-start; gap: 2px; }
+      .mem-ns-scroll { max-height: 112px; min-height: 52px; }
+      .mem-pills, .mem-tag-chips { max-height: 68px; }
       .mem-lock-bar { flex-wrap: wrap; }
       .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 
