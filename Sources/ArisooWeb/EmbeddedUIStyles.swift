@@ -766,7 +766,7 @@ enum EmbeddedUIStyles {
       transition: stroke 150ms var(--ease), opacity 150ms var(--ease);
     }
     .river-edge.hot { stroke: var(--conduit-hot); stroke-width: 2; }
-    .river-edge.dim { opacity: 0.25; }
+    .river-edge.dim { opacity: 0.34; }
     .river-node { cursor: pointer; }
     .river-node rect.r-box {
       fill: var(--glass-bg-strong);
@@ -780,7 +780,7 @@ enum EmbeddedUIStyles {
       stroke-width: 1.75;
       fill: var(--accent-soft);
     }
-    .river-node.dim { opacity: 0.48; }
+    .river-node.dim { opacity: 0.56; }
     .r-title {
       fill: var(--ink);
       font-family: var(--font-mono);

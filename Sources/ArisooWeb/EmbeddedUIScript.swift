@@ -544,8 +544,8 @@ enum EmbeddedUIScript {
         if (!svg) return;
         const vw = wrap.clientWidth || 760, vh = wrap.clientHeight || 620;
         const sw = Number(svg.getAttribute('width')) || 720, sh = Number(svg.getAttribute('height')) || 360;
-        state.dagZoom = Math.min(1.08, Math.max(0.26, Math.min((vw * 0.90) / sw, (vh * 0.88) / sh)));
-        state.dagPan = { x: Math.max(16, (vw - sw * state.dagZoom) / 2), y: Math.max(16, (vh - sh * state.dagZoom) / 2 - 8) };
+        state.dagZoom = Math.min(1.08, Math.max(0.26, Math.min((vw * 0.94) / sw, (vh * 0.90) / sh)));
+        state.dagPan = { x: Math.max(12, (vw - sw * state.dagZoom) / 2), y: Math.max(16, (vh - sh * state.dagZoom) / 2 - 4) };
         applyGraphTransform();
       }
 
@@ -566,7 +566,7 @@ enum EmbeddedUIScript {
         const cols = usedCols.map(c => ({ orig: c, nodes: [] }));
         list.forEach(n => { n.ci = colIdx.get(n.col); cols[n.ci].nodes.push(n); });
         cols.forEach(c => c.nodes.sort((a, b) => a.label.localeCompare(b.label)));
-        const colW = 166, colGap = 42, rowH = 58, rowGap = 20, padX = 24, padY = 48;
+        const colW = 148, colGap = 28, rowH = 52, rowGap = 14, padX = 18, padY = 44;
         const pos = new Map();
         const maxRows = Math.max(1, ...cols.map(c => c.nodes.length));
         cols.forEach((c, ci) => {
@@ -628,12 +628,12 @@ enum EmbeddedUIScript {
           const g = svgEl('g', { class: 'river-node' + (isSel ? ' selected' : '') + (isDim ? ' dim' : ''), transform: `translate(${x} ${y})`, tabindex: 0, role: 'button' });
           g.append(svgEl('rect', { class: 'r-box', width: colW, height: rowH, rx: 12 }));
           const short = n.label.includes('.') ? n.label.split('.').slice(1).join('.') : n.label;
-          const t = svgEl('text', { class: 'r-title r-halo', x: 12, y: 24 });
-          t.textContent = short.length > 18 ? short.slice(0, 17) + '...' : short;
+          const t = svgEl('text', { class: 'r-title r-halo', x: 10, y: 22 });
+          t.textContent = short.length > 16 ? short.slice(0, 15) + '...' : short;
           const dotColor = n.freshness === 'stale' ? 'var(--warn-dot)' : (isSel ? 'var(--ok-dot)' : 'var(--ink-3)');
-          g.append(svgEl('circle', { cx: colW - 14, cy: 42, r: 3.5, fill: dotColor }));
+          g.append(svgEl('circle', { cx: colW - 12, cy: 38, r: 3.5, fill: dotColor }));
           const sub = n.rowCount != null ? (n.kind === 'seed' ? 'seed · ' + fmtCompact(n.rowCount) : fmtCompact(n.rowCount) + ' rows') : n.kind;
-          const m = svgEl('text', { class: 'r-meta r-halo', x: 12, y: 44 }); m.textContent = sub;
+          const m = svgEl('text', { class: 'r-meta r-halo', x: 10, y: 40 }); m.textContent = sub;
           g.append(t, m);
           g.addEventListener('click', () => { state.assetSelected = n.id; renderAssets(); });
           g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); state.assetSelected = n.id; renderAssets(); } });
@@ -1297,7 +1297,7 @@ enum EmbeddedUIScript {
         if (seq !== state.memoryRenderSeq) return;
         const nsCounts = new Map();
         records.forEach(r => { if (r.namespace) nsCounts.set(r.namespace, (nsCounts.get(r.namespace) || 0) + 1); });
-        const nsItems = [['', 'All namespaces', records.length], ...[...nsCounts.entries()].sort((a, b) => a[0].localeCompare(b[0]))];
+        const nsItems = [['', 'All namespaces', records.length], ...[...nsCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([ns, cnt]) => [ns, ns, cnt])];
         byId('mem-ns-list').replaceChildren(...nsItems.map(([ns, lbl, cnt]) => {
           const b = el('button', null, 'side-item' + (state.memNs === ns ? ' active' : '')); b.type = 'button';
           b.append(el('span', lbl, ns ? 'mono' : ''), el('span', String(cnt), 'side-count'));
