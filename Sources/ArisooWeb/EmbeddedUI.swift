@@ -24,401 +24,303 @@ enum EmbeddedUI {
     </style>
     </head>
     <body>
-    <div id="app-shell" class="app-shell">
-      <aside class="sidebar" aria-label="Primary navigation">
-        <div class="rail-brand">
-          <svg class="logo" viewBox="0 0 48 48" role="img" aria-label="Arisoo logo">
-            <rect x="2" y="2" width="44" height="44" rx="12" fill="#7c5cff"/>
-            <path d="M25.5 11.5c1.8-2.6 4.7-3.6 7-3-.2 2.8-1.9 5.2-4.8 5.6-1 .1-1.9-.1-2.2-.6z" fill="#d9f99d"/>
-            <path d="M24 16.5c-2.6-2.1-6.5-1.7-8.7.9-2.8 3.2-2.7 10.6.8 15.8 2.1 3.1 4.2 5.4 6.5 4.8.9-.2 1.9-.2 2.8 0 2.3.6 4.4-1.7 6.5-4.8 3.5-5.2 3.6-12.6.8-15.8-2.2-2.6-6.1-3-8.7-.9z" fill="rgba(255,255,255,0.95)"/>
-            <path d="M13 30c4-2.2 7.2 2.2 11 0s7-2.2 11 0" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand-group">
+          <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2.5C9.2 6.3 5 10.1 5 14.3a7 7 0 0 0 14 0c0-4.2-4.2-8-7-11.8z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+            <path d="M7.8 14.6c1.6-1.2 2.7 1.2 4.2 0s2.6-1.2 4.2 0" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round"/>
+            <path d="M8.8 17.5c1.2-.8 2.1.8 3.2 0s2-.8 3.2 0" fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.3" stroke-linecap="round"/>
           </svg>
-          <div class="brand-copy">
-            <span class="brand-kicker">Arisoo</span>
-            <span class="brand-sub">Lakehouse Control</span>
-          </div>
+          <span class="brand-word">Arisoo</span>
+          <span class="brand-sep">/</span>
+          <h1 class="brand-project">%PROJECT_NAME%</h1>
+          <span class="brand-sep">/</span>
+          <span id="crumb" class="crumb-text">Overview &amp; Runs</span>
         </div>
-        <nav role="tablist" aria-label="Dashboard">
-          <div class="nav-group-label">Monitor</div>
-          <button type="button" role="tab" id="tab-overview" aria-controls="overview" aria-selected="true" title="System health, failure triage, and freshness SLAs"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Overview</button>
-          <button type="button" role="tab" id="tab-dag" aria-controls="dag" aria-selected="false" tabindex="-1" title="Domain map and focused asset lineage graph"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="2.2"/><circle cx="19" cy="6" r="2.2"/><circle cx="19" cy="18" r="2.2"/><path d="M7.2 11.2L16.8 6.8M7.2 12.8l9.6 4.4"/></svg>DAG</button>
-          <button type="button" role="tab" id="tab-jobs" aria-controls="jobs" aria-selected="false" tabindex="-1" title="Pipelines, schedules, Gantt timelines, logs, and XCom"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>Jobs</button>
-          <div class="nav-group-label">Assets</div>
-          <button type="button" role="tab" id="tab-models" aria-controls="models" aria-selected="false" tabindex="-1" title="SQL models, data quality audits, and execution plans"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5-8 4.5-8-4.5L12 3z"/><path d="M4 12.5l8 4.5 8-4.5M4 17l8 4.5 8-4.5"/></svg>Models</button>
-          <button type="button" role="tab" id="tab-sql" aria-controls="sql" aria-selected="false" tabindex="-1" title="Multi-tab DuckDB and ArisooSQL query workbench"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l5 5-5 5M12 17h8"/></svg>SQL Explorer</button>
-          <button type="button" role="tab" id="tab-memory" aria-controls="memory" aria-selected="false" tabindex="-1">Memory &amp; Context</button>
-          <div class="nav-group-label">Platform</div>
-          <button type="button" role="tab" id="tab-tenants" aria-controls="tenants" aria-selected="false" tabindex="-1" title="Isolated tenant catalogs and external storage connectors"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 19v-1.5a3.5 3.5 0 00-7 0V19"/><circle cx="12.5" cy="9.5" r="3"/><path d="M5 19v-1a3 3 0 012.2-2.9M19 19v-1a3 3 0 00-2-2.8"/></svg>Tenants</button>
-          <button type="button" role="tab" id="tab-operations" aria-controls="operations" aria-selected="false" tabindex="-1" title="Pools, Keychain secrets, variables, XCom browser, and maintenance"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 00.3 1.8l.1.1-1.9 1.9-.1-.1a1.6 1.6 0 00-1.8-.3 1.6 1.6 0 00-1 1.5V20h-2.6v-.2a1.6 1.6 0 00-1-1.5 1.6 1.6 0 00-1.8.3l-.1.1-1.9-1.9.1-.1a1.6 1.6 0 00.3-1.8 1.6 1.6 0 00-1.5-1H4v-2.6h.2a1.6 1.6 0 001.5-1 1.6 1.6 0 00-.3-1.8l-.1-.1 1.9-1.9.1.1a1.6 1.6 0 001.8.3 1.6 1.6 0 001-1.5V4h2.6v.2a1.6 1.6 0 001 1.5 1.6 1.6 0 001.8-.3l.1-.1 1.9 1.9-.1.1a1.6 1.6 0 00-.3 1.8 1.6 1.6 0 001.5 1H20v2.6h-.2a1.6 1.6 0 00-1.5 1z"/></svg>Operations</button>
-        </nav>
-        <div class="rail-footer">
-          <button type="button" id="rail-toggle" class="rail-btn" title="Collapse or expand navigation rail (shortcut: [)"><span>Collapse</span><kbd>[</kbd></button>
+        <div class="topbar-actions">
+          <button type="button" id="cmd-open" class="btn subtle sm" title="Jump to any view, pipeline, or model">Search <span class="kbd">Cmd+K</span></button>
+          <div id="refresh-listbox"></div>
+          <span id="tenant-count" class="meta-inline" aria-live="polite"></span>
+          <span id="health" class="status-inline" role="status"><span class="status-dot"></span><span id="engine-pill">checking</span></span>
+          <button type="button" id="theme-toggle" class="btn sm" aria-label="Toggle color theme">Dark</button>
         </div>
-      </aside>
+      </header>
 
-      <div class="workspace">
-        <header class="topbar frosted">
-          <div class="topbar-left">
-            <div id="breadcrumb" class="breadcrumb">Arisoo / Overview</div>
-            <h1>%PROJECT_NAME%</h1>
+      <div id="body-frame" class="body-frame">
+        <aside class="rail" aria-label="Primary navigation">
+          <nav class="rail-nav" role="tablist" aria-label="Workspace views">
+            <button type="button" role="tab" class="rail-tab" id="tab-overview" aria-controls="overview" aria-selected="true" title="Overview and Run Matrix">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg>
+              <span class="rail-label">Overview &amp; Runs</span>
+              <span class="rail-count" id="badge-overview"></span>
+            </button>
+            <button type="button" role="tab" class="rail-tab" id="tab-lineage" aria-controls="lineage-view" aria-selected="false" tabindex="-1" title="Hydrologic Lineage Graph">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="2.2"/><circle cx="19" cy="6" r="2.2"/><circle cx="19" cy="18" r="2.2"/><path d="M7.2 11.4c4 0 4.5-5.4 9.6-5.4M7.2 12.6c4 0 4.5 5.4 9.6 5.4"/></svg>
+              <span class="rail-label">Lineage</span>
+              <span class="rail-count" id="badge-lineage"></span>
+            </button>
+            <button type="button" role="tab" class="rail-tab" id="tab-explain" aria-controls="explain-view" aria-selected="false" tabindex="-1" title="Readable EXPLAIN Visualizer">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h7"/><path d="M18 4v4M16 6h4"/></svg>
+              <span class="rail-label">EXPLAIN</span>
+            </button>
+            <button type="button" role="tab" class="rail-tab" id="tab-sql" aria-controls="sql" aria-selected="false" tabindex="-1" title="ArisooSQL IDE Workbench">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l5 5-5 5M12 17h7"/></svg>
+              <span class="rail-label">ArisooSQL</span>
+            </button>
+            <button type="button" role="tab" class="rail-tab" id="tab-catalog" aria-controls="catalog-view" aria-selected="false" tabindex="-1" title="Catalog, Models, and Audits">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.66 3.58 3 8 3s8-1.34 8-3V6M4 12v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+              <span class="rail-label">Catalog</span>
+              <span class="rail-count" id="badge-catalog"></span>
+            </button>
+            <button type="button" role="tab" class="rail-tab" id="tab-memory" aria-controls="memory" aria-selected="false" tabindex="-1" title="Memory, Context, and Operations">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h14"/><circle cx="19" cy="12" r="2"/></svg>
+              <span class="rail-label">Memory &amp; Ops</span>
+            </button>
+          </nav>
+          <div class="rail-foot">
+            <button type="button" id="rail-collapse" class="rail-tab rail-collapse-btn" title="Toggle sidebar ([)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+              <span class="rail-collapse-text">Collapse</span>
+            </button>
           </div>
-          <div class="topbar-right">
-            <button type="button" id="cmd-open" class="cmd-trigger" title="Jump to any view, job, model, or table">Quick jump <kbd>Cmd+K</kbd></button>
-            <select id="auto-refresh" aria-label="Auto refresh interval" title="Automatically refresh the active view while tab is visible">
-              <option value="0">Auto-refresh: Off</option>
-              <option value="10">Refresh: 10s</option>
-              <option value="30">Refresh: 30s</option>
-            </select>
-            <span id="health" class="pill" role="status" title="Live daemon health status"><span class="dot"></span>Checking</span>
-            <span id="engine-pill" class="pill accent" title="Attached primary lakehouse catalog engine">ducklake</span>
-            <span id="tenant-count" class="pill" aria-live="polite" title="Configured tenant scopes">tenants</span>
-            <button type="button" id="theme-toggle" class="icon-btn" title="Switch color theme (Auto / Light / Dark)">Auto</button>
-          </div>
-        </header>
+        </aside>
 
-        <main>
-          <section id="overview" role="tabpanel" aria-labelledby="tab-overview">
-            <div id="health-strip" class="health-strip"></div>
-            <div class="section-head">
-              <div>
-                <h2>Cluster Overview</h2>
-                <p class="lead">Recent execution status across scheduled pipelines and SQL model freshness SLAs.</p>
+        <main class="workspace">
+          <!-- 1. OVERVIEW & RUNS -->
+          <section id="overview" class="panel panel-pad" role="tabpanel" aria-labelledby="tab-overview">
+            <div class="hero-stat-band">
+              <div class="lead-metric">
+                <span id="ov-rate" class="lead-num">-</span>
+                <p id="ov-summary" class="lead-summary">Loading pipeline execution metrics and model freshness status.</p>
+              </div>
+              <div class="inline-metrics">
+                <div class="inline-stat">
+                  <span class="inline-stat-val num" id="ov-failed">-</span>
+                  <span class="inline-stat-lbl">Failed runs</span>
+                </div>
+                <div class="inline-stat">
+                  <span class="inline-stat-val num" id="ov-stale">-</span>
+                  <span class="inline-stat-lbl">Stale SLAs</span>
+                </div>
+                <div class="inline-stat">
+                  <span class="inline-stat-val num" id="ov-dur">-</span>
+                  <span class="inline-stat-lbl">Median duration</span>
+                </div>
+                <div class="inline-stat">
+                  <span class="inline-stat-val num" id="ov-mem">-</span>
+                  <span class="inline-stat-lbl">Memory free</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="fresh-strip" aria-label="Live freshness strip">
+              <div class="fresh-items" id="fresh-strip-items"></div>
+              <div class="fresh-actions">
+                <div class="seg" id="ov-window" role="group" aria-label="Time window">
+                  <button type="button" data-win="6h">6h</button>
+                  <button type="button" data-win="24h" class="active">24h</button>
+                  <button type="button" data-win="7d">7d</button>
+                  <button type="button" data-win="all">All</button>
+                </div>
+                <button type="button" id="ov-primary-cta" class="btn primary sm">Refresh</button>
+              </div>
+            </div>
+
+            <div class="sec-head">
+              <h2>Run Matrix</h2>
+              <div class="toolbar">
+                <div class="seg" id="matrix-mode" role="group" aria-label="Matrix display mode">
+                  <button type="button" data-mode="status" class="active">Status cells</button>
+                  <button type="button" data-mode="duration">Duration bars</button>
+                </div>
+                <div id="matrix-pool-lb"></div>
+              </div>
+            </div>
+            <div class="matrix-wrap" id="run-matrix"></div>
+
+            <div class="sec-head">
+              <h2>Recent Runs</h2>
+              <div class="seg" id="runs-filter" role="group" aria-label="Filter recent runs">
+                <button type="button" data-st="all" class="active">All</button>
+                <button type="button" data-st="failed">Failed</button>
+                <button type="button" data-st="running">Running</button>
+                <button type="button" data-st="succeeded">Succeeded</button>
+              </div>
+            </div>
+            <div class="data-table-wrap" id="recent-runs"></div>
+          </section>
+
+          <!-- 2. HYDROLOGIC LINEAGE GRAPH -->
+          <section id="lineage-view" class="panel" role="tabpanel" aria-labelledby="tab-lineage" hidden>
+            <div class="lineage-bar">
+              <div class="toolbar">
+                <div class="seg" id="dag-mode" role="group" aria-label="Lineage layout mode">
+                  <button type="button" data-mode="river" class="active">River flow</button>
+                  <button type="button" data-mode="domain">Domain map</button>
+                  <button type="button" data-mode="focus">Focused asset</button>
+                </div>
+                <div class="seg" id="dag-dir" role="group" aria-label="Trace direction">
+                  <button type="button" data-dir="both" class="active">Both</button>
+                  <button type="button" data-dir="up">Upstream</button>
+                  <button type="button" data-dir="down">Downstream</button>
+                  <button type="button" data-dir="hop1">1-Hop</button>
+                </div>
+                <input type="search" id="dag-search" class="input" placeholder="Find asset..." style="width: 190px;">
               </div>
               <div class="toolbar">
-                <div id="overview-window" class="segmented" role="group" aria-label="Time window" title="Filter summary metrics by lookback window">
-                  <button type="button" data-window="1">1h</button>
-                  <button type="button" data-window="6">6h</button>
-                  <button type="button" data-window="24">24h</button>
-                  <button type="button" data-window="all" class="active">All</button>
+                <button type="button" id="dag-zoom-out" class="btn sm" aria-label="Zoom out">-</button>
+                <span id="dag-zoom-readout" class="muted num" style="min-width: 44px; text-align: center;">100%</span>
+                <button type="button" id="dag-zoom-in" class="btn sm" aria-label="Zoom in">+</button>
+                <button type="button" id="dag-fit" class="btn sm">Fit</button>
+              </div>
+            </div>
+            <div id="lineage-stage" class="lineage-stage">
+              <div id="lineage-canvas" class="lineage-canvas-wrap">
+                <div id="lineage"></div>
+                <div id="lineage-hint" class="lineage-status-bar">Loading lineage graph...</div>
+              </div>
+              <aside id="dag-inspector" class="inspector" aria-label="Asset inspector" hidden></aside>
+            </div>
+          </section>
+
+          <!-- 3. READABLE EXPLAIN VISUALIZER -->
+          <section id="explain-view" class="panel panel-pad" role="tabpanel" aria-labelledby="tab-explain" hidden>
+            <div class="sec-head">
+              <h2>Execution Plan</h2>
+              <div class="toolbar">
+                <div class="seg" id="explain-mode" role="group" aria-label="Explain mode">
+                  <button type="button" data-view="tree" class="active">Operator tree</button>
+                  <button type="button" data-view="flow">Cost flow graph</button>
+                  <button type="button" data-view="raw">Raw JSON</button>
                 </div>
-                <button type="button" id="overview-refresh" class="btn sm" title="Reload health, runs, and freshness now">Refresh</button>
+                <button type="button" id="explain-run-analyze" class="btn sm">Run Analyze</button>
+                <button type="button" id="explain-open-sql" class="btn sm">Edit in ArisooSQL</button>
               </div>
             </div>
-            <div id="kpi-grid" class="kpi-grid"></div>
-            <div id="seg-card" class="seg-card surface-card"></div>
-            <div id="attention-banner" class="alert-banner" hidden></div>
+            <div id="explain-summary" class="explain-summary"></div>
+            <div id="explain-body"></div>
+          </section>
 
-            <div class="section-head">
-              <div>
-                <h2>Pipeline Activity Grid</h2>
-                <p class="lead">Height scales with run duration. Click any bar to inspect that run and its logs.</p>
-              </div>
-            </div>
-            <div id="activity-grid" class="activity-grid surface-card"></div>
-
-            <div class="bento-2" style="margin-top:1rem;">
-              <div>
-                <div class="section-head" style="margin-top:0;">
-                  <div>
-                    <h2>Freshness SLAs</h2>
-                    <p class="lead">Stale models sort first for quick remediation.</p>
+          <!-- 4. ARISOOSQL IDE WORKBENCH -->
+          <section id="sql" class="panel" role="tabpanel" aria-labelledby="tab-sql" hidden>
+            <div id="ide-shell" class="ide-shell">
+              <aside class="ide-sidebar" aria-label="Catalog schema browser">
+                <div class="sec-head" style="margin-bottom: 4px;">
+                  <strong style="font-size: var(--text-sub);">Catalog</strong>
+                  <button type="button" id="ide-cat-refresh" class="btn ghost sm">Reload</button>
+                </div>
+                <input type="search" id="ide-cat-search" class="input" placeholder="Filter tables...">
+                <div id="catalog-tree"></div>
+              </aside>
+              <div class="ide-main">
+                <div class="ide-tabs" id="ide-tabs"></div>
+                <div class="ide-editor-wrap">
+                  <textarea id="query" class="ide-textarea" spellcheck="false" aria-label="ArisooSQL editor" placeholder="SELECT * FROM ... or ArisooSQL: $a = SELECT 1 AS x, 2 AS y; SELECT * WITHOUT (y) FROM $a;"></textarea>
+                  <div id="sql-completions" class="ide-completions" hidden></div>
+                </div>
+                <div class="ide-action-bar">
+                  <div class="toolbar">
+                    <button type="button" id="ide-toggle-cat" class="btn ghost sm">Catalog</button>
+                    <button type="button" id="ide-run" class="btn primary sm" title="Execute read-only query (Cmd+Enter)">Run query</button>
+                    <button type="button" id="ide-format" class="btn sm" title="Format and compile diff (Cmd+Shift+F)">Format diff</button>
+                    <button type="button" id="ide-explain-btn" class="btn sm">Explain</button>
+                    <button type="button" id="ide-analyze-btn" class="btn ghost sm">Analyze</button>
+                    <button type="button" id="ide-comment-btn" class="btn ghost sm" title="Toggle SQL line comment (Cmd+/)">Comment</button>
+                    <div id="ide-limit-lb"></div>
                   </div>
                   <div class="toolbar">
-                    <input type="search" id="freshness-search" placeholder="Filter models...">
-                    <button type="button" id="freshness-stale-only" class="btn sm ghost" aria-pressed="false" title="Show only models exceeding max age SLA">Stale only</button>
+                    <input type="search" id="ide-result-filter" class="input" placeholder="Filter rows..." style="width: 150px;" hidden>
+                    <output id="ide-receipt" class="ide-receipt">Ready. Press Cmd+Enter to execute.</output>
+                    <button type="button" id="ide-copy-tsv" class="btn ghost sm" hidden>Copy TSV</button>
+                    <button type="button" id="ide-export-csv" class="btn ghost sm" hidden>CSV</button>
                   </div>
                 </div>
-                <div id="freshness" class="cards"></div>
-              </div>
-              <div>
-                <div class="section-head" style="margin-top:0;">
-                  <div>
-                    <h2>Recent Runs</h2>
-                    <p class="lead">Click any row to open the full pipeline detail view.</p>
-                  </div>
-                  <div id="runs-status-chips" class="toolbar"></div>
-                </div>
-                <div id="runs"></div>
-              </div>
-            </div>
-          </section>
-
-          <section id="dag" role="tabpanel" aria-labelledby="tab-dag" hidden>
-            <div class="section-head" style="margin-top:0;">
-              <div>
-                <h2>Data Lineage</h2>
-                <p class="lead">Starts on a clean Domain Map so links stay readable. Select a domain or model to inspect its exact upstream and downstream flow.</p>
-              </div>
-              <div class="toolbar">
-                <div id="dag-view-mode" class="segmented" role="group" aria-label="Lineage mode">
-                  <button type="button" data-mode="domain" class="active" title="High-level architecture view grouped by domain schema">Domain Map</button>
-                  <button type="button" data-mode="medallion" title="Left-to-right medallion layers with table stats">Medallion</button>
-                  <button type="button" data-mode="focus" title="Show only upstream and downstream neighbors of the selected asset">Focused Asset</button>
-                  <button type="button" data-mode="full" title="Render all assets with crossing-reduced layer layout">Full Graph</button>
-                </div>
-              </div>
-            </div>
-            <div id="dag-explorer" class="dag-explorer">
-              <aside class="dag-tree-pane surface-card">
-                <input type="search" id="dag-search" placeholder="Search assets..." style="width:100%;margin-bottom:.5rem;">
-                <div id="dag-tree" class="muted">Loading domains...</div>
-              </aside>
-              <div class="dag-shell surface-card">
-                <div class="dag-bar">
-                  <div id="dag-focus-mode" class="segmented" role="group" aria-label="Focus direction">
-                    <button type="button" data-focus="full" class="active" title="Show both upstream and downstream">Both</button>
-                    <button type="button" data-focus="upstream" title="Trace upstream dependencies only">Upstream</button>
-                    <button type="button" data-focus="downstream" title="Trace downstream dependents only">Downstream</button>
-                    <button type="button" data-focus="neighborhood" title="Show direct 1-hop neighbors only">1-Hop</button>
-                  </div>
-                  <span style="flex:1"></span>
-                  <button type="button" id="dag-zoom-out" class="btn ghost sm" title="Zoom out">-</button>
-                  <span id="dag-zoom-pct" class="subtle mono" style="min-width:2.6rem;text-align:center;">100%</span>
-                  <button type="button" id="dag-zoom-in" class="btn ghost sm" title="Zoom in">+</button>
-                  <button type="button" id="dag-zoom-reset" class="btn sm" title="Fit the graph to the viewport">Fit</button>
-                </div>
-                <div id="dag-viewport" class="dag-viewport">
-                  <div id="lineage"></div>
-                </div>
-              </div>
-              <aside id="dag-inspector" class="inspector surface-card" hidden></aside>
-            </div>
-            <p id="node-detail" class="lead" aria-live="polite" style="margin-top:.55rem;"></p>
-          </section>
-
-          <section id="jobs" role="tabpanel" aria-labelledby="tab-jobs" hidden>
-            <div id="jobs-list-view">
-              <div class="section-head" style="margin-top:0;">
-                <div>
-                  <h2>Pipelines &amp; Schedules</h2>
-                  <p class="lead">Select a job to inspect its Run Grid, Task Graph, Gantt timeline, Logs, XCom values, and Swift code.</p>
-                </div>
-                <div class="toolbar">
-                  <div id="job-status-pills" class="segmented" role="group" aria-label="Job state filter">
-                    <button type="button" data-status="all" class="active">All</button>
-                    <button type="button" data-status="active">Active</button>
-                    <button type="button" data-status="paused">Paused</button>
-                    <button type="button" data-status="failed">Failed</button>
-                    <button type="button" data-status="running">Running</button>
-                  </div>
-                  <select id="job-pool-filter" aria-label="Pool filter" title="Filter by execution worker pool">
-                    <option value="">All pools</option>
-                    <option value="fast">fast</option>
-                    <option value="io">io</option>
-                    <option value="heavy">heavy</option>
-                    <option value="backup">backup</option>
-                  </select>
-                  <input type="search" id="job-search" placeholder="Search jobs...">
-                  <div id="job-density" class="segmented" role="group" aria-label="View density">
-                    <button type="button" data-density="table" class="active">Table</button>
-                    <button type="button" data-density="card">Cards</button>
-                  </div>
-                  <button type="button" id="jobs-run-all" class="btn primary sm" title="Trigger every enabled job respecting dependencies">Run All</button>
-                </div>
-              </div>
-              <div id="job-ns-chips" class="chip-list" style="margin-bottom:.65rem;"></div>
-              <div id="job-list"></div>
-            </div>
-            <div id="jobs-detail-view" hidden></div>
-          </section>
-
-          <section id="models" role="tabpanel" aria-labelledby="tab-models" hidden>
-            <div class="section-head" style="margin-top:0;">
-              <div>
-                <h2>SQL Models &amp; Audits</h2>
-                <p class="lead">DuckDB and ArisooSQL transformation assets materialized in the external lakehouse catalog.</p>
-              </div>
-              <div class="toolbar">
-                <div id="model-subtabs" class="subtabs">
-                  <button type="button" data-subtab="models" class="active">Models</button>
-                  <button type="button" data-subtab="catalog">Catalog</button>
-                  <button type="button" data-subtab="audits">Audits</button>
-                  <button type="button" data-subtab="plan">Plan</button>
-                </div>
-                <button type="button" id="models-plan" class="btn sm" title="Preview pending model DDL changes without executing">Plan All</button>
-                <button type="button" id="models-audit" class="btn sm" title="Execute all SQL data-quality audit queries">Run Audits</button>
-                <button type="button" id="models-apply" class="btn primary sm" title="Materialize all SQL models in dependency order">Apply All</button>
-                <button type="button" id="models-propose" class="btn ghost sm" title="Dry-run a new SQL model and inspect its preview plan">+ Propose</button>
-              </div>
-            </div>
-            <div class="toolbar" style="margin-bottom:.65rem;">
-              <input type="search" id="model-search" placeholder="Filter models...">
-              <select id="model-schema-filter" aria-label="Schema filter"><option value="">All schemas</option></select>
-              <select id="model-fresh-filter" aria-label="Freshness filter">
-                <option value="">All freshness</option>
-                <option value="fresh">Fresh</option>
-                <option value="stale">Stale</option>
-              </select>
-              <div id="model-kind-pills" class="toolbar">
-                <button type="button" data-kind="" class="chip active">All</button>
-                <button type="button" data-kind="view" class="chip">view</button>
-                <button type="button" data-kind="table" class="chip">table</button>
-                <button type="button" data-kind="incremental" class="chip">incremental</button>
-                <button type="button" data-kind="seed" class="chip">seed</button>
-              </div>
-            </div>
-            <div id="models-output" style="margin-bottom:.7rem;"></div>
-            <div id="model-list"></div>
-          </section>
-
-          <section id="sql" role="tabpanel" aria-labelledby="tab-sql" hidden>
-            <div class="sql-layout">
-              <aside class="catalog-pane surface-card">
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:.45rem;">
-                  <h3 style="margin:0;">Catalog</h3>
-                  <button type="button" id="catalog-refresh" class="btn ghost sm" title="Reload table and column metadata">Reload</button>
-                </div>
-                <input type="search" id="catalog-search" placeholder="Filter tables..." style="width:100%;margin-bottom:.5rem;">
-                <div id="catalog-tree" class="muted" style="font-size:.75rem;">Loading catalog...</div>
-              </aside>
-              <div class="sql-main">
-                <form id="query-form" class="editor-card surface-card">
-                  <div id="sql-tabs" class="sql-tabs"></div>
-                  <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.4rem;margin-bottom:.45rem;">
-                    <label for="query" style="font-weight:660;font-size:.82rem;">Read-only ArisooSQL Editor</label>
-                    <div class="toolbar" id="sql-presets"></div>
-                  </div>
-                  <textarea id="query" rows="7" spellcheck="false" required placeholder="SELECT * FROM ... or ArisooSQL: $a = SELECT 1 AS x, 2 AS y; SELECT * WITHOUT (y) FROM $a;"></textarea>
-                  <div id="sql-completions" class="toolbar" aria-label="SQL suggestions" hidden></div>
-                  <div class="toolbar" style="margin-top:.5rem;">
-                    <button type="submit" class="btn primary" title="Execute read-only SQL query (Cmd+Enter)">Run Query</button>
-                    <button type="button" id="sql-compile" class="btn sm" title="Show the compiled DuckDB SQL without running it">Compile Preview</button>
-                    <button type="button" id="sql-explain" class="btn ghost sm" title="Inspect structured physical execution plan">Explain</button>
-                    <button type="button" id="sql-analyze" class="btn ghost sm" title="Run query with operator timings and row counts">Analyze</button>
-                    <select id="sql-limit" aria-label="Row limit" title="Maximum rows returned">
-                      <option value="50">50 rows</option>
-                      <option value="100" selected>100 rows</option>
-                      <option value="500">500 rows</option>
-                    </select>
-                    <input type="search" id="sql-result-filter" placeholder="Filter rows..." hidden>
-                    <button type="button" id="sql-copy-tsv" class="btn ghost sm" hidden>Copy TSV</button>
-                    <button type="button" id="sql-download-csv" class="btn ghost sm" hidden>CSV</button>
-                    <output id="query-status" class="muted" aria-live="polite" style="font-size:.76rem;"></output>
-                  </div>
-                  <div id="compiled-preview" hidden style="margin-top:.55rem;">
-                    <div class="subtle" style="font-size:.7rem;font-weight:650;">Compiled DuckDB SQL</div>
-                    <div id="compiled-sql" class="code"></div>
-                  </div>
-                </form>
-                <div id="query-result"></div>
-                <div id="sql-history" class="surface-card card" hidden>
-                  <h3>Recent Queries</h3>
-                  <div id="sql-history-list" class="chip-list"></div>
+                <div id="ide-diff" class="ide-diff" hidden></div>
+                <div class="ide-results" id="query-result"></div>
+                <div id="ide-history" class="ide-history" hidden>
+                  <div class="insp-k" style="margin-bottom: 6px;">Recent queries</div>
+                  <div id="ide-history-list" class="toolbar"></div>
                 </div>
               </div>
             </div>
           </section>
 
-          <section id="tenants" role="tabpanel" aria-labelledby="tab-tenants" hidden>
-            <div class="section-head" style="margin-top:0;">
-              <div>
-                <h2>Tenant Isolation</h2>
-                <p class="lead">Shared read-only lake paired with isolated per-tenant catalogs and directory permissions.</p>
+          <!-- 5. CATALOG & MODELS -->
+          <section id="catalog-view" class="panel" role="tabpanel" aria-labelledby="tab-catalog" hidden>
+            <div id="cat-split" class="split-catalog">
+              <div class="panel-pad">
+                <div class="sec-head">
+                  <h2>Catalog</h2>
+                  <div class="toolbar">
+                    <div class="seg" id="cat-sub" role="group" aria-label="Catalog view">
+                      <button type="button" data-sub="objects" class="active">Objects</button>
+                      <button type="button" data-sub="models">Models</button>
+                      <button type="button" data-sub="audits">Audits</button>
+                      <button type="button" data-sub="plan">Plan</button>
+                    </div>
+                    <input type="search" id="cat-search" class="input" placeholder="Search catalog..." style="width: 190px;">
+                    <div id="cat-layer-lb"></div>
+                    <div id="cat-type-lb"></div>
+                  </div>
+                </div>
+                <div class="toolbar" style="margin-bottom: 12px;">
+                  <button type="button" id="cat-plan-btn" class="btn sm">Plan All</button>
+                  <button type="button" id="cat-audit-btn" class="btn sm">Run Audits</button>
+                  <button type="button" id="cat-apply-btn" class="btn primary sm">Apply All</button>
+                  <button type="button" id="cat-propose-btn" class="btn ghost sm">Propose Model</button>
+                </div>
+                <div id="cat-output" style="margin-bottom: 12px;" hidden></div>
+                <div id="cat-content"></div>
               </div>
+              <aside id="cat-inspector" class="inspector" aria-label="Object detail inspector" hidden></aside>
             </div>
-            <div id="tenant-list" class="cards"></div>
-            <div class="section-head">
-              <div>
-                <h2>External Storage &amp; Federation</h2>
-                <p class="lead">DuckLake and Iceberg remain external catalogs attached through DuckDB extensions.</p>
-              </div>
-            </div>
-            <div id="source-list" class="cards"></div>
           </section>
 
-          <section id="operations" role="tabpanel" aria-labelledby="tab-operations" hidden>
-            <div class="section-head" style="margin-top:0;">
-              <div>
-                <h2>Operations &amp; Admin</h2>
-                <p class="lead">Manage worker pools, macOS Keychain secrets, runtime variables, XCom payloads, and catalog maintenance.</p>
-              </div>
-              <div id="ops-subtabs" class="subtabs">
-                <button type="button" data-subtab="cluster" class="active" title="Daemon health, pool limits, and runtimes">Cluster &amp; Pools</button>
-                <button type="button" data-subtab="secrets" title="Manage encrypted credentials in macOS Keychain (names only)">Secrets (Keychain)</button>
-                <button type="button" data-subtab="variables" title="Non-secret configuration variables stored in SQLite">Variables</button>
-                <button type="button" data-subtab="xcom" title="Cross-task payloads exchanged between DAG tasks">XCom Browser</button>
-                <button type="button" data-subtab="storage" title="DuckLake compaction, PostgreSQL vacuum, and Swift code examples">Storage &amp; Code</button>
-              </div>
-            </div>
-            <div id="ops-pane-cluster">
-              <div class="toolbar" style="margin-bottom:.7rem;">
-                <button type="button" id="ops-refresh" class="btn sm">Refresh</button>
-              </div>
-              <div id="ops-system" class="kpi-grid"></div>
-              <div class="section-head"><h2>Worker Pool Capacity</h2></div>
-              <div id="ops-pools" class="cards"></div>
-              <div class="section-head"><h2>Deployment Runtimes</h2></div>
-              <div id="ops-runtimes" class="cards"></div>
-            </div>
-            <div id="ops-pane-secrets" hidden>
-              <div class="toolbar" style="margin-bottom:.7rem;justify-content:space-between;">
-                <p class="lead" style="margin:0;">Values are stored base64-encoded in macOS Keychain over stdin and are never returned to the browser.</p>
-                <button type="button" id="secret-add-btn" class="btn primary sm">+ Add / Rotate Secret</button>
-              </div>
-              <div id="secrets-list"></div>
-            </div>
-            <div id="ops-pane-variables" hidden>
-              <div class="toolbar" style="margin-bottom:.7rem;justify-content:space-between;">
-                <p class="lead" style="margin:0;">Non-secret key/value settings accessible to jobs and DAGs.</p>
-                <button type="button" id="var-add-btn" class="btn primary sm">+ Add Variable</button>
-              </div>
-              <div id="variables-list"></div>
-            </div>
-            <div id="ops-pane-xcom" hidden>
-              <div class="toolbar" style="margin-bottom:.7rem;justify-content:space-between;">
-                <input type="search" id="xcom-filter" placeholder="Filter by DAG or key...">
-                <button type="button" id="xcom-add-btn" class="btn primary sm">+ Push XCom</button>
-              </div>
-              <div id="xcom-list"></div>
-            </div>
-            <div id="ops-pane-storage" hidden>
-              <div class="surface-card card" style="margin-bottom:.85rem;">
-                <h3>DuckLake &amp; Catalog Maintenance</h3>
-                <p class="lead" style="margin-bottom:.65rem;">Flush inlined rows, compact small Parquet files, expire snapshots, or vacuum PostgreSQL catalog metadata.</p>
-                <div class="toolbar">
-                  <label class="field" style="flex-direction:row;align-items:center;gap:.35rem;">Delete ratio <input type="number" id="ops-del-thresh" value="0.25" step="0.05" min="0" max="1" style="width:4.6rem;"></label>
-                  <label class="field" style="flex-direction:row;align-items:center;gap:.35rem;">Expire days <input type="number" id="ops-expire-days" value="2" min="0" max="365" style="width:4.2rem;"></label>
-                  <button type="button" id="ops-maintenance" class="btn sm">Run Maintenance</button>
-                  <button type="button" id="ops-vacuum" class="btn primary sm">Catalog Vacuum</button>
-                </div>
-                <div id="ops-status" style="margin-top:.6rem;"></div>
-              </div>
-              <div class="section-head">
-                <h2>Native Swift 6.4 Authoring Snippets</h2>
-                <div id="ops-snippet-tabs" class="subtabs"></div>
-              </div>
-              <div id="ops-snippets"></div>
-            </div>
-          </section>
-          <section id="memory" role="tabpanel" aria-labelledby="tab-memory" hidden>
-            <div class="section-head"><h2>Memory &amp; Context</h2></div>
-            <div class="sql-layout">
-              <aside class="surface-card card" id="memory-namespaces" aria-label="Namespaces"></aside>
-              <div>
-                <div class="toolbar">
-                  <input id="memory-query" type="search" aria-label="Search memory" placeholder="Search memory">
-                  <select id="memory-filter" aria-label="Memory status">
-                    <option value="active">Active</option>
-                    <option value="archived">Archived</option>
-                  </select>
-                </div>
-                <div id="memory-results" aria-live="polite"></div>
+          <!-- 6. MEMORY & OPERATIONS -->
+          <section id="memory" class="panel panel-pad" role="tabpanel" aria-labelledby="tab-memory" hidden>
+            <div class="sec-head">
+              <h2>Memory &amp; Operations</h2>
+              <div class="seg" id="ops-sub" role="group" aria-label="Operations section">
+                <button type="button" data-sub="memory" class="active">Memory &amp; context</button>
+                <button type="button" data-sub="jobs">Jobs &amp; schedules</button>
+                <button type="button" data-sub="vars">Variables</button>
+                <button type="button" data-sub="secrets">Secrets</button>
+                <button type="button" data-sub="xcom">XCom</button>
+                <button type="button" data-sub="tenants">Tenants</button>
+                <button type="button" data-sub="maint">Maintenance</button>
               </div>
             </div>
+            <div id="ops-toolbar" class="toolbar" style="margin-bottom: 12px;" hidden></div>
+            <div id="ops-content"></div>
           </section>
         </main>
       </div>
     </div>
 
-    <div id="cmd-backdrop" class="cmd-backdrop" hidden>
-      <div id="cmd-palette" role="dialog" aria-modal="true" aria-label="Command palette">
-        <div class="cmd-input-wrap">
-          <input type="text" id="cmd-input" placeholder="Search views, jobs, models, catalog tables, or actions..." autocomplete="off">
-          <kbd>ESC</kbd>
-        </div>
-        <div id="cmd-results"></div>
-      </div>
-    </div>
-
-    <div id="drawer-backdrop" class="drawer-backdrop" hidden>
+    <!-- Drawer -->
+    <div id="drawer-bg" class="backdrop" hidden>
       <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
-        <div class="drawer-head">
-          <h2 id="drawer-title">Details</h2>
-          <button type="button" id="drawer-close" class="btn ghost sm">Close</button>
+        <div class="insp-head">
+          <div id="drawer-title" class="insp-title">Details</div>
+          <button type="button" id="drawer-close" class="btn sm">Close</button>
         </div>
         <div id="drawer-body"></div>
       </div>
     </div>
+
+    <!-- Command Palette -->
+    <div id="cmd-bg" class="backdrop center" hidden>
+      <div class="cmd-dialog" role="dialog" aria-modal="true" aria-label="Quick jump">
+        <div class="cmd-head">
+          <input type="text" id="cmd-input" class="cmd-input" placeholder="Jump to view, pipeline, model, or action..." autocomplete="off">
+          <span class="kbd">ESC</span>
+        </div>
+        <div id="cmd-list" class="cmd-list"></div>
+      </div>
+    </div>
+
+    <div id="tooltip" class="tooltip" hidden></div>
     <div id="toast" class="toast" hidden role="status"></div>
 
     <script>
