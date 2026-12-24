@@ -286,7 +286,10 @@ struct ArisooMCPTests {
       "arisoo_sources",
     ]
     let author = ["arisoo_propose_model", "arisoo_apply_model", "arisoo_trigger"]
-    #expect(names == (mode == .readOnly ? discovery : discovery + author))
+    let semantic = ["arisoo_semantic_search", "arisoo_semantic_get", "arisoo_metric_query",
+      "arisoo_rag_search"]
+    #expect(names == (mode == .readOnly
+      ? discovery + semantic : discovery + semantic + author + ["arisoo_ingest_upsert"]))
     let query = try #require(tools.first { $0.objectValue?["name"] == .string("arisoo_query") })
     let properties = query.objectValue?["inputSchema"]?.objectValue?["properties"]?.objectValue
     #expect(properties?["max_rows"]?.objectValue?["default"] == .integer(50))

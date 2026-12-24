@@ -266,6 +266,7 @@ public struct JobRunRecord: Sendable, Codable, Equatable {
   public let errorDetail: String?
   public let stdoutTail: String?
   public let stderrTail: String?
+  public let tenant: String?
 
   public init(
     runID: String,
@@ -281,7 +282,8 @@ public struct JobRunRecord: Sendable, Codable, Equatable {
     summary: String? = nil,
     errorDetail: String? = nil,
     stdoutTail: String? = nil,
-    stderrTail: String? = nil
+    stderrTail: String? = nil,
+    tenant: String? = nil
   ) {
     self.runID = runID
     self.jobID = jobID
@@ -297,6 +299,7 @@ public struct JobRunRecord: Sendable, Codable, Equatable {
     self.errorDetail = errorDetail
     self.stdoutTail = stdoutTail
     self.stderrTail = stderrTail
+    self.tenant = tenant
   }
 }
 

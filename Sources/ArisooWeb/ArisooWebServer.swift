@@ -356,7 +356,32 @@ private struct HTTPRequest {
         return try await .json(backend.systemInfo())
       case "/api/catalog":
         try require("GET")
-        return try await .json(backend.catalogMetadata())
+        let schema = queryItems.first { $0.name == "schema" }?.value
+        let table = queryItems.first { $0.name == "table" }?.value
+        let search = queryItems.first { $0.name == "search" }?.value
+        let level = queryItems.first { $0.name == "level" }?.value
+        guard level == nil || level == "0" || (level == "1" && table?.isEmpty == false) else {
+          throw HTTPFailure.badRequest("Catalog level must be 0 or 1. Level 1 requires table.")
+        }
+        return try await .json(backend.catalogMetadata(
+          schema: schema, table: table, search: search, includeDetails: level.map { $0 == "1" }))
+      case "/api/memory":
+        try require("GET")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        let namespace = queryItems.first { $0.name == "namespace" }?.value
+        let query = queryItems.first { $0.name == "q" }?.value ?? ""
+        let archived = queryItems.first { $0.name == "archived" }?.value == "true"
+        return try await .json(JSONValue.from(
+          memory.search(namespace: namespace, query: query, archived: archived)))
+      case "/api/memory/revise":
+        try require("POST")
+        guard let memory = backend.memoryStore,
+          let update = try? JSONDecoder().decode(MemoryUpdate.self, from: body)
+        else { throw HTTPFailure.badRequest("Invalid memory revision.") }
+        return try await .json(JSONValue.from(memory.revise(
+          id: update.id, revision: update.revision, content: update.content, archive: update.archive)))
       case "/api/sources":
         try require("GET")
         return try await .json(backend.listSources().map { source in
@@ -586,6 +611,13 @@ private struct HTTPRequest {
   private func require(_ allowed: String) throws {
     guard method == allowed else { throw HTTPFailure(405, "Method not allowed.", allow: allowed) }
   }
+}
+
+private struct MemoryUpdate: Decodable {
+  let id: UUID
+  let revision: UUID
+  let content: String?
+  let archive: Bool
 }
 
 private struct SQLRequest: Decodable {

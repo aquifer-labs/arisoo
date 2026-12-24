@@ -154,6 +154,79 @@ public enum ArisooSQLCompiler {
     )
   }
 
+  /// Formats executable SQL for review and qualifies two-part relations when a catalog is given.
+  public static func format(_ sql: String, catalogPrefix: String? = nil) -> String {
+    let source = trimmedSQL(sql)
+    let tokens = SQLSyntax.tokens(source, includingComments: true)
+    guard !tokens.isEmpty, !tokens.contains(where: { $0.kind == .invalid }) else { return source }
+    var output = ""
+    var depth = 0
+    var prior: SQLToken?
+    var previousWord = ""
+    var projectionDepth: Int?
+    for (index, token) in tokens.enumerated() {
+      let next = index + 1 < tokens.count ? tokens[index + 1] : nil
+      let closes = token.isSymbol(")")
+      if closes { depth = max(0, depth - 1) }
+      let raw = String(source[token.range])
+      let word = token.kind == .word ? token.value.uppercased() : ""
+      let keyword = formatKeywords.contains(word)
+        && prior?.isSymbol(".") != true && next?.isSymbol(".") != true
+      let rawGap = prior.map { source[$0.range.upperBound..<token.range.lowerBound] }
+      let lineBreak = prior?.kind == .comment && prior?.value.hasPrefix("--") == true
+        || keyword && formatClauses.contains(word)
+          && !["LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "SEMI", "ANTI"].contains(previousWord)
+        || prior?.isSymbol(",") == true && projectionDepth == depth
+        || prior?.isSymbol(";") == true
+      if prior != nil, lineBreak {
+        let indent = depth + (prior?.isSymbol(",") == true && projectionDepth == depth ? 1 : 0)
+        output += "\n" + String(repeating: "  ", count: indent)
+      } else if let rawGap, !rawGap.isEmpty {
+        output += " "
+      }
+      if let catalogPrefix, previousWord == "FROM" || previousWord == "JOIN",
+        token.isIdentifier, next?.isSymbol(".") == true,
+        index + 2 < tokens.count, tokens[index + 2].isIdentifier,
+        index + 3 >= tokens.count
+          || (!tokens[index + 3].isSymbol(".") && !tokens[index + 3].isSymbol("("))
+      {
+        output += "\"\(catalogPrefix.replacing("\"", with: "\"\""))\"."
+      }
+      output += keyword ? word : raw
+      if keyword && word == "SELECT" { projectionDepth = depth }
+      if (keyword && formatClauses.contains(word) && word != "SELECT") || closes {
+        if let active = projectionDepth, active >= depth { projectionDepth = nil }
+      }
+      if token.isSymbol("(") { depth += 1 }
+      previousWord = word
+      prior = token
+    }
+    return output
+  }
+
+  /// Refuses volatile expressions in registered deterministic metric queries.
+  public static func validateDeterministicMetric(_ sql: String) throws {
+    let volatile: Set<String> = [
+      "random", "uuid", "uuidv4", "uuidv7", "gen_random_uuid", "current_date", "current_time",
+      "current_timestamp", "localtimestamp", "localtime", "now", "today", "get_current_timestamp",
+      "transaction_timestamp", "nextval", "currval", "current_query", "current_setting", "setseed",
+    ]
+    let tokens = SQLSyntax.tokens(sql)
+    guard !tokens.contains(where: { $0.isIdentifier && volatile.contains($0.value.lowercased()) })
+    else { throw ArisooError.invalidSQL("Metric SQL must use explicit inputs for volatile values.") }
+  }
+
+  private static let formatClauses: Set<String> = [
+    "SELECT", "FROM", "WHERE", "JOIN", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT", "OFFSET",
+    "UNION", "INTERSECT", "EXCEPT", "WITH",
+  ]
+  private static let formatKeywords = formatClauses.union([
+    "ALL", "AND", "AS", "ASC", "BETWEEN", "BY", "CASE", "CROSS", "DESC", "DISTINCT",
+    "ELSE", "END", "EXISTS", "FALSE", "FILTER", "FULL", "IN", "INNER", "IS", "LEFT", "LIKE",
+    "ILIKE", "NOT", "NULL", "NULLS", "ON", "OR", "OUTER", "OVER", "PARTITION", "RECURSIVE",
+    "RIGHT", "THEN", "TRUE", "USING", "VALUES", "WHEN",
+  ])
+
   // MARK: - Top-level statement parsing
 
   private static func splitTopLevelStatements(_ sql: String) -> [String] {

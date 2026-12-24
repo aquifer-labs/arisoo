@@ -1,4 +1,4 @@
-"""Local equivalents of common Windmill Python variable and resource calls."""
+"""Local equivalents of common legacy scheduler Python variable and resource calls."""
 
 import fcntl
 import json
@@ -27,7 +27,7 @@ def _read_state(path):
     except FileNotFoundError:
         return {}
     if not isinstance(state, dict):
-        raise ValueError("Windmill state must be a JSON object")
+        raise ValueError("legacy scheduler state must be a JSON object")
     return state
 
 
@@ -48,8 +48,8 @@ def get_variable(path):
 def set_variable(path, value, is_secret=False):
     """Persist a local variable atomically and warn on stderr about local state."""
     if is_secret:
-        print("Arisoo: Windmill secret variables must use the secret provider.", file=sys.stderr)
-        raise ValueError("Cannot persist a Windmill secret variable in local state")
+        print("Arisoo: legacy scheduler secret variables must use the secret provider.", file=sys.stderr)
+        raise ValueError("Cannot persist a legacy scheduler secret variable in local state")
 
     target = _state_file("variables")
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -72,7 +72,7 @@ def set_variable(path, value, is_secret=False):
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
-    print("Arisoo: Windmill variable saved to local state.", file=sys.stderr)
+    print("Arisoo: legacy scheduler variable saved to local state.", file=sys.stderr)
 
 
 def get_resource(path):

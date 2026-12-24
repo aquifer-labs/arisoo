@@ -132,6 +132,27 @@ public actor ArisooEngine: QueryExecutor {
     }
   }
 
+  /// Runs one prepared statement with positional parameters.
+  public func query(
+    _ sql: String, bindings: [CellValue], budget: QueryBudget = .internalDefault
+  ) async throws -> QueryTable {
+    let showDiagnostics = self.showDiagnostics
+    return try await withConnection { connection in
+      try connection.query(sql, budget: budget, showDiagnostics: showDiagnostics, bindings: bindings)
+    }
+  }
+
+  /// Creates a temporary staging table, appends rows, and commits the supplied SQL as one lease.
+  public func stageAndExecute(
+    rows: [[CellValue]], stage: String, prepare: String, write: String,
+    timeoutSeconds: Double = 60
+  ) async throws {
+    try await withConnection { connection in
+      try connection.stageAndExecute(
+        rows: rows, stage: stage, prepare: prepare, write: write, timeoutSeconds: timeoutSeconds)
+    }
+  }
+
   /// Executes SQL with a deadline for the active database work.
   public func execute(_ sql: String, timeoutSeconds: Double = 300) async throws {
     let showDiagnostics = self.showDiagnostics

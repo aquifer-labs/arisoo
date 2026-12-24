@@ -2,7 +2,7 @@ import Foundation
 
 /// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
 public enum ArisooVersion {
-  public static let current = "0.3.5"
+  public static let current = "0.4.2"
 }
 
 /// Declarative rolling retention policy applied before DuckLake maintenance compaction.
@@ -130,6 +130,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public var keychainPath: String?
   public var keychainUnlockItem: String?
   public var tfvarsPath: String?
+  public var evidenceProjectionPath: String?
   public var baseDirectory: String
 
   public init(
@@ -152,6 +153,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     keychainPath: String? = nil,
     keychainUnlockItem: String? = nil,
     tfvarsPath: String? = nil,
+    evidenceProjectionPath: String? = nil,
     baseDirectory: String = "."
   ) {
     self.projectName = projectName
@@ -173,6 +175,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     self.keychainPath = keychainPath
     self.keychainUnlockItem = keychainUnlockItem
     self.tfvarsPath = tfvarsPath
+    self.evidenceProjectionPath = evidenceProjectionPath
     self.baseDirectory = baseDirectory
   }
 
@@ -265,6 +268,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
       config.mcpHost = mcp["host"]?.stringValue ?? config.mcpHost
       config.mcpPort = mcp["port"]?.intValue ?? config.mcpPort
     }
+
+    config.evidenceProjectionPath = doc.tables["rag"]?["projection_path"]?.stringValue
 
     if let web = doc.tables["web"] {
       config.webHost = web["host"]?.stringValue ?? config.webHost

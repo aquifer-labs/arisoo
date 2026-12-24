@@ -17,115 +17,99 @@ struct LiveMCPBackend: ArisooMCPBackend {
   let stateDir: String
 
   func catalog(
-    schema: String?,
-    search: String?,
-    includeColumns: Bool,
-    includeFreshness: Bool
+    schema: String?, search: String?, includeColumns: Bool, includeFreshness: Bool
+  ) async throws -> String {
+    try await catalog(
+      schema: schema, table: nil, search: search,
+      includeColumns: includeColumns, includeFreshness: includeFreshness)
+  }
+
+  func catalog(
+    schema: String?, table: String?, search: String?,
+    includeColumns: Bool, includeFreshness: Bool
   ) async throws -> String {
     let models = loadModelsSafe()
-    let modelDocs = Dictionary(
-      models.compactMap { m in m.doc.map { (m.name.lowercased(), $0) } },
+    let modelMap = Dictionary(
+      models.map { ("\($0.schemaName).\($0.tableName)".lowercased(), $0) },
       uniquingKeysWith: { first, _ in first }
     )
-    let sharedAllowed: [String]
-    if case .tenant(let tid) = tenant {
-      sharedAllowed = (config.tenants[tid]?.sharedAllowedSchemas ?? [])
-        .map { $0.lowercased() }.filter { !$0.isEmpty }
+    let sharedSchemas: [String]
+    if case .tenant(let id) = tenant {
+      sharedSchemas = config.tenants[id]?.sharedAllowedSchemas.map { $0.lowercased() } ?? []
     } else {
-      sharedAllowed = []
+      sharedSchemas = []
     }
-    let sharedAlias = config.lake.alias
-    var catalogCond: String
-    if !sharedAllowed.isEmpty {
-      let quotedSchemas = sharedAllowed.map(ArisooEngine.sqlSingleQuoted).joined(separator: ", ")
-      catalogCond =
-        "(lower(table_catalog) = \(ArisooEngine.sqlSingleQuoted(catalogAlias.lowercased()))"
-        + " OR (lower(table_catalog) = \(ArisooEngine.sqlSingleQuoted(sharedAlias.lowercased()))"
-        + " AND lower(table_schema) IN (\(quotedSchemas))))"
-    } else {
-      catalogCond = "table_catalog = \(ArisooEngine.sqlSingleQuoted(catalogAlias))"
-    }
-    var whereClauses = [
-      catalogCond,
-      "table_schema NOT LIKE 'sqlmesh__%'",
-    ]
-    if let schema, !schema.isEmpty {
-      whereClauses.append("lower(table_schema) = \(ArisooEngine.sqlSingleQuoted(schema.lowercased()))")
-    }
-    let sql = """
-      SELECT table_catalog, table_schema, table_name, table_type
-      FROM information_schema.tables
-      WHERE \(whereClauses.joined(separator: " AND "))
-      ORDER BY table_catalog, table_schema, table_name
-      """
-    let table = try await executor.query(sql, budget: QueryBudget(maxRows: 500, maxBytes: 32_768, timeoutSeconds: 10))
-    let needle = search?.lowercased()
-
-    var columnMap: [String: [String]] = [:]
-    if includeColumns {
-      let colSQL = """
-        SELECT table_catalog, table_schema, table_name, column_name, data_type
-        FROM information_schema.columns
-        WHERE \(whereClauses.joined(separator: " AND "))
-        ORDER BY table_catalog, table_schema, table_name, ordinal_position
-        """
-      if let colTable = try? await executor.query(
-        colSQL,
-        budget: QueryBudget(maxRows: 5000, maxBytes: 262_144, timeoutSeconds: 10)
-      ) {
-        for row in colTable.rows where row.count >= 5 {
-          let key = "\(row[0].textRepresentation).\(row[1].textRepresentation).\(row[2].textRepresentation)"
-          columnMap[key, default: []].append("\(row[3].textRepresentation):\(row[4].textRepresentation)")
-        }
+    let quote = ArisooEngine.sqlSingleQuoted
+    let local = "lower(t.table_catalog) = \(quote(catalogAlias.lowercased()))"
+    let shared = sharedSchemas.isEmpty ? "" :
+      " OR (lower(t.table_catalog) = \(quote(config.lake.alias.lowercased()))"
+      + " AND lower(t.table_schema) IN (\(sharedSchemas.map(quote).joined(separator: ", "))))"
+    let selection = catalogSelection(
+      catalog: "(\(local)\(shared))", schema: schema, table: table, search: search,
+      documented: modelMap.filter { _, model in
+        search.map { model.doc?.localizedCaseInsensitiveContains($0) == true } ?? false
+      }.keys.sorted(), documentCatalog: catalogAlias
+    )
+    let tableResult = try await executor.query(
+      selection, budget: QueryBudget(maxRows: 500, maxBytes: 32_768, timeoutSeconds: 10))
+    var columnMap: [[String]: [String]] = [:]
+    if includeColumns, !tableResult.rows.isEmpty {
+      let columns = try await executor.query(
+        catalogColumns(for: tableResult.rows),
+        budget: QueryBudget(maxRows: 5000, maxBytes: 262_144, timeoutSeconds: 10))
+      for row in columns.rows {
+        let values = row.map(\.textRepresentation)
+        columnMap[Array(values.prefix(3)), default: []].append("\(values[3]):\(values[4])")
       }
     }
 
     var freshnessMap: [String: String] = [:]
-    if includeFreshness, !models.isEmpty {
-      if let statuses = try? await checkFreshnessWithTableFallback(
-        models: models, config: config, executor: executor
-      ) {
-        for item in statuses {
-          freshnessMap[item.model.lowercased()] = item.isStale ? "stale" : "fresh"
-        }
+    if includeFreshness {
+      let selected = Set(tableResult.rows.compactMap { row -> String? in
+        let parts = row.map(\.textRepresentation)
+        guard parts[0].lowercased() == catalogAlias.lowercased() else { return nil }
+        return "\(parts[1]).\(parts[2])".lowercased()
+      })
+      let candidates = modelMap.filter { selected.contains($0.key) }.values.map { $0 }
+      let statuses = try await FreshnessChecker.check(
+        models: candidates, executor: executor, catalogPrefix: catalogAlias)
+      for status in statuses {
+        freshnessMap[status.model.lowercased()] = status.isStale ? "stale" : "fresh"
       }
     }
 
+    let graph = includeFreshness ? (try? LineageGraph(models: models)) : nil
+    let visibleModels = Set(models.map { $0.name.lowercased() })
     var lines = ["catalog=\(catalogAlias) tenant=\(tenant.label)"]
-    if !sharedAllowed.isEmpty {
-      lines[0] += " shared_schemas=\(sharedAllowed.joined(separator: ","))"
-    }
-    for row in table.rows where row.count >= 4 {
-      let cName = row[0].textRepresentation
-      let sName = row[1].textRepresentation
-      let tName = row[2].textRepresentation
-      let tType = row[3].textRepresentation == "VIEW" ? "V" : "T"
-      let shortName = "\(sName).\(tName)"
-      let colKey = "\(cName).\(shortName)"
-      let display = cName.lowercased() == catalogAlias.lowercased() ? shortName : "\(cName).\(shortName)"
-      let doc = modelDocs[shortName.lowercased()] ?? ""
-      if let needle, !needle.isEmpty {
-        let matchesName = display.lowercased().contains(needle)
-        let matchesDoc = doc.lowercased().contains(needle)
-        let matchesCol = columnMap[colKey]?.contains { $0.lowercased().contains(needle) } ?? false
-        if !matchesName && !matchesDoc && !matchesCol { continue }
+    var length = lines[0].utf8.count
+    for row in tableResult.rows {
+      let parts = row.map(\.textRepresentation)
+      let name = "\(parts[1]).\(parts[2])"
+      let local = parts[0].lowercased() == catalogAlias.lowercased()
+      let display = local ? name : "\(parts[0]).\(name)"
+      let model = local ? modelMap[name.lowercased()] : nil
+      var line = display + "\t" + (parts[3] == "VIEW" ? "V" : "T")
+      if let doc = model?.doc {
+        line += "\t#" + doc.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(80)
       }
-      var line = "\(display)\t\(tType)"
-      if includeFreshness, let f = freshnessMap[shortName.lowercased()] {
-        line += "\t\(f)"
+      if let columns = columnMap[Array(parts.prefix(3))] {
+        line += "\t[\(columns.joined(separator: ","))]"
       }
-      if !doc.isEmpty {
-        let shortDoc = doc.replacingOccurrences(of: "\n", with: " ").prefix(80)
-        line += "\t#\(shortDoc)"
+      if let model, includeFreshness {
+        if let status = freshnessMap[model.name.lowercased()] { line += "\t" + status }
+        let dependencies = (graph?.upstream(of: model.name) ?? model.dependencies)
+          .filter { visibleModels.contains($0.lowercased()) }
+        if !dependencies.isEmpty { line += "\tdepends_on=" + dependencies.joined(separator: ",") }
       }
-      if includeColumns, let cols = columnMap[colKey], !cols.isEmpty {
-        line += "\t[\(cols.prefix(20).joined(separator: ","))]"
-      }
-      lines.append(line)
-      if lines.joined(separator: "\n").utf8.count > 14_000 {
-        lines.append("... truncated=true hint=\"Filter with schema or search.\"")
+      length += line.utf8.count + 1
+      guard length <= 14_000 else {
+        lines.append("... truncated=true hint=Filter with schema, table or search.")
         break
       }
+      lines.append(line)
+    }
+    if tableResult.truncated, lines.last?.hasPrefix("... truncated") != true {
+      lines.append("... truncated=true hint=Filter with schema, table or search.")
     }
     return lines.joined(separator: "\n")
   }
@@ -153,11 +137,14 @@ struct LiveMCPBackend: ArisooMCPBackend {
   }
 
   func runs(job: String?, status: String?, limit: Int) async throws -> [JobRunRecord] {
+    guard tenant != .tenantTemplate else { return [] }
+    let tenantID = if case .tenant(let id) = tenant { id } else { nil as String? }
     if let scheduler {
       return try await scheduler.recentRuns(
         jobID: job,
         status: status.flatMap(JobRunStatus.init(rawValue:)),
-        limit: limit
+        limit: limit,
+        tenant: tenantID
       )
     }
     let ledgerPath = URL(fileURLWithPath: config.resolvedPath(stateDir))
@@ -167,7 +154,8 @@ struct LiveMCPBackend: ArisooMCPBackend {
     return try await ledger.recentRuns(
       jobID: job,
       status: status.flatMap(JobRunStatus.init(rawValue:)),
-      limit: limit
+      limit: limit,
+      tenant: tenantID
     )
   }
 
@@ -176,71 +164,125 @@ struct LiveMCPBackend: ArisooMCPBackend {
   }
 
   func proposeModel(name: String, sql: String, kind: String, doc: String?) async throws -> JSONValue {
-    guard let modelKind = ModelKind(rawValue: kind) else {
-      throw ArisooError.invalidConfig("Invalid model kind '\(kind)'.")
-    }
-    let spec = ModelSpec(name: name, kind: modelKind, scope: tenant, sqlBody: sql, doc: doc)
+    let (spec, models) = try modelUpdate(name: name, sql: sql, kind: kind, doc: doc)
     let report = try await ModelRunner.proposeModel(
       model: spec,
-      audits: loadAuditsSafe(),
-      existingModels: loadModelsSafe(),
-      executor: executor
+      audits: loadAudits(),
+      existingModels: models,
+      executor: executor,
+      catalogPrefix: catalogAlias
     )
     return try JSONValue.from(report)
   }
 
   func applyModel(name: String, sql: String, kind: String, doc: String?) async throws -> JSONValue {
-    guard let modelKind = ModelKind(rawValue: kind) else {
-      throw ArisooError.invalidConfig("Invalid model kind '\(kind)'.")
-    }
-    let modelsDir = URL(fileURLWithPath: config.resolvedPath(config.lake.modelsDirectory))
-    let parts = name.split(separator: ".").map(String.init)
-    let targetDir = parts.count >= 2 ? modelsDir.appendingPathComponent(parts[0]) : modelsDir
-    let fileName = (parts.last ?? name) + ".sql"
-    let fileURL = targetDir.appendingPathComponent(fileName)
-    let spec = ModelSpec(
-      name: name,
-      kind: modelKind,
-      scope: tenant,
-      sourcePath: fileURL.path,
-      sqlBody: sql,
-      doc: doc
-    )
-    let audits = loadAuditsSafe()
+    let (spec, models) = try modelUpdate(name: name, sql: sql, kind: kind, doc: doc)
+    let audits = try loadAudits()
     let proposal = try await ModelRunner.proposeModel(
       model: spec,
       audits: audits,
-      existingModels: loadModelsSafe(),
-      executor: executor
+      existingModels: models,
+      executor: executor,
+      catalogPrefix: catalogAlias
     )
     guard proposal.auditResults.allSatisfy(\.passed) else {
       throw ArisooError.executionFailed("Proposal failed audits; refusing to apply '\(name)'.")
     }
-    try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-    try SQLModelParser.formatModelFile(spec).write(to: fileURL, atomically: true, encoding: .utf8)
-    let allModels = loadModelsSafe()
+
+    let fileURL = URL(fileURLWithPath: spec.sourcePath)
+    try FileManager.default.createDirectory(
+      at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     let outcomes = try await ModelRunner.apply(
-      models: allModels,
+      models: models.filter { $0.name.lowercased() != name.lowercased() } + [spec],
       audits: audits,
       executor: executor,
+      catalogPrefix: catalogAlias,
       onlyModels: [name]
     )
+    let existingMode = try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.posixPermissions]
+      as? NSNumber
+    try AtomicFile.write(
+      Data(SQLModelParser.formatModelFile(spec).utf8), to: fileURL,
+      permissions: existingMode?.uint16Value ?? 0o644)
     return try JSONValue.from(outcomes)
+  }
+
+  private func modelUpdate(
+    name: String, sql: String, kind: String, doc: String?
+  ) throws -> (ModelSpec, [ModelSpec]) {
+    let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+    guard (1...2).contains(parts.count),
+      parts.allSatisfy({ $0.wholeMatch(of: /[A-Za-z_][A-Za-z0-9_]*/) != nil }),
+      tenant != .tenantTemplate
+    else { throw ArisooError.invalidConfig("Expected a model name or schema.model.") }
+    let directory = config.resolvedPath(config.lake.modelsDirectory)
+    let models = try SQLModelParser.loadModels(from: directory)
+    let matching = models.filter { $0.name.lowercased() == name.lowercased() }
+    guard matching.count <= 1, matching.allSatisfy({ $0.scope == tenant }) else {
+      throw ArisooError.tenantViolation("Model is outside the authoring scope or ambiguous.")
+    }
+    let existing = matching.first
+    guard let modelKind = kind.isEmpty ? (existing?.kind ?? .view) : ModelKind(rawValue: kind) else {
+      throw ArisooError.invalidConfig("Invalid model kind '\(kind)'.")
+    }
+    let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: catalogAlias)
+    let denied = config.tenants.values.filter { $0.catalogAlias != catalogAlias }.map(\.catalogAlias)
+    try SQLReadOnlyGuard.validate(
+      compiled.sql, deniedCatalogPrefixes: denied, tenant: tenant,
+      tenantCatalogAlias: catalogAlias, sharedCatalogAlias: config.lake.alias,
+      sharedAllowedSchemas: config.tenants[tenant.label]?.sharedAllowedSchemas ?? [])
+    let visibleModels = models.filter { $0.scope == tenant }
+    let url = parts.reduce(URL(fileURLWithPath: directory)) { $0.appending(path: String($1)) }
+      .appendingPathExtension("sql")
+    if existing == nil, FileManager.default.fileExists(atPath: url.path) {
+      throw ArisooError.invalidConfig("The target file already exists.")
+    }
+    let spec = ModelSpec(
+      name: existing?.name ?? name,
+      kind: modelKind,
+      scope: existing?.scope ?? tenant,
+      sourcePath: existing?.sourcePath ?? url.path,
+      sqlBody: sql,
+      doc: doc ?? existing?.doc,
+      cron: existing?.cron,
+      timeColumn: existing?.timeColumn,
+      lookbackDays: existing?.lookbackDays,
+      seedPath: existing?.seedPath,
+      seedColumns: existing?.seedColumns ?? [],
+      grain: existing?.grain ?? [],
+      audits: existing?.audits ?? [],
+      freshnessMaxAgeMinutes: existing?.freshnessMaxAgeMinutes,
+      dependencies: existing?.dependencies ?? [],
+      domain: existing?.domain
+    )
+    return (spec, visibleModels)
   }
 
   func triggerJob(jobID: String) async throws -> JobRunRecord {
     guard let scheduler else {
       throw ArisooError.executionFailed("Scheduler is not running in standalone MCP mode.")
     }
-    return try await scheduler.trigger(jobID: jobID, trigger: "mcp")
+    guard tenant != .tenantTemplate else { throw ArisooError.notFound("Job \(jobID)") }
+    let tenantID = if case .tenant(let id) = tenant { id } else { nil as String? }
+    return try await scheduler.trigger(jobID: jobID, trigger: "mcp", tenant: tenantID)
   }
 
   private func loadModelsSafe() -> [ModelSpec] {
-    (try? SQLModelParser.loadModels(from: config.resolvedPath(config.lake.modelsDirectory))) ?? []
+    let models = (try? SQLModelParser.loadModels(
+      from: config.resolvedPath(config.lake.modelsDirectory))) ?? []
+    let domains: Set<String>?
+    if case .tenant(let id) = tenant, let configured = config.tenants[id]?.domains,
+      !configured.isEmpty
+    {
+      domains = Set(configured.map { $0.lowercased() })
+    } else {
+      domains = nil
+    }
+    return LakeDriftChecker.expectedModels(allModels: models, scope: tenant, enabledDomains: domains)
   }
 
-  private func loadAuditsSafe() -> [AuditSpec] {
-    (try? SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))) ?? []
+  private func loadAudits() throws -> [AuditSpec] {
+    try SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))
   }
 }
 
@@ -249,6 +291,18 @@ struct LiveWebBackend: ArisooWebBackend {
   let config: ArisooConfig
   let executor: any QueryExecutor
   let scheduler: Scheduler?
+
+  let memoryStore: (any MemoryStoreProvider)?
+
+  init(config: ArisooConfig, executor: any QueryExecutor, scheduler: Scheduler?) {
+    self.config = config
+    self.executor = executor
+    self.scheduler = scheduler
+    // The local control plane owns the store. A remote UI requires an explicit scoped provider.
+    memoryStore = config.webAllowNonLoopback ? nil : FileMemoryStore(file: URL(
+      fileURLWithPath: config.resolvedPath(config.lake.stateDirectory)
+    ).appending(path: "memory.json"))
+  }
 
   var projectName: String { config.projectName }
 
@@ -321,12 +375,12 @@ struct LiveWebBackend: ArisooWebBackend {
   }
 
   func listAudits() async -> [AuditSpec] {
-    loadAuditsSafe()
+    (try? loadAudits()) ?? []
   }
 
   func runAudits() async throws -> [AuditOutcome] {
     let models = loadModelsSafe()
-    let audits = loadAuditsSafe()
+    let audits = try loadAudits()
     let sharedAudits = LakeDriftChecker.auditsForScope(audits, models: models, scope: .shared)
     var outcomes = await evaluateAudits(
       sharedAudits,
@@ -423,11 +477,13 @@ struct LiveWebBackend: ArisooWebBackend {
   func applyModels(
     only: [String]?, startDS: String?, endDS: String?
   ) async throws -> [ModelRunOutcome] {
+    let audits = try loadAudits()
+    let models = try SQLModelParser.loadModels(from: config.resolvedPath(config.lake.modelsDirectory))
     let rwEngine = try ArisooCLI.makeReadWriteEngine(for: config, includeFederation: true)
     do {
       let outcomes = try await ModelRunner.apply(
-        models: loadModelsSafe(),
-        audits: loadAuditsSafe(),
+        models: models,
+        audits: audits,
         executor: rwEngine,
         catalogPrefix: config.lake.alias,
         startDS: startDS,
@@ -451,7 +507,7 @@ struct LiveWebBackend: ArisooWebBackend {
     let spec = ModelSpec(name: name, kind: modelKind, scope: .shared, sqlBody: sql, doc: doc)
     return try await ModelRunner.proposeModel(
       model: spec,
-      audits: loadAuditsSafe(),
+      audits: loadAudits(),
       existingModels: loadModelsSafe(),
       executor: executor
     )
@@ -533,52 +589,67 @@ struct LiveWebBackend: ArisooWebBackend {
     return .object(["nodes": .array(nodes), "edges": .array(edges)])
   }
 
+  func compileSQL(_ sql: String, params: [String: String]) throws -> JSONValue {
+    let compiled = try ArisooSQLCompiler.compile(sql, params: params, catalogPrefix: config.lake.alias)
+    let formatted = ArisooSQLCompiler.format(compiled.sql, catalogPrefix: config.lake.alias)
+    return .object([
+      "sql": .string(formatted), "originalSql": .string(sql), "changed": .bool(sql != formatted),
+      "usedFeatures": .array(compiled.usedFeatures.map(JSONValue.string)),
+      "references": .array(compiled.references.map(JSONValue.string)),
+    ])
+  }
+
   func catalogMetadata() async throws -> JSONValue {
-    let alias = ArisooEngine.sqlSingleQuoted(config.lake.alias)
-    let tblSQL = """
-      SELECT table_schema, table_name, table_type
-      FROM information_schema.tables
-      WHERE table_catalog = \(alias)
-        AND table_schema NOT LIKE 'sqlmesh__%'
-      ORDER BY table_schema, table_name
-      """
-    let colSQL = """
-      SELECT table_schema, table_name, column_name, data_type
-      FROM information_schema.columns
-      WHERE table_catalog = \(alias)
-        AND table_schema NOT LIKE 'sqlmesh__%'
-      ORDER BY table_schema, table_name, ordinal_position
-      """
-    let tblMeta = try await executor.query(
-      tblSQL, budget: QueryBudget(maxRows: 1000, maxBytes: 128_000, timeoutSeconds: 15)
-    )
-    let colTable = try await executor.query(
-      colSQL, budget: QueryBudget(maxRows: 8000, maxBytes: 768_000, timeoutSeconds: 15)
-    )
-    var tableTypes: [String: String] = [:]
-    for row in tblMeta.rows where row.count >= 3 {
-      let key = "\(row[0].textRepresentation).\(row[1].textRepresentation)"
-      tableTypes[key] = row[2].textRepresentation == "VIEW" ? "VIEW" : "TABLE"
+    try await catalogMetadata(schema: nil, table: nil, search: nil, includeDetails: nil)
+  }
+
+  func catalogMetadata(
+    schema: String?, table: String?, search: String?, includeDetails: Bool?
+  ) async throws -> JSONValue {
+    let alias = ArisooEngine.sqlSingleQuoted(config.lake.alias.lowercased())
+    let models = loadModelsSafe().filter { $0.scope == .shared }
+    let documented = models.compactMap { model -> String? in
+      guard let search, model.doc?.localizedCaseInsensitiveContains(search) == true else {
+        return nil
+      }
+      return "\(model.schemaName).\(model.tableName)".lowercased()
     }
+    let selection = catalogSelection(
+      catalog: "lower(t.table_catalog) = \(alias)", schema: schema, table: table, search: search,
+      documented: documented, documentCatalog: config.lake.alias
+    )
+    let tableResult = try await executor.query(
+      selection, budget: QueryBudget(maxRows: 1000, maxBytes: 128_000, timeoutSeconds: 15))
+    var tableTypes: [String: String] = [:]
     var schemas: [String: [String: [JSONValue]]] = [:]
-    for row in colTable.rows where row.count >= 4 {
-      let s = row[0].textRepresentation
-      let t = row[1].textRepresentation
-      let c = row[2].textRepresentation
-      let ty = row[3].textRepresentation
-      schemas[s, default: [:]][t, default: []].append(
-        .object(["name": .string(c), "type": .string(ty)])
-      )
+    for row in tableResult.rows {
+      let parts = row.map(\.textRepresentation)
+      let name = "\(parts[1]).\(parts[2])"
+      tableTypes[name] = parts[3] == "VIEW" ? "VIEW" : "TABLE"
+      schemas[parts[1], default: [:]][parts[2]] = []
+    }
+    if includeDetails != false, !tableResult.rows.isEmpty {
+      let columns = try await executor.query(
+        catalogColumns(for: tableResult.rows),
+        budget: QueryBudget(maxRows: 8000, maxBytes: 768_000, timeoutSeconds: 15))
+      for row in columns.rows {
+        let parts = row.map(\.textRepresentation)
+        schemas[parts[1], default: [:]][parts[2], default: []].append(
+          .object(["name": .string(parts[3]), "type": .string(parts[4])]))
+      }
     }
 
-    let models = loadModelsSafe()
     let modelMap = Dictionary(
-      models.map { ($0.name.lowercased(), $0) },
+      models.map { ("\($0.schemaName).\($0.tableName)".lowercased(), $0) },
       uniquingKeysWith: { first, _ in first }
     )
     let freshnessMap: [String: FreshnessStatus]
-    if let statuses = try? await checkFreshnessWithTableFallback(
-      models: models, config: config, executor: executor
+    let graph = includeDetails == false ? nil : (try? LineageGraph(models: models))
+    let selectedModels = models.filter {
+      tableTypes["\($0.schemaName).\($0.tableName)"] != nil
+    }
+    if includeDetails != false, let statuses = try? await checkFreshnessWithTableFallback(
+      models: selectedModels, config: config, executor: executor
     ) {
       freshnessMap = Dictionary(
         statuses.map { ($0.model.lowercased(), $0) },
@@ -587,7 +658,7 @@ struct LiveWebBackend: ArisooWebBackend {
     } else {
       freshnessMap = [:]
     }
-    let stats = await loadDuckLakeStorageStats()
+    let stats = includeDetails == false ? DuckLakeStorageStats() : await loadDuckLakeStorageStats()
 
     var totalObjects = 0
     var totalTables = 0
@@ -629,7 +700,13 @@ struct LiveWebBackend: ArisooWebBackend {
           obj["kind"] = .string(m.kind.rawValue)
           obj["scope"] = .string(m.scope.label)
           obj["auditsCount"] = .integer(Int64(m.audits.count))
-          if let doc = m.doc { obj["doc"] = .string(doc) }
+          if let doc = m.doc {
+            obj["doc"] = .string(includeDetails == false ? String(doc.prefix(80)) : doc)
+          }
+          if includeDetails != false {
+            let dependencies = graph?.upstream(of: m.name) ?? m.dependencies
+            obj["dependsOn"] = .array(dependencies.map(JSONValue.string))
+          }
         }
         if let f {
           obj["freshness"] = .string(f.isStale ? "stale" : "fresh")
@@ -826,7 +903,7 @@ struct LiveWebBackend: ArisooWebBackend {
       "pools": .object(pools),
       "runtimes": .array(runtimes),
       "modelsCount": .integer(Int64(loadModelsSafe().count)),
-      "auditsCount": .integer(Int64(loadAuditsSafe().count)),
+      "auditsCount": .integer(Int64((try? loadAudits().count) ?? 0)),
       "jobsCount": .integer(Int64(config.jobs.count)),
       "tenantsCount": .integer(Int64(config.tenants.count)),
     ])
@@ -996,8 +1073,8 @@ struct LiveWebBackend: ArisooWebBackend {
     (try? SQLModelParser.loadModels(from: config.resolvedPath(config.lake.modelsDirectory))) ?? []
   }
 
-  private func loadAuditsSafe() -> [AuditSpec] {
-    (try? SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))) ?? []
+  private func loadAudits() throws -> [AuditSpec] {
+    try SQLModelParser.loadAudits(from: config.resolvedPath(config.lake.auditsDirectory))
   }
 }
 
@@ -1024,4 +1101,58 @@ func checkFreshnessWithTableFallback(
   return try await FreshnessChecker.check(
     models: models, executor: executor, catalogPrefix: config.lake.alias
   )
+}
+
+
+private func catalogSelection(
+  catalog: String, schema: String?, table: String?, search: String?,
+  documented: [String], documentCatalog: String
+) -> String {
+  let quote = ArisooEngine.sqlSingleQuoted
+  var filters = [catalog, "NOT starts_with(t.table_schema, 'sqlmesh__')"]
+  if let schema, !schema.isEmpty {
+    filters.append("lower(t.table_schema) = \(quote(schema.lowercased()))")
+  }
+  if let table, !table.isEmpty {
+    let name = quote(table.lowercased())
+    filters.append("""
+      (lower(t.table_name) = \(name) OR lower(t.table_schema || '.' || t.table_name) = \(name)
+        OR lower(t.table_catalog || '.' || t.table_schema || '.' || t.table_name) = \(name))
+      """)
+  }
+  if let search, !search.isEmpty {
+    let needle = quote(search.lowercased())
+    let docs = documented.isEmpty ? "" :
+      " OR (lower(t.table_catalog) = \(quote(documentCatalog.lowercased()))"
+      + " AND lower(t.table_schema || '.' || t.table_name) IN ("
+      + documented.map(quote).joined(separator: ", ") + "))"
+    filters.append("""
+      (contains(lower(t.table_catalog || '.' || t.table_schema || '.' || t.table_name), \(needle))
+        OR EXISTS (
+          SELECT 1 FROM information_schema.columns c
+          WHERE (c.table_catalog, c.table_schema, c.table_name)
+            = (t.table_catalog, t.table_schema, t.table_name)
+            AND contains(lower(c.column_name || ':' || c.data_type), \(needle))
+        )\(docs))
+      """)
+  }
+  return """
+    SELECT t.table_catalog, t.table_schema, t.table_name, t.table_type
+    FROM information_schema.tables t
+    WHERE \(filters.joined(separator: " AND "))
+    ORDER BY t.table_catalog, t.table_schema, t.table_name
+    """
+}
+
+private func catalogColumns(for rows: [[CellValue]]) -> String {
+  let keys = rows.map { row in
+    "(" + row.prefix(3).map { ArisooEngine.sqlSingleQuoted($0.textRepresentation) }
+      .joined(separator: ", ") + ")"
+  }
+  return """
+    SELECT table_catalog, table_schema, table_name, column_name, data_type
+    FROM information_schema.columns
+    WHERE (table_catalog, table_schema, table_name) IN (\(keys.joined(separator: ", ")))
+    ORDER BY table_catalog, table_schema, table_name, ordinal_position
+    """
 }

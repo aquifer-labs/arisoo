@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Resolves runtime secrets without placing values in argv, logs, or source files.
 public protocol SecretProvider: Sendable {
@@ -96,7 +97,7 @@ public struct SecretNamespaceSpec: Sendable, Codable, Equatable {
   }
 }
 
-/// Reads generic password items from macOS Keychain via `/usr/bin/security`.
+/// Reads and writes generic password items in the macOS file-based Keychain.
 ///
 /// For headless daemon keychains, pass `keychainPath` and `unlockPasswordSystemItem`
 /// so the keychain is unlocked before lookup without exposing credentials in argv.
@@ -123,130 +124,114 @@ public struct MacOSKeychainProvider: SecretProvider {
   }
 
   public func secret(named key: String) throws -> String? {
-    #if os(macOS)
-      if let keychainPath, let unlockItem = unlockPasswordSystemItem {
-        unlockKeychainIfNeeded(path: keychainPath, systemItem: unlockItem)
-      }
-      var candidates: [(account: String, service: String, decodeBase64: Bool)] = namespaces.map {
-        ($0.account, $0.serviceName(for: key), $0.decodeBase64)
-      }
-      candidates.append((account, key, false))
-      for candidate in candidates {
-        var args = ["find-generic-password", "-a", candidate.account, "-s", candidate.service, "-w"]
-        if let keychainPath {
-          args.append(keychainPath)
-        }
-        guard let raw = runSecurity(args: args) else { continue }
-        let trimmed = raw.trimmingCharacters(in: .newlines)
-        guard !trimmed.isEmpty else { continue }
-        if trimmed.hasPrefix("b64:"),
-          let decoded = Data(base64Encoded: String(trimmed.dropFirst(4))),
-          let string = String(data: decoded, encoding: .utf8)
-        {
-          return string
-        }
-        if candidate.decodeBase64,
-          let decoded = Data(base64Encoded: trimmed),
-          let string = String(data: decoded, encoding: .utf8),
-          !string.isEmpty
-        {
-          return string
-        }
-        return trimmed
-      }
-      return nil
-    #else
-      return nil
-    #endif
+    let keychain = try openKeychain()
+    for spec in namespaces {
+      if let value = try readSecret(named: key, spec: spec, keychain: keychain) { return value }
+    }
+    let raw = try Self.read(Self.query(account: account, service: key, keychain: keychain))
+    return try Self.decode(raw, base64: false)
   }
 
-  /// Lists secret metadata descriptors stored in the configured macOS Keychain namespaces.
-  /// Never returns secret values.
+  /// Reads only the exact account and service in the selected namespace.
+  public func secret(named key: String, namespace: String) throws -> String? {
+    try Self.validateKey(key)
+    let spec = try resolveNamespace(namespace)
+    return try readSecret(
+      named: key, spec: spec, keychain: openKeychain() ?? Self.defaultKeychain())
+  }
+
+  /// Lists secret metadata from the configured namespaces without retrieving any values.
   public func listSecretDescriptors() -> [SecretDescriptor] {
-    #if os(macOS)
-      var args = ["dump-keychain"]
-      if let keychainPath { args.append(keychainPath) }
-      guard let dump = runSecurity(args: args) else { return [] }
-      let priority = Dictionary(uniqueKeysWithValues: namespaces.enumerated().map { ($1.id, $0) })
-      var seen: [String: (rank: Int, descriptor: SecretDescriptor)] = [:]
-      for rawLine in dump.split(whereSeparator: \.isNewline) {
-        let line = rawLine.trimmingCharacters(in: .whitespaces)
-        guard line.hasPrefix("\"svce\"<blob>=\""), line.hasSuffix("\"") else { continue }
-        let start = line.index(line.startIndex, offsetBy: "\"svce\"<blob>=\"".count)
-        let end = line.index(before: line.endIndex)
-        guard start < end else { continue }
-        let service = String(line[start..<end])
-        for spec in namespaces {
-          let prefix = spec.normalizedServicePrefix()
-          guard !prefix.isEmpty, service.hasPrefix(prefix) else { continue }
-          let name = String(service.dropFirst(prefix.count))
-          guard !name.isEmpty, !name.contains("/") else { continue }
-          let rank = priority[spec.id] ?? Int.max
-          if let existing = seen[name], existing.rank <= rank { continue }
-          seen[name] = (
-            rank,
-            SecretDescriptor(
-              name: name,
-              namespace: spec.id,
-              source: "keychain:\(spec.account)",
-              present: true
-            )
-          )
-        }
-      }
-      return seen.values.map(\.descriptor).sorted {
-        if $0.namespace != $1.namespace { return $0.namespace < $1.namespace }
-        return $0.name < $1.name
-      }
-    #else
-      return []
-    #endif
+    guard let descriptors = try? readDescriptors() else { return [] }
+    return descriptors
   }
 
-  /// Stores or rotates a secret in macOS Keychain over stdin so values never appear in argv.
-  public func setSecret(
-    named key: String,
-    value: String,
-    namespace: String? = nil
-  ) throws {
+  private func readDescriptors() throws -> [SecretDescriptor] {
+    let keychain = try openKeychain()
+    var seen: [String: SecretDescriptor] = [:]
+    for spec in namespaces {
+      let prefix = spec.normalizedServicePrefix()
+      guard !prefix.isEmpty else { continue }
+      var query = Self.query(account: spec.account, keychain: keychain)
+      query[kSecMatchLimit as String] = kSecMatchLimitAll
+      query[kSecReturnAttributes as String] = true
+      var result: CFTypeRef?
+      let status = SecItemCopyMatching(query as CFDictionary, &result)
+      if status == errSecItemNotFound { continue }
+      try Self.check(status, operation: "list")
+      guard let items = result as? [[String: Any]] else {
+        throw ArisooError.invalidData("Invalid Keychain attributes.")
+      }
+      for item in items {
+        guard let service = item[kSecAttrService as String] as? String,
+          service.hasPrefix(prefix)
+        else { continue }
+        let name = String(service.dropFirst(prefix.count))
+        guard !name.isEmpty, !name.contains("/"), seen[name] == nil else { continue }
+        seen[name] = SecretDescriptor(
+          name: name, namespace: spec.id, source: "keychain:\(spec.account)", present: true
+        )
+      }
+    }
+    return seen.values.sorted { ($0.namespace, $0.name) < ($1.namespace, $1.name) }
+  }
+
+  /// Stores a secret and checks that the exact bytes can be read back.
+  public func putVerified(named key: String, value: String, namespace: String? = nil) throws {
     try Self.validateKey(key)
     let spec = try resolveNamespace(namespace ?? defaultNamespace)
-    #if os(macOS)
-      if let keychainPath, let unlockItem = unlockPasswordSystemItem {
-        unlockKeychainIfNeeded(path: keychainPath, systemItem: unlockItem)
+    let keychain = try openKeychain() ?? Self.defaultKeychain()
+    let identity = Self.query(account: spec.account, service: spec.serviceName(for: key))
+    let match = Self.query(
+      account: spec.account, service: spec.serviceName(for: key), keychain: keychain
+    )
+    let plain = Data(value.utf8)
+    let bytes = spec.decodeBase64 ? Data(plain.base64EncodedString().utf8) : plain
+    let attributes = [kSecValueData as String: bytes] as CFDictionary
+    var status = SecItemUpdate(match as CFDictionary, attributes)
+    if status == errSecItemNotFound {
+      var add = identity
+      add[kSecUseKeychain as String] = keychain
+      add[kSecValueData as String] = bytes
+      status = SecItemAdd(add as CFDictionary, nil)
+      if status == errSecDuplicateItem {
+        status = SecItemUpdate(match as CFDictionary, attributes)
       }
-      let encoded = spec.decodeBase64 ? Data(value.utf8).base64EncodedString() : value
-      let service = spec.serviceName(for: key)
-      var cmd = "add-generic-password -U -a \"\(spec.account)\" -s \"\(service)\" -w \"\(encoded)\""
-      if let keychainPath {
-        let escapedPath = keychainPath.replacingOccurrences(of: "\"", with: "\\\"")
-        cmd += " \"\(escapedPath)\""
-      }
-      cmd += "\n"
-      guard runSecurityInteractive(command: cmd) else {
-        throw ArisooError.executionFailed("Failed to store secret '\(key)' in macOS Keychain.")
-      }
-    #else
-      throw ArisooError.executionFailed("macOS Keychain is unavailable on this platform.")
-    #endif
+    }
+    try Self.check(status, operation: "write")
+    guard try Self.read(match) == bytes else {
+      throw ArisooError.executionFailed("Keychain write verification failed.")
+    }
   }
 
-  /// Deletes a secret entry from macOS Keychain.
+  /// Checks write, read and delete permissions using a unique temporary item.
+  public func storageAcceptsWrites(namespace: String? = nil) throws {
+    let key = "write_probe_\(UUID().uuidString)"
+    do {
+      try putVerified(named: key, value: UUID().uuidString, namespace: namespace)
+    } catch {
+      try? deleteSecret(named: key, namespace: namespace)
+      throw error
+    }
+    try deleteSecret(named: key, namespace: namespace)
+  }
+
+  /// Stores or rotates a secret in the configured Keychain.
+  public func setSecret(named key: String, value: String, namespace: String? = nil) throws {
+    try putVerified(named: key, value: value, namespace: namespace)
+  }
+
+  /// Deletes a secret from the configured write Keychain.
   public func deleteSecret(named key: String, namespace: String? = nil) throws {
     try Self.validateKey(key)
     let spec = try resolveNamespace(namespace ?? defaultNamespace)
-    #if os(macOS)
-      if let keychainPath, let unlockItem = unlockPasswordSystemItem {
-        unlockKeychainIfNeeded(path: keychainPath, systemItem: unlockItem)
-      }
-      var args = ["delete-generic-password", "-a", spec.account, "-s", spec.serviceName(for: key)]
-      if let keychainPath { args.append(keychainPath) }
-      guard runSecurity(args: args) != nil else {
-        throw ArisooError.notFound("Secret '\(key)' in '\(spec.id)'")
-      }
-    #else
-      throw ArisooError.executionFailed("macOS Keychain is unavailable on this platform.")
-    #endif
+    let keychain = try openKeychain() ?? Self.defaultKeychain()
+    let match = Self.query(
+      account: spec.account, service: spec.serviceName(for: key), keychain: keychain
+    )
+    let status = SecItemDelete(match as CFDictionary)
+    if status == errSecItemNotFound { throw ArisooError.notFound("Secret '\(key)' in '\(spec.id)'") }
+    try Self.check(status, operation: "delete")
   }
 
   public func resolveNamespace(_ namespace: String) throws -> SecretNamespaceSpec {
@@ -267,60 +252,96 @@ public struct MacOSKeychainProvider: SecretProvider {
     }
   }
 
-  #if os(macOS)
-    private func unlockKeychainIfNeeded(path: String, systemItem: String) {
-      let sysKeychain = "/Library/Keychains/System.keychain"
-      guard let password = runSecurity(args: [
-        "find-generic-password", "-s", systemItem, "-w", sysKeychain,
-      ])?.trimmingCharacters(in: .newlines), !password.isEmpty else {
-        return
-      }
-      // Pass unlock command over stdin so the password never appears in process argv.
-      let escapedPath = path.replacingOccurrences(of: "\"", with: "\\\"")
-      let escapedPass = password.replacingOccurrences(of: "\"", with: "\\\"")
-      _ = runSecurityInteractive(command: "unlock-keychain -p \"\(escapedPass)\" \"\(escapedPath)\"\n")
-    }
+  private func readSecret(
+    named key: String, spec: SecretNamespaceSpec, keychain: SecKeychain?
+  ) throws -> String? {
+    let match = Self.query(
+      account: spec.account, service: spec.serviceName(for: key), keychain: keychain
+    )
+    return try Self.decode(Self.read(match), base64: spec.decodeBase64)
+  }
 
-    @discardableResult
-    private func runSecurityInteractive(command: String) -> Bool {
-      let process = Process()
-      process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-      process.arguments = ["-i"]
-      let inputPipe = Pipe()
-      process.standardInput = inputPipe
-      process.standardOutput = FileHandle.nullDevice
-      process.standardError = FileHandle.nullDevice
-      do {
-        try process.run()
-        if let data = command.data(using: .utf8) {
-          inputPipe.fileHandleForWriting.write(data)
-        }
-        try? inputPipe.fileHandleForWriting.close()
-        process.waitUntilExit()
-        return process.terminationStatus == 0
-      } catch {
-        return false
-      }
+  private static func decode(_ data: Data?, base64: Bool) throws -> String? {
+    guard let data else { return nil }
+    guard let value = String(data: data, encoding: .utf8) else {
+      throw ArisooError.invalidData("Keychain item is not UTF-8.")
     }
+    let trimmed = value.trimmingCharacters(in: .newlines)
+    guard !trimmed.isEmpty else { return nil }
+    let explicit = trimmed.hasPrefix("b64:")
+    if explicit || base64,
+      let decoded = Data(base64Encoded: explicit ? String(trimmed.dropFirst(4)) : trimmed),
+      let text = String(data: decoded, encoding: .utf8), explicit || !text.isEmpty
+    {
+      return text
+    }
+    return trimmed
+  }
 
-    private func runSecurity(args: [String]) -> String? {
-      let process = Process()
-      process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-      process.arguments = args
-      let outPipe = Pipe()
-      process.standardOutput = outPipe
-      process.standardError = FileHandle.nullDevice
-      do {
-        try process.run()
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        return String(data: data, encoding: .utf8)
-      } catch {
-        return nil
-      }
+  private static func query(
+    account: String? = nil, service: String? = nil, keychain: SecKeychain? = nil
+  ) -> [String: Any] {
+    var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword]
+    if let account { query[kSecAttrAccount as String] = account }
+    if let service { query[kSecAttrService as String] = service }
+    if let keychain { query[kSecMatchSearchList as String] = [keychain] }
+    return query
+  }
+
+  private static func read(_ identity: [String: Any]) throws -> Data? {
+    var query = identity
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    query[kSecReturnData as String] = true
+    var result: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    if status == errSecItemNotFound { return nil }
+    try check(status, operation: "read")
+    guard let data = result as? Data else {
+      throw ArisooError.invalidData("Invalid Keychain item data.")
     }
-  #endif
+    return data
+  }
+
+  private func openKeychain() throws -> SecKeychain? {
+    guard let keychainPath else { return nil }
+    let keychain = try Self.open(keychainPath)
+    if let unlockPasswordSystemItem {
+      var keychainStatus: SecKeychainStatus = 0
+      try Self.check(SecKeychainGetStatus(keychain, &keychainStatus), operation: "status")
+      if keychainStatus & SecKeychainStatus(kSecUnlockStateStatus) != 0 { return keychain }
+      let system = try Self.open("/Library/Keychains/System.keychain")
+      let query = Self.query(service: unlockPasswordSystemItem, keychain: system)
+      guard let password = try Self.read(query), !password.isEmpty,
+        let length = UInt32(exactly: password.count)
+      else { throw ArisooError.executionFailed("Keychain unlock item is unavailable.") }
+      let status = password.withUnsafeBytes {
+        SecKeychainUnlock(keychain, length, $0.baseAddress, true)
+      }
+      try Self.check(status, operation: "unlock")
+    }
+    return keychain
+  }
+
+  private static func open(_ path: String) throws -> SecKeychain {
+    var keychain: SecKeychain?
+    let status = path.withCString { SecKeychainOpen($0, &keychain) }
+    try check(status, operation: "open")
+    guard let keychain else { throw ArisooError.executionFailed("Keychain open returned no item.") }
+    return keychain
+  }
+
+  private static func defaultKeychain() throws -> SecKeychain {
+    var keychain: SecKeychain?
+    try check(SecKeychainCopyDefault(&keychain), operation: "select default")
+    guard let keychain else { throw ArisooError.executionFailed("No default Keychain.") }
+    return keychain
+  }
+
+  private static func check(_ status: OSStatus, operation: String) throws {
+    guard status == errSecSuccess else {
+      throw ArisooError.executionFailed("Keychain \(operation) failed (OSStatus \(status)).")
+    }
+  }
 }
 
 /// Checks multiple secret providers in order and returns the first non-empty hit.

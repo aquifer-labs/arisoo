@@ -192,11 +192,12 @@ public enum ModelRunner {
     model: ModelSpec,
     audits: [AuditSpec],
     existingModels: [ModelSpec],
-    executor: any QueryExecutor
+    executor: any QueryExecutor,
+    catalogPrefix: String? = nil
   ) async throws -> ModelProposalReport {
     let otherModels = existingModels.filter { $0.name.lowercased() != model.name.lowercased() }
     _ = try LineageGraph(models: otherModels + [model]).topologicalOrder()
-    let prepared = try prepare(model, now: .now)
+    let prepared = try prepare(model, catalogPrefix: catalogPrefix, now: .now)
     let attached = try attachedAudits(to: model, in: indexAudits(audits))
     let lines = try await explain(prepared, executor: executor)
     var results: [AuditOutcome] = []

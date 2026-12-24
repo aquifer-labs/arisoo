@@ -9,12 +9,27 @@ public enum MCPMode: String, Sendable {
 }
 
 /// Supplies tenant-scoped discovery, query, and author operations to the MCP server.
+/// Operations backed by the local semantic catalog and scoped evidence store.
+public enum SemanticOperation: String, Sendable {
+  case search = "arisoo_semantic_search"
+  case get = "arisoo_semantic_get"
+  case metric = "arisoo_metric_query"
+  case rag = "arisoo_rag_search"
+  case ingest = "arisoo_ingest_upsert"
+}
+
 public protocol ArisooMCPBackend: Sendable {
   var tenant: TenantScope { get }
   var executor: any QueryExecutor { get }
+  func semantic(_ operation: SemanticOperation, arguments: [String: JSONValue]) async throws
+    -> JSONValue
 
   func catalog(
     schema: String?, search: String?, includeColumns: Bool, includeFreshness: Bool
+  ) async throws -> String
+  func catalog(
+    schema: String?, table: String?, search: String?,
+    includeColumns: Bool, includeFreshness: Bool
   ) async throws -> String
   func freshness(onlyStale: Bool, domain: String?) async throws -> [FreshnessStatus]
   func lineage(model: String, direction: String) async throws -> JSONValue
@@ -23,6 +38,23 @@ public protocol ArisooMCPBackend: Sendable {
   func proposeModel(name: String, sql: String, kind: String, doc: String?) async throws -> JSONValue
   func applyModel(name: String, sql: String, kind: String, doc: String?) async throws -> JSONValue
   func triggerJob(jobID: String) async throws -> JobRunRecord
+}
+
+public extension ArisooMCPBackend {
+  func semantic(_ operation: SemanticOperation, arguments: [String: JSONValue]) async throws
+    -> JSONValue
+  {
+    throw ArisooError.executionFailed("Semantic operations are unavailable.")
+  }
+
+  func catalog(
+    schema: String?, table: String?, search: String?,
+    includeColumns: Bool, includeFreshness: Bool
+  ) async throws -> String {
+    try await catalog(
+      schema: schema, search: search ?? table,
+      includeColumns: includeColumns, includeFreshness: includeFreshness)
+  }
 }
 
 /// Stateless MCP request handling shared by stdio and loopback HTTP.
@@ -34,6 +66,7 @@ public struct ArisooMCPServer: Sendable {
   public let compatLegacyTools: Bool
   private let backend: any ArisooMCPBackend
   private let deniedCatalogPrefixes: [String]
+  private let tenantCatalogAlias: String?
   private let sharedCatalogAlias: String
   private let sharedAllowedSchemas: [String]
 
@@ -41,6 +74,7 @@ public struct ArisooMCPServer: Sendable {
     backend: any ArisooMCPBackend,
     mode: MCPMode = .readOnly,
     deniedCatalogPrefixes: [String] = [],
+    tenantCatalogAlias: String? = nil,
     sharedCatalogAlias: String = "lake",
     sharedAllowedSchemas: [String] = [],
     compatLegacyTools: Bool = false
@@ -48,6 +82,7 @@ public struct ArisooMCPServer: Sendable {
     self.backend = backend
     self.mode = mode
     self.deniedCatalogPrefixes = deniedCatalogPrefixes
+    self.tenantCatalogAlias = tenantCatalogAlias
     self.sharedCatalogAlias = sharedCatalogAlias
     self.sharedAllowedSchemas = sharedAllowedSchemas
     self.compatLegacyTools = compatLegacyTools
@@ -159,11 +194,19 @@ public struct ArisooMCPServer: Sendable {
     }
     switch tool {
     case .catalog:
+      let table = try args.value("table", as: \.stringValue)
+      let level = try args.value("level", as: \.intValue)
+      guard level == nil || level == 0 || (level == 1 && table?.isEmpty == false) else {
+        throw ArisooError.invalidData("Catalog level must be 0 or 1. Level 1 requires table.")
+      }
       return try await backend.catalog(
         schema: args.value("schema", as: \.stringValue),
+        table: table,
         search: args.value("search", as: \.stringValue),
-        includeColumns: args.value("include_columns", as: \.boolValue) ?? true,
-        includeFreshness: args.value("include_freshness", as: \.boolValue) ?? true
+        includeColumns: level.map { $0 == 1 }
+          ?? args.value("include_columns", as: \.boolValue) ?? (table != nil),
+        includeFreshness: level.map { $0 == 1 }
+          ?? args.value("include_freshness", as: \.boolValue) ?? (table != nil)
       )
     case .query:
       let rawSQL = try args.requiredString("sql")
@@ -172,6 +215,7 @@ public struct ArisooMCPServer: Sendable {
         compiled.sql,
         deniedCatalogPrefixes: deniedCatalogPrefixes,
         tenant: tenant,
+        tenantCatalogAlias: tenantCatalogAlias,
         sharedCatalogAlias: sharedCatalogAlias,
         sharedAllowedSchemas: sharedAllowedSchemas
       )
@@ -216,19 +260,24 @@ public struct ArisooMCPServer: Sendable {
           "readonly": .bool($0.readOnly),
         ])
       }).jsonString()
+    case .semanticSearch, .semanticGet, .metricQuery, .ragSearch, .ingestUpsert:
+      guard let operation = SemanticOperation(rawValue: tool.rawValue) else {
+        throw ArisooError.invalidData("Invalid semantic operation.")
+      }
+      return try await backend.semantic(operation, arguments: args.values).jsonString()
     case .proposeModel, .applyModel:
       let name = try args.requiredString("name")
       let sql = try args.requiredString("sql")
-      let kind = try args.value("kind", as: \.stringValue) ?? ModelKind.view.rawValue
-      guard ModelKind(rawValue: kind) != nil else {
+      let kind = try args.value("kind", as: \.stringValue)
+      guard kind == nil || kind.flatMap(ModelKind.init(rawValue:)) != nil else {
         throw ArisooError.invalidData("Unknown model kind.")
       }
       let doc = try args.value("doc", as: \.stringValue)
       let result: JSONValue
       if tool == .proposeModel {
-        result = try await backend.proposeModel(name: name, sql: sql, kind: kind, doc: doc)
+        result = try await backend.proposeModel(name: name, sql: sql, kind: kind ?? "", doc: doc)
       } else {
-        result = try await backend.applyModel(name: name, sql: sql, kind: kind, doc: doc)
+        result = try await backend.applyModel(name: name, sql: sql, kind: kind ?? "", doc: doc)
       }
       return try result.jsonString()
     case .trigger:
@@ -303,7 +352,7 @@ public struct ArisooMCPServer: Sendable {
         "include_freshness": .bool(false),
       ]
       if let schema = args["schema"] { mapped["schema"] = schema }
-      if let table = args["table"] { mapped["search"] = table }
+      if let table = args["table"] { mapped["table"] = table }
       return (.catalog, mapped)
     default:
       return nil
@@ -349,15 +398,20 @@ private enum Tool: String, CaseIterable {
   case lineage = "arisoo_lineage"
   case runs = "arisoo_runs"
   case sources = "arisoo_sources"
+  case semanticSearch = "arisoo_semantic_search"
+  case semanticGet = "arisoo_semantic_get"
+  case metricQuery = "arisoo_metric_query"
+  case ragSearch = "arisoo_rag_search"
   case proposeModel = "arisoo_propose_model"
   case applyModel = "arisoo_apply_model"
   case trigger = "arisoo_trigger"
+  case ingestUpsert = "arisoo_ingest_upsert"
 
   static let directions = ["upstream", "downstream", "both"]
 
   var requiresAuthor: Bool {
     switch self {
-    case .proposeModel, .applyModel, .trigger: true
+    case .proposeModel, .applyModel, .trigger, .ingestUpsert: true
     default: false
     }
   }
@@ -370,9 +424,10 @@ private enum Tool: String, CaseIterable {
     let required: [String]
     switch self {
     case .catalog:
-      description = "Discover schemas, tables, columns, docs and freshness."
+      description = "Discover tables and short docs (level 0), or inspect a table (level 1)."
       properties = [
-        "schema": string, "search": string, "include_columns": bool, "include_freshness": bool,
+        "schema": string, "table": string, "search": string, "include_columns": bool,
+        "include_freshness": bool, "level": Self.property("integer", maximum: .integer(1)),
       ]
       required = []
     case .query:
@@ -400,6 +455,34 @@ private enum Tool: String, CaseIterable {
       description = "List federated sources."
       properties = [:]
       required = []
+    case .semanticSearch:
+      description = "Search scoped semantic terms (level 0)."
+      properties = ["domain": string, "query": string]
+      required = ["domain"]
+    case .semanticGet:
+      description = "Read a semantic definition or its verified SQL."
+      properties = ["domain": string, "id": string, "level": Self.property("integer")]
+      required = ["domain", "id"]
+    case .metricQuery:
+      description = "Execute a pinned metric query with bound parameters."
+      properties = ["domain": string, "id": string, "parameters": Self.property("object")]
+      required = ["domain", "id"]
+    case .ragSearch:
+      description = "Search or hydrate current evidence in an authorized domain."
+      properties = [
+        "domain": string, "query": string, "document_id": string,
+        "level": Self.property("integer", maximum: .integer(2)),
+        "limit": Self.property("integer", maximum: .integer(50)),
+        "max_rounds": Self.property("integer", maximum: .integer(2)),
+      ]
+      required = ["domain"]
+    case .ingestUpsert:
+      description = "Preview, propose, or verify a scoped record upsert."
+      properties = [
+        "domain": string, "key": string, "value": Self.property("object"), "proposal": string,
+        "phase": Self.property("string", choices: ["dry_run", "proposed", "verified"]),
+      ]
+      required = ["domain", "key", "value", "phase"]
     case .proposeModel, .applyModel:
       description = self == .proposeModel ? "Validate a model proposal." : "Apply a model change."
       properties = [
@@ -414,7 +497,7 @@ private enum Tool: String, CaseIterable {
     }
 
     var schema: [String: JSONValue] = ["type": .string("object"), "properties": .object(properties)]
-    if !required.isEmpty { schema["required"] = .array(required.map(JSONValue.string)) }
+    if !required.isEmpty { schema["required"] = .array(required.sorted().map(JSONValue.string)) }
     return .object([
       "name": .string(rawValue), "description": .string(description),
       "inputSchema": .object(schema),

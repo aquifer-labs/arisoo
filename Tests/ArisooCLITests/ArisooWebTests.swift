@@ -42,6 +42,14 @@ struct ArisooWebTests {
     #expect(html.contains("xcom"))
     #expect(html.contains("secrets"))
     #expect(html.contains("variables"))
+    #expect(html.contains("Memory &amp; Context"))
+    #expect(html.contains("[hidden] { display: none !important; }"))
+    #expect(html.contains("width: 100%; max-width: none;"))
+    #expect(html.contains("Flow Graph"))
+    #expect(html.contains("sql-completions"))
+    #expect(html.contains("memory/revise"))
+    #expect(!html.contains("YQL"))
+
   }
 
   @Test

@@ -2,7 +2,7 @@
 
 **A single native Swift 6.4 binary for personal & small-team AI-era Data Lakehouses on Apple Silicon.**
 
-Arisoo replaces the heavyweight stack of **Airflow / Dagster / Windmill** + **dbt / SQLMesh** + **ad-hoc MCP wrappers** with one fast, low-memory macOS-first engine built directly on **DuckDB 2.0** and **DuckLake 1.1**.
+Arisoo replaces the heavyweight stack of **Airflow / Dagster** + **dbt / SQLMesh** + **ad-hoc MCP wrappers** with one fast, low-memory macOS-first engine built directly on **DuckDB 2.0** and **DuckLake 1.1**.
 
 The name comes from **Arisoo (아리수)** — the modern Korean apple cultivar famous for resisting browning (fresh data), and **Arisu**, the historic name of the Han River in Seoul (clean flowing water).
 
@@ -32,6 +32,40 @@ arisoo mcp --stdio     # native Swift MCP server for AI agents
 | `arisoo doctor` | Check DuckDB/DuckLake versions, disk headroom, secrets, and freshness |
 | `arisoo icloud-sync --from <src> --to <dst>` | Native macOS additive iCloud Drive sync with APFS `SF_DATALESS` hydration & zero-`mmap` I/O |
 | `arisoo migrate-sqlmesh --from dir --to dir` | Import SQLMesh models, seeds, incremental tables, and audits |
+
+## Native ingestion and semantic tools
+
+- Register the loopback redirect URI in the Oura application and supply
+  `oura.<tenant>.client_id` and `oura.<tenant>.client_secret` through the configured
+  secret providers. Run `arisoo oura auth --tenant <tenant>`, then schedule a Swift
+  job with command `arisoo:oura_sync` and that tenant. The OAuth grant itself lives
+  in Keychain. An indeterminate refresh requires authorizing again.
+- `arisoo doc-extract <file> --tenant <tenant> --domain <domain>` accepts PDF,
+  HL7 CDA or employment-event XML, and ZIP-based Numbers workbooks with modern
+  scalar cells. It stores a digest, extracted chunks, and the current evidence
+  head in the tenant catalog. Pass `--id` to keep a stable document ID across renames.
+- Swift jobs `arisoo:host_metrics` and `arisoo:eventkit_sync` collect host counters
+  and calendar events. Calendar imports require a tenant and a comma-separated
+  `calendars` parameter containing calendar IDs the process can read. Run the
+  job with `request_access = "true"` in the foreground to request Calendar access.
+- Add semantic entries under `semantic/` as JSON or JSON-compatible YAML. Each
+  entry has `id`, `title`, `description`, `tenant`, `domain`, and `classification`
+  (`public`, `internal`, `nda`, or `restricted`). Metric entries also specify a relative
+  `sql_file`, its `sql_sha256`, and ordered `parameters` for positional SQL
+  bindings. `arisoo semantic sync-metabase --url <url>` reads the instance
+  glossary and reports the diff for public shared terms.
+- Evidence search uses the current authorized head. An optional `[rag]`
+  `projection_path` may use `{tenant}` and `{domain}` to select a DuckDB file
+  for one scope, with a `main.docs_fts_projection` table containing `id`, `tenant`, `domain`, `document_id`, `digest`, `ordinal`,
+  and `text`. Build the DuckDB FTS index with a Unicode RU/EN ignore pattern
+  `[^a-zа-яё]+`, no stemming or stopwords, and accent stripping disabled.
+- The local Web control plane reads Memory & Context from `memory.json` in
+  the configured state directory. Entries contain UUIDs for `id` and `revision`,
+  `namespace` (for example `work/example/project`), `title`, `content`, `archived`,
+  and an optional `evidence_ref` of the form `doc:<document-id>`.
+- `arisoo backup` marks a snapshot complete after restoring its catalog and
+  verifying row hashes, the destination volume, and the additive file copy.
+  Set `--volume-uuid` to pin the destination by UUID.
 
 ## Highlights in `v0.3.2`
 

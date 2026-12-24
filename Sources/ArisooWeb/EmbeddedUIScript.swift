@@ -43,7 +43,6 @@ enum EmbeddedUIScript {
       modelSchema: '',
       modelKind: '',
       modelFresh: '',
-      catalog: null,
       catLayer: '',
       catType: '',
       catHealth: '',
@@ -70,6 +69,7 @@ enum EmbeddedUIScript {
       jobs: 'Jobs',
       models: 'Models',
       sql: 'SQL Explorer',
+      memory: 'Memory & Context',
       tenants: 'Tenants',
       operations: 'Operations',
     };
@@ -1657,7 +1657,7 @@ enum EmbeddedUIScript {
       const form = el('form'); form.style.display = 'flex'; form.style.flexDirection = 'column'; form.style.gap = '.65rem';
       const nLbl = el('label', 'Model name', 'field'); const name = el('input'); name.type = 'text'; name.placeholder = 'mart.sample_view'; name.required = true; nLbl.append(name);
       const kLbl = el('label', 'Kind', 'field'); const kind = el('select'); ['view', 'table', 'incremental'].forEach(k => { const o = el('option', k); o.value = k; kind.append(o); }); kLbl.append(kind);
-      const sLbl = el('label', 'SQL (DuckDB or YQL)', 'field'); const sql = el('textarea'); sql.rows = 6; sql.required = true; sLbl.append(sql);
+      const sLbl = el('label', 'SQL (DuckDB or ArisooSQL)', 'field'); const sql = el('textarea'); sql.rows = 6; sql.required = true; sLbl.append(sql);
       const out = el('div'); const btn = el('button', 'Validate Dry-Run', 'btn primary'); btn.type = 'submit';
       form.append(nLbl, kLbl, sLbl, btn, out);
       form.addEventListener('submit', async ev => {
@@ -1702,7 +1702,7 @@ enum EmbeddedUIScript {
       saveSqlTabs(); renderSqlTabs(); selectTab(byId('tab-sql'));
     }
     for (const [title, sql] of [
-      ['YQL $named', "$sample = SELECT 1 AS id, 'arisoo' AS name, 'secret' AS token;\nSELECT * WITHOUT (token) FROM $sample"],
+      ['ArisooSQL $named', "$sample = SELECT 1 AS id, 'arisoo' AS name, 'secret' AS token;\nSELECT * WITHOUT (token) FROM $sample"],
       ['DECLARE', "DECLARE $limit AS INT = 5;\nSELECT version() AS duckdb_version, current_timestamp AS ts LIMIT $limit"],
       ['Tables', "SELECT table_schema, table_name, table_type FROM information_schema.tables ORDER BY 1, 2"],
     ]) {
@@ -1710,42 +1710,141 @@ enum EmbeddedUIScript {
       b.addEventListener('click', () => { byId('query').value = sql; state.sqlTabs[state.activeSqlTab].sql = sql; saveSqlTabs(); });
       byId('sql-presets').append(b);
     }
+    let explorerCatalog = [];
+    let catalogRequest = 0;
+    const tableDetails = new Map();
+    const quoteIdentifier = value => '"' + value.replaceAll('"', '""') + '"';
+    async function detailFor(schema, table) {
+      const key = JSON.stringify([schema, table]);
+      if (!tableDetails.has(key)) {
+        const query = new URLSearchParams({ level: '1', schema, table });
+        const promise = api('catalog?' + query).then(data => data.schemas?.[0]?.tables?.[0]);
+        tableDetails.set(key, promise);
+        promise.catch(() => tableDetails.delete(key));
+      }
+      return tableDetails.get(key);
+    }
+    function insertSQL(text) {
+      const query = byId('query');
+      query.setRangeText(text, query.selectionStart, query.selectionEnd, 'end');
+      query.dispatchEvent(new Event('input'));
+      query.focus();
+    }
     async function loadCatalog() {
       const tree = byId('catalog-tree');
+      const request = ++catalogRequest;
+      const needle = byId('catalog-search').value.trim();
       try {
-        const cat = await api('catalog'); state.catalog = cat;
-        const needle = (byId('catalog-search').value || '').toLowerCase();
+        const params = new URLSearchParams({ level: '0', search: needle });
+        const cat = await api('catalog?' + params);
+        if (request !== catalogRequest) return;
+        if (!needle) explorerCatalog = cat.schemas || [];
         const frag = document.createDocumentFragment();
         for (const schema of cat.schemas || []) {
-          const tbls = (schema.tables || []).filter(t => !needle || (schema.name + '.' + t.name).toLowerCase().includes(needle));
-          if (!tbls.length) continue;
-          const det = el('details', null, 'cat-schema'); det.open = !!needle || frag.childNodes.length < 2;
-          det.append(el('summary', schema.name + ' (' + tbls.length + ')'));
-          for (const tbl of tbls) {
-            const tw = el('details', null, 'cat-tbl-wrap');
-            const sum = el('summary');
-            const badge = el('span', tbl.type === 'VIEW' ? 'V' : 'T', 'cat-badge' + (tbl.type === 'VIEW' ? ' v' : ''));
-            const nm = el('button', tbl.name, 'cat-name mono'); nm.type = 'button'; nm.title = 'Load SELECT * LIMIT 50';
-            nm.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); const q = 'SELECT * FROM "' + schema.name + '"."' + tbl.name + '" LIMIT 50'; byId('query').value = q; state.sqlTabs[state.activeSqlTab].sql = q; saveSqlTabs(); });
-            const st = el('span', tbl.rowCount != null ? fmtCount(tbl.rowCount) : '', 'cat-stat mono');
-            const info = el('button', 'i', 'cat-info'); info.type = 'button'; info.title = 'Inspect table metadata';
-            info.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); openCatalogDrawer(schema.name, tbl); });
-            sum.append(badge, nm, st, info);
-            tw.append(sum);
-            for (const col of (tbl.columns || []).slice(0, 24)) {
-              const c = el('div', col.name + ': ' + col.type, 'cat-col mono');
-              c.addEventListener('click', () => { const ta = byId('query'); const s = ta.selectionStart ?? ta.value.length; ta.value = ta.value.slice(0, s) + col.name + ta.value.slice(ta.selectionEnd ?? s); ta.focus(); saveSqlTabs(); });
-              tw.append(c);
-            }
-            det.append(tw);
+          const det = el('details', null, 'cat-schema');
+          det.open = !!needle || frag.childNodes.length < 2;
+          det.append(el('summary', schema.name + ' (' + schema.tables.length + ')'));
+          for (const table of schema.tables) {
+            const node = el('details', null, 'cat-tbl-wrap');
+            const summary = el('summary');
+            const name = el('button', table.name, 'cat-name mono');
+            name.type = 'button';
+            name.title = 'Load a preview query';
+            name.addEventListener('click', event => {
+              event.preventDefault();
+              const query = byId('query');
+              query.value = 'SELECT * FROM ' + [schema.name, table.name].map(quoteIdentifier).join('.') + ' LIMIT 50';
+              query.dispatchEvent(new Event('input'));
+            });
+            const info = el('button', 'i', 'cat-info');
+            info.type = 'button';
+            info.setAttribute('aria-label', 'Inspect ' + table.name);
+            info.addEventListener('click', async event => {
+              event.preventDefault();
+              try { const details = await detailFor(schema.name, table.name); if (details) openCatalogDrawer(schema.name, details); }
+              catch (error) { toast(error.message, true); }
+            });
+            summary.append(el('span', table.type === 'VIEW' ? 'V' : 'T', 'cat-badge'), name, info);
+            if (table.doc) summary.title = table.doc;
+            node.append(summary);
+            const columns = el('div');
+            node.append(columns);
+            node.addEventListener('toggle', async () => {
+              if (!node.open || columns.childNodes.length) return;
+              try {
+                const details = await detailFor(schema.name, table.name);
+                for (const col of details?.columns || []) {
+                  const chip = el('button', col.name + ': ' + col.type, 'cat-col mono');
+                  chip.type = 'button';
+                  chip.addEventListener('click', () => insertSQL(quoteIdentifier(col.name)));
+                  columns.append(chip);
+                }
+              } catch (error) { message(columns, error.message, true); }
+            });
+            det.append(node);
           }
           frag.append(det);
         }
         tree.replaceChildren(frag.childNodes.length ? frag : el('p', 'No catalog objects.', 'subtle'));
-      } catch (e) { message(tree, e.message, true); }
+      } catch (error) { if (request === catalogRequest) message(tree, error.message, true); }
     }
-    byId('catalog-refresh').addEventListener('click', loadCatalog);
-    byId('catalog-search').addEventListener('input', loadCatalog);
+    byId('catalog-refresh').addEventListener('click', () => { tableDetails.clear(); loadCatalog(); });
+    let catalogSearchTimer;
+    byId('catalog-search').addEventListener('input', () => {
+      clearTimeout(catalogSearchTimer); catalogSearchTimer = setTimeout(loadCatalog, 150);
+    });
+    let completionTimer;
+    let completionRequest = 0;
+    function sqlCompletionContext() {
+      const query = byId('query');
+      const end = query.selectionStart;
+      const before = query.value.slice(0, end);
+      const token = before.match(/[\p{L}\p{N}_.]*$/u)[0];
+      return { before, token, end, query };
+    }
+    async function suggestSQL() {
+      const request = ++completionRequest;
+      const { before, token, end, query } = sqlCompletionContext();
+      const list = byId('sql-completions');
+      if (!token && !/\b(?:FROM|JOIN)\s+$/i.test(before)) { list.hidden = true; return; }
+      const [first, second] = token.split('.');
+      let choices = [];
+      const schema = explorerCatalog.find(item => item.name.toLowerCase() === first.toLowerCase());
+      if (schema && second !== undefined) {
+        choices = schema.tables.filter(t => t.name.toLowerCase().startsWith(second.toLowerCase()))
+          .map(t => [t.name, [schema.name, t.name].map(quoteIdentifier).join('.')]);
+      } else {
+        const schemas = explorerCatalog.filter(s => s.name.toLowerCase().startsWith(token.toLowerCase()));
+        choices = schemas.flatMap(s => [[s.name, s.name + '.'],
+          ...s.tables.filter(t => t.name.toLowerCase().startsWith(token.toLowerCase()))
+            .map(t => [s.name + '.' + t.name, [s.name, t.name].map(quoteIdentifier).join('.')])]);
+        const relations = [...query.value.matchAll(/\b(?:FROM|JOIN)\s+"?([\w]+)"?\."?([\w]+)"?/gi)].slice(0, 4);
+        try {
+          const details = await Promise.all(relations.map(match => detailFor(match[1], match[2])));
+          const cols = new Set(details.flatMap(t => t?.columns.map(c => c.name) || []));
+          choices = [...[...cols].filter(c => c.toLowerCase().startsWith(token.toLowerCase()))
+            .map(c => [c, quoteIdentifier(c)]), ...choices];
+        } catch { /* Table suggestions remain available after a metadata request fails. */ }
+      }
+      if (request !== completionRequest || query.selectionStart !== end || sqlCompletionContext().before !== before) return;
+      list.replaceChildren(...choices.slice(0, 8).map(([label, replacement]) => {
+        const button = el('button', label, 'chip');
+        button.type = 'button';
+        button.addEventListener('click', () => {
+          query.setSelectionRange(end - token.length, end);
+          insertSQL(replacement);
+          list.hidden = true;
+        });
+        return button;
+      }));
+      list.hidden = !list.childNodes.length;
+    }
+    byId('query').addEventListener('input', () => {
+      byId('sql-completions').hidden = true;
+      completionRequest++;
+      clearTimeout(completionTimer);
+      completionTimer = setTimeout(suggestSQL, 120);
+    });
     function renderQueryResult() {
       const r = state.lastQueryResult; if (!r) return;
       const needle = (state.sqlResultFilter || '').toLowerCase();
@@ -1771,7 +1870,7 @@ enum EmbeddedUIScript {
         state.lastQueryResult = result; state.sqlSortCol = -1;
         byId('sql-copy-tsv').hidden = false; byId('sql-download-csv').hidden = false; byId('sql-result-filter').hidden = false;
         byId('compiled-preview').hidden = !result.compiledSql;
-        if (result.compiledSql) byId('compiled-sql').textContent = result.compiledSql;
+        if (result.compiledSql) byId('compiled-sql').replaceChildren(el('pre', result.compiledSql));
         status.textContent = result.returnedRows + ' rows in ' + fmtDuration(result.elapsedMs) + (result.truncated ? ' (truncated)' : '');
         renderQueryResult();
         state.queryHistory = [sqlText, ...state.queryHistory.filter(x => x !== sqlText)].slice(0, 8);
@@ -1781,8 +1880,50 @@ enum EmbeddedUIScript {
     }
     byId('sql-result-filter').addEventListener('input', ev => { state.sqlResultFilter = ev.target.value; renderQueryResult(); });
     byId('query-form').addEventListener('submit', ev => { ev.preventDefault(); runSQL(byId('query').value); });
-    byId('query').addEventListener('keydown', ev => { if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') { ev.preventDefault(); runSQL(byId('query').value); } });
-    byId('sql-compile').addEventListener('click', async () => { try { const res = await api('sql/compile', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sql: byId('query').value }) }); byId('compiled-preview').hidden = false; byId('compiled-sql').textContent = res.sql; byId('query-status').textContent = 'Features: ' + ((res.usedFeatures || []).join(', ') || 'plain DuckDB'); } catch (e) { toast(e.message, true); } });
+    byId('query').addEventListener('keydown', event => {
+      const cmd = event.metaKey || event.ctrlKey;
+      const query = byId('query');
+      const suggestions = byId('sql-completions');
+      if (event.key === 'Escape') { suggestions.hidden = true; return; }
+      if (event.key === 'Tab' && !event.shiftKey && !suggestions.hidden) {
+        event.preventDefault(); suggestions.querySelector('button')?.click();
+      } else if (cmd && event.key === 'Enter') {
+        event.preventDefault(); runSQL(query.value);
+      } else if (cmd && event.shiftKey && event.key.toLowerCase() === 'f') {
+        event.preventDefault(); compilePreview(true);
+      } else if (cmd && event.key === '/') {
+        event.preventDefault();
+        const start = query.value.lastIndexOf('\n', query.selectionStart - 1) + 1;
+        const endLine = query.value.indexOf('\n', query.selectionEnd);
+        const end = endLine < 0 ? query.value.length : endLine;
+        const lines = query.value.slice(start, end).split('\n');
+        const uncomment = lines.every(line => /^\s*--/.test(line));
+        const text = lines.map(line => uncomment ? line.replace(/^(\s*)-- ?/, '$1') : '-- ' + line).join('\n');
+        query.setRangeText(text, start, end, 'select');
+        query.dispatchEvent(new Event('input'));
+      }
+    });
+    async function compilePreview(apply) {
+      const query = byId('query');
+      const sql = query.value;
+      try {
+        const res = await api('sql/compile', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sql })
+        });
+        const output = byId('compiled-sql');
+        const diff = el('div', null, 'sql-preview-diff');
+        for (const [label, text] of [['Original', sql], ['Formatted', res.sql]]) {
+          const part = el('div'); part.append(el('strong', label), el('pre', text)); diff.append(part);
+        }
+        output.replaceChildren(diff);
+        byId('compiled-preview').hidden = false;
+        byId('query-status').textContent = res.changed === false ? 'SQL already formatted' : 'SQL preview';
+        if (apply && query.value === sql) {
+          query.value = res.sql; query.dispatchEvent(new Event('input'));
+        }
+      } catch (error) { toast(error.message, true); }
+    }
+    byId('sql-compile').addEventListener('click', () => compilePreview(false));
     function opCategory(name) {
       const n = String(name || '').toUpperCase();
       if (n.includes('SCAN')) return 'scan';
@@ -1802,43 +1943,70 @@ enum EmbeddedUIScript {
       acc.totalTime += t;
       for (const ch of node.children || []) walkExplainStats(ch, acc);
     }
-    function buildExplainNode(node, totalTime, depth) {
-      const det = el('details', null, 'explain-node');
-      det.open = depth < 5;
-      const sum = el('summary');
-      const row = el('div', null, 'explain-row');
-      const opName = node.operator_name || node.name || 'OPERATOR';
-      const opPill = el('span', opName, 'explain-op ' + opCategory(opName));
-      row.append(opPill);
-      const card = node.operator_cardinality ?? node.extra_info?.['Estimated Cardinality'];
-      if (card != null && card !== '') row.append(el('span', fmtCount(card) + ' rows', 'pill'));
-      const timing = Number(node.operator_timing ?? 0);
-      if (timing > 0) {
-        const pct = totalTime > 0 ? Math.min(100, (timing / totalTime) * 100) : 0;
-        row.append(el('span', (timing * 1000).toFixed(2) + ' ms (' + pct.toFixed(0) + '%)', 'pill accent'));
+    function flattenOperators(roots) {
+      const rows = [];
+      const visit = (node, parent, depth) => {
+        if (!node || rows.length >= 400) return;
+        const index = rows.length;
+        rows.push({ node, parent, depth });
+        for (const child of node.children || []) visit(child, index, depth + 1);
+      };
+      roots.forEach(node => visit(node, -1, 0));
+      return rows;
+    }
+    function renderOperatorView(roots, flow) {
+      const rows = flattenOperators(roots);
+      const panel = el('div');
+      const inspector = el('div', null, 'explain-inspector');
+      const inspect = ({ node }) => {
+        inspector.replaceChildren(el('strong', node.operator_name || node.name || 'Operator'));
+        const details = { ...(node.extra_info || {}) };
+        if (node.operator_cardinality != null) details['Actual rows'] = node.operator_cardinality;
+        if (node.operator_timing != null) details['Time (ms)'] = node.operator_timing * 1000;
+        inspector.append(el('pre', JSON.stringify(details, null, 2), 'explain-raw'));
+      };
+      if (flow) {
+        const chart = el('div', null, 'explain-flow');
+        const width = Math.max(440, ...rows.map(row => row.depth * 36 + 250));
+        const svg = svgEl('svg', { viewBox: '0 0 ' + width + ' ' + (rows.length * 38 + 12), width, role: 'group', 'aria-label': 'Operator flow graph' });
+        const position = (row, index) => [row.depth * 36 + 12, index * 38 + 6];
+        rows.forEach((row, index) => {
+          if (row.parent < 0) return;
+          const [px, py] = position(rows[row.parent], row.parent);
+          const [x, y] = position(row, index);
+          svg.append(svgEl('path', { d: 'M ' + (px + 12) + ' ' + (py + 30) + ' V ' + (y + 15) + ' H ' + x }));
+        });
+        rows.forEach((row, index) => {
+          const [x, y] = position(row, index);
+          const group = svgEl('g', { transform: 'translate(' + x + ' ' + y + ')', role: 'button', tabindex: 0 });
+          group.append(svgEl('rect', { width: 228, height: 30, rx: 4 }));
+          const name = svgEl('text', { x: 10, y: 19 });
+          name.textContent = row.node.operator_name || row.node.name || 'OPERATOR';
+          group.append(name); svg.append(group);
+          group.addEventListener('click', () => inspect(row));
+          group.addEventListener('keydown', event => {
+            if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); inspect(row); }
+          });
+        });
+        chart.append(svg); panel.append(chart);
+      } else {
+        const tree = el('div', null, 'explain-tree');
+        for (const row of rows) {
+          const name = row.node.operator_name || row.node.name || 'OPERATOR';
+          const line = el('div', null, 'explain-row');
+          line.style.setProperty('--depth', (1.2 * row.depth) + 'rem');
+          if (row.parent >= 0) line.dataset.branch = '';
+          const button = el('button', name, 'explain-op ' + opCategory(name));
+          button.type = 'button'; button.addEventListener('click', () => inspect(row));
+          line.append(button);
+          const cardinality = row.node.operator_cardinality ?? row.node.extra_info?.['Estimated Cardinality'];
+          if (cardinality != null) line.append(el('span', fmtCount(cardinality) + ' rows', 'muted'));
+          tree.append(line);
+        }
+        panel.append(tree);
       }
-      sum.append(row);
-      const extra = node.extra_info || {};
-      const detailParts = [];
-      for (const [k, v] of Object.entries(extra)) {
-        if (k === 'Estimated Cardinality') continue;
-        const txt = Array.isArray(v) ? v.join(', ') : (typeof v === 'object' ? JSON.stringify(v) : String(v));
-        if (txt) detailParts.push(k + ': ' + (txt.length > 120 ? txt.slice(0, 118) + '...' : txt));
-      }
-      if (detailParts.length) sum.append(el('div', detailParts.join(' | '), 'explain-meta mono'));
-      if (timing > 0 && totalTime > 0) {
-        const bar = el('div', null, 'explain-bar');
-        const fill = el('div'); fill.style.width = Math.max(2, Math.min(100, (timing / totalTime) * 100)) + '%';
-        bar.append(fill); sum.append(bar);
-      }
-      det.append(sum);
-      const kids = node.children || [];
-      if (kids.length) {
-        const kidWrap = el('div', null, 'explain-children');
-        kids.forEach(k => kidWrap.append(buildExplainNode(k, totalTime, depth + 1)));
-        det.append(kidWrap);
-      }
-      return det;
+      if (rows.length) inspect(rows[0]);
+      panel.append(inspector); return panel;
     }
     function renderExplainPlan() {
       const res = state.explainResult; if (!res) return;
@@ -1847,7 +2015,7 @@ enum EmbeddedUIScript {
       const head = el('div', null, 'explain-head');
       head.append(el('strong', res.mode === 'analyze' ? 'Execution Plan (ANALYZE)' : 'Logical / Physical Plan (EXPLAIN)'));
       const toggle = el('div', null, 'segmented');
-      for (const [k, lbl] of [['tree', 'Visual Tree'], ['raw', 'Raw JSON']]) {
+      for (const [k, lbl] of [['tree', 'Tree'], ['flow', 'Flow Graph'], ['raw', 'Raw JSON']]) {
         const b = el('button', lbl, state.explainView === k ? 'active' : ''); b.type = 'button';
         b.addEventListener('click', () => { state.explainView = k; renderExplainPlan(); });
         toggle.append(b);
@@ -1867,10 +2035,7 @@ enum EmbeddedUIScript {
       if (state.explainView === 'raw' || !roots.length) {
         card.append(el('pre', res.plan ? JSON.stringify(res.plan, null, 2) : (res.rawText || 'No plan.'), 'explain-raw'));
       } else {
-        const tree = el('div', null, 'explain-tree');
-        const denom = acc.totalTime > 0 ? acc.totalTime : 0;
-        roots.forEach(r => tree.append(buildExplainNode(r, denom, 0)));
-        card.append(tree);
+        card.append(renderOperatorView(roots, state.explainView === 'flow'));
       }
       target.replaceChildren(card);
     }
@@ -1883,7 +2048,7 @@ enum EmbeddedUIScript {
         state.explainResult = res; state.explainView = 'tree';
         byId('sql-copy-tsv').hidden = true; byId('sql-download-csv').hidden = true; byId('sql-result-filter').hidden = true;
         byId('compiled-preview').hidden = !res.compiledSql;
-        if (res.compiledSql) byId('compiled-sql').textContent = res.compiledSql;
+        if (res.compiledSql) byId('compiled-sql').replaceChildren(el('pre', res.compiledSql));
         status.textContent = (analyze ? 'Analyzed' : 'Planned') + ' in ' + fmtDuration(res.elapsedMs || 0);
         renderExplainPlan();
       } catch (e) { status.className = 'error'; status.textContent = e.message; }
@@ -2046,7 +2211,7 @@ enum EmbeddedUIScript {
     const snippets = [
       ['Swift @DAGBuilder', "let dag = ArisooDAG(\"daily\", domain: \"ops\", schedule: \"0 0 6 * * *\") {\n  DAGTask.swift(\"extract\") { ctx, _ in\n    try await ctx.pushXCom(key: \"rows\", value: .integer(42))\n    return .init(ok: true, exitCode: 0)\n  }\n  DAGTask.sqlQuery(\"transform\", sql: \"SELECT 1\").after(\"extract\")\n}"],
       ['ArisooSession + DataFrame', "let session = try ArisooSession.builder.engine(engine).catalog(\"lake\").build()\nlet df = session.table(\"fin.transactions\")\n  .filter(col(\"amount\") > 1000 && col(\"category\").isNotNull)\nlet batch = try await df.collectColumnar()"],
-      ['ArisooSQL (YQL + DuckDB)', "DECLARE $days AS INT = 7;\n$recent = SELECT * FROM ref('ops.host_metrics') LIMIT 100;\nSELECT * WITHOUT (dim) FROM $recent"],
+      ['ArisooSQL + DuckDB', "DECLARE $days AS INT = 7;\n$recent = SELECT * FROM ref('ops.host_metrics') LIMIT 100;\nSELECT * WITHOUT (dim) FROM $recent"],
     ];
     function renderSnippets() {
       byId('ops-snippet-tabs').replaceChildren(...snippets.map(([title], i) => {
@@ -2155,6 +2320,100 @@ enum EmbeddedUIScript {
 
     // Tabs & Loaders
     const tabs = Array.from(document.querySelectorAll('[role=tab]'));
+    let memoryNamespace = '';
+    let memoryRequest = 0;
+    async function loadMemory() {
+      const request = ++memoryRequest;
+      const results = byId('memory-results');
+      const namespaces = byId('memory-namespaces');
+      const q = byId('memory-query').value;
+      const archived = byId('memory-filter').value === 'archived';
+      const params = new URLSearchParams({ q, archived: String(archived) });
+      try {
+        const records = await api('memory?' + params);
+        if (request !== memoryRequest) return;
+        const tree = new Map();
+        for (const record of records) {
+          let current = tree;
+          for (const part of record.namespace.split('/').filter(Boolean)) {
+            if (!current.has(part)) current.set(part, new Map());
+            current = current.get(part);
+          }
+        }
+        const filter = (name, path) => {
+          const button = el('button', name, 'chip' + (memoryNamespace === path ? ' active' : ''));
+          button.type = 'button';
+          button.addEventListener('click', () => { memoryNamespace = path; loadMemory(); });
+          return button;
+        };
+        function branch(children, prefix) {
+          const container = el('div', null, 'memory-namespace');
+          for (const [name, nodes] of [...children].sort(([a], [b]) => a.localeCompare(b))) {
+            const path = prefix ? prefix + '/' + name : name;
+            const item = el('div'); item.append(filter(name, path));
+            if (nodes.size) item.append(branch(nodes, path));
+            container.append(item);
+          }
+          return container;
+        }
+        namespaces.replaceChildren(filter('All namespaces', ''), branch(tree, ''));
+        const visible = records.filter(record => !memoryNamespace || record.namespace === memoryNamespace
+          || record.namespace.startsWith(memoryNamespace + '/'));
+        const cards = el('div', null, 'memory-entries');
+        for (const record of visible) {
+          const card = el('article', null, 'surface-card card');
+          card.append(el('h3', record.title), el('p', record.namespace, 'muted'), el('p', record.content));
+          const actions = el('div', null, 'toolbar');
+          if (record.evidence_ref) {
+            const link = el('a', 'View evidence in SQL Explorer', 'btn ghost sm');
+            link.href = '#sql';
+            link.addEventListener('click', event => {
+              event.preventDefault();
+              const id = record.evidence_ref.replace(/^doc:/, '').replaceAll("'", "''");
+              openInSQLExplorer("SELECT e.document_id, e.digest, e.kind FROM raw.docs__evidence e "
+                + "JOIN raw.docs__heads h USING (tenant, domain, document_id, digest) "
+                + "WHERE e.revoked IS FALSE AND h.revoked IS FALSE AND e.document_id = '" + id + "'", 'Evidence');
+            });
+            actions.append(link);
+          }
+          if (!record.archived) {
+            const revise = el('button', 'Revise', 'btn sm');
+            const archive = el('button', 'Archive', 'btn ghost sm');
+            const save = async (archive, content) => {
+              try {
+                await api('memory/revise', {
+                  method: 'POST', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ id: record.id, revision: record.revision, archive, content }),
+                });
+                await loadMemory();
+              } catch (error) { toast(error.message, true); }
+            };
+            revise.addEventListener('click', () => {
+              const form = el('form');
+              const editor = el('textarea');
+              editor.value = record.content; editor.required = true; editor.maxLength = 16384;
+              editor.setAttribute('aria-label', 'Revised memory content');
+              const submit = el('button', 'Save revision', 'btn primary sm'); submit.type = 'submit';
+              form.append(editor, submit);
+              form.addEventListener('submit', event => { event.preventDefault(); save(false, editor.value); });
+              revise.disabled = true; card.append(form); editor.focus();
+            });
+            archive.addEventListener('click', () => {
+              if (window.confirm('Archive this memory entry?')) save(true);
+            });
+            actions.append(revise, archive);
+          }
+          card.append(actions); cards.append(card);
+        }
+        results.replaceChildren(cards.childNodes.length ? cards : el('p', 'No matching memory.', 'muted'));
+      } catch (error) { if (request === memoryRequest) message(results, error.message, true); }
+    }
+    let memoryTimer;
+    byId('memory-query').addEventListener('input', () => {
+      clearTimeout(memoryTimer); memoryTimer = setTimeout(loadMemory, 150);
+    });
+    byId('memory-filter').addEventListener('change', loadMemory);
+
     const loaders = {
       async overview() {
         try {
@@ -2180,6 +2439,7 @@ enum EmbeddedUIScript {
         } catch (e) { message(byId('model-list'), e.message, true); }
       },
       sql() { loadCatalog(); },
+      memory() { loadMemory(); },
       async tenants() {
         try { const [t, s] = await Promise.all([api('tenants'), api('sources')]); renderTenants(t); renderSources(s); }
         catch (e) { message(byId('tenant-list'), e.message, true); }

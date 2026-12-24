@@ -24,7 +24,8 @@ public actor RunLedger {
         summary TEXT,
         error_detail TEXT,
         stdout_tail TEXT,
-        stderr_tail TEXT
+        stderr_tail TEXT,
+        tenant TEXT
       );
       CREATE INDEX IF NOT EXISTS job_runs_started ON job_runs (started_at);
       CREATE INDEX IF NOT EXISTS job_runs_job_started ON job_runs (job_id, started_at);
@@ -45,7 +46,17 @@ public actor RunLedger {
         updated_at REAL NOT NULL
       );
       """)
-    try Self.migrateColumns(on: database)
+    try database.execute("BEGIN IMMEDIATE")
+    do {
+      try Self.migrateColumns(on: database)
+      try database.execute("""
+        CREATE INDEX IF NOT EXISTS job_runs_tenant_started ON job_runs (tenant, started_at);
+        COMMIT;
+        """)
+    } catch {
+      try? database.execute("ROLLBACK")
+      throw error
+    }
     self.database = database
   }
 
@@ -62,6 +73,7 @@ public actor RunLedger {
         duration_ms = excluded.duration_ms, exit_code = excluded.exit_code,
         summary = excluded.summary, error_detail = excluded.error_detail,
         stdout_tail = excluded.stdout_tail, stderr_tail = excluded.stderr_tail
+      WHERE job_runs.tenant IS excluded.tenant
       """)
   }
 
@@ -69,7 +81,8 @@ public actor RunLedger {
   public func recentRuns(
     jobID: String? = nil,
     status: JobRunStatus? = nil,
-    limit: Int = 100
+    limit: Int = 100,
+    tenant: String? = nil
   ) throws -> [JobRunRecord] {
     guard limit > 0 else { return [] }
     var conditions: [String] = []
@@ -82,11 +95,15 @@ public actor RunLedger {
       conditions.append("status = ?")
       bindings.append(.text(status.rawValue))
     }
+    if let tenant {
+      conditions.append("tenant = ?")
+      bindings.append(.text(tenant))
+    }
     let filter = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
     bindings.append(.integer(Int64(limit)))
     return try database.statement("""
       SELECT run_id, job_id, pool, trigger, status, started_at, finished_at,
-        duration_ms, attempt, exit_code, summary, error_detail, stdout_tail, stderr_tail
+        duration_ms, attempt, exit_code, summary, error_detail, stdout_tail, stderr_tail, tenant
       FROM job_runs \(filter)
       ORDER BY started_at DESC, rowid DESC
       LIMIT ?
@@ -113,7 +130,8 @@ public actor RunLedger {
           summary: Self.text(statement, 10),
           errorDetail: Self.text(statement, 11),
           stdoutTail: Self.text(statement, 12),
-          stderrTail: Self.text(statement, 13)
+          stderrTail: Self.text(statement, 13),
+          tenant: Self.text(statement, 14)
         ))
       }
       return runs
@@ -309,8 +327,8 @@ public actor RunLedger {
     try database.statement("""
       INSERT INTO job_runs (
         run_id, job_id, pool, trigger, status, started_at, finished_at,
-        duration_ms, attempt, exit_code, summary, error_detail, stdout_tail, stderr_tail
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        duration_ms, attempt, exit_code, summary, error_detail, stdout_tail, stderr_tail, tenant
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       \(onConflict)
       """, bindings: [
         .text(record.runID), .text(record.jobID), .text(record.pool.rawValue),
@@ -322,6 +340,7 @@ public actor RunLedger {
         record.summary.map(Value.text) ?? .null, record.errorDetail.map(Value.text) ?? .null,
         record.stdoutTail.map { .text(Self.truncateTail($0)) } ?? .null,
         record.stderrTail.map { .text(Self.truncateTail($0)) } ?? .null,
+        record.tenant.map(Value.text) ?? .null,
       ]) { statement in
         _ = try database.step(statement)
       }
@@ -351,6 +370,10 @@ public actor RunLedger {
     }
     if !existing.contains("stderr_tail") {
       try database.execute("ALTER TABLE job_runs ADD COLUMN stderr_tail TEXT")
+    }
+    if !existing.contains("tenant") {
+      // Older attempts have no trustworthy ownership when job IDs are reassigned.
+      try database.execute("ALTER TABLE job_runs ADD COLUMN tenant TEXT")
     }
   }
 

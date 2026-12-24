@@ -265,9 +265,12 @@ public actor Scheduler {
   public func trigger(
     jobID: String,
     trigger: String = "manual",
-    paramOverrides: [String: String] = [:]
+    paramOverrides: [String: String] = [:],
+    tenant: String? = nil
   ) async throws -> JobRunRecord {
-    guard let job = jobs[jobID] else { throw ArisooError.notFound("Job \(jobID)") }
+    guard let job = jobs[jobID], tenant == nil || job.spec.tenant == tenant else {
+      throw ArisooError.notFound("Job \(jobID)")
+    }
     guard !stopping else { throw CancellationError() }
     return try await enqueue(job, trigger: trigger, paramOverrides: paramOverrides).value
   }
@@ -308,9 +311,10 @@ public actor Scheduler {
   public func recentRuns(
     jobID: String? = nil,
     status: JobRunStatus? = nil,
-    limit: Int = 100
+    limit: Int = 100,
+    tenant: String? = nil
   ) async throws -> [JobRunRecord] {
-    try await ledger.recentRuns(jobID: jobID, status: status, limit: limit)
+    try await ledger.recentRuns(jobID: jobID, status: status, limit: limit, tenant: tenant)
   }
 
   /// Reports whether a run is queued, executing, or waiting to retry.
@@ -447,7 +451,7 @@ public actor Scheduler {
       )
       try await ledger.recordStart(JobRunRecord(
         runID: runID, jobID: spec.id, pool: spec.pool, trigger: trigger,
-        status: .running, startedAt: startedAt, attempt: attempt
+        status: .running, startedAt: startedAt, attempt: attempt, tenant: spec.tenant
       ))
       var status: JobRunStatus
       var result: JobExecutionResult?
@@ -480,7 +484,8 @@ public actor Scheduler {
         durationMs: Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15,
         attempt: attempt, exitCode: result?.exitCode, summary: result?.summary, errorDetail: detail,
         stdoutTail: result.flatMap { $0.stdoutTail.isEmpty ? nil : $0.stdoutTail },
-        stderrTail: result.flatMap { $0.stderrTail.isEmpty ? nil : $0.stderrTail }
+        stderrTail: result.flatMap { $0.stderrTail.isEmpty ? nil : $0.stderrTail },
+        tenant: spec.tenant
       )
       try await ledger.recordFinish(record)
       if let onRunFinished {
@@ -538,7 +543,8 @@ public actor Scheduler {
     let now = Date.now
     let record = JobRunRecord(
       runID: UUID().uuidString, jobID: spec.id, pool: spec.pool, trigger: trigger,
-      status: .skipped, startedAt: now, finishedAt: now, durationMs: 0, summary: reason
+      status: .skipped, startedAt: now, finishedAt: now, durationMs: 0, summary: reason,
+      tenant: spec.tenant
     )
     try await ledger.recordFinish(record)
     return record

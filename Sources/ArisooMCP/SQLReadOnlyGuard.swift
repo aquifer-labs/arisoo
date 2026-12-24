@@ -31,13 +31,14 @@ public enum SQLReadOnlyGuard {
     _ sql: String,
     deniedCatalogPrefixes: [String] = [],
     tenant: TenantScope? = nil,
+    tenantCatalogAlias: String? = nil,
     sharedCatalogAlias: String = "lake",
     sharedAllowedSchemas: [String] = []
   ) throws {
     let ownCatalog: String?
     if case .tenant(let identifier) = tenant {
       try validateTenantIdentifier(identifier)
-      ownCatalog = "lake_\(identifier)"
+      ownCatalog = (tenantCatalogAlias ?? "lake_\(identifier)").lowercased()
     } else {
       ownCatalog = nil
     }
@@ -95,10 +96,9 @@ public enum SQLReadOnlyGuard {
       }
 
       previousIdentifier = token.identifier
-      if let name = previousIdentifier,
+      if let name = previousIdentifier, name != ownCatalog,
         denied.contains(where: { name.hasPrefix($0) })
-          || (tenant != nil && name.hasPrefix("lake_") && name != "lake_shared"
-            && name != ownCatalog)
+          || (tenant != nil && name.hasPrefix("lake_") && name != "lake_shared" && name != sharedAlias)
       {
         throw ArisooError.tenantViolation("Catalog identifier is outside this session's scope.")
       }

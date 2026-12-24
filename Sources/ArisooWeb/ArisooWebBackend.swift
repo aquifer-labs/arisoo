@@ -6,6 +6,7 @@ import Foundation
 public protocol ArisooWebBackend: Sendable {
   var projectName: String { get }
   var executor: any QueryExecutor { get }
+  var memoryStore: (any MemoryStoreProvider)? { get }
   func health() async -> JSONValue
   func listJobs() async -> [JobSpec]
   func recentRuns(limit: Int) async throws -> [JobRunRecord]
@@ -38,6 +39,10 @@ public protocol ArisooWebBackend: Sendable {
     name: String, kind: String, sql: String, doc: String?
   ) async throws -> ModelProposalReport
   func catalogMetadata() async throws -> JSONValue
+  func catalogMetadata(
+    schema: String?, table: String?, search: String?, includeDetails: Bool?
+  ) async throws -> JSONValue
+
   func listSources() async -> [FederationSource]
   func systemInfo() async throws -> JSONValue
   func compileSQL(_ sql: String, params: [String: String]) throws -> JSONValue
@@ -57,6 +62,8 @@ public protocol ArisooWebBackend: Sendable {
 }
 
 public extension ArisooWebBackend {
+  var memoryStore: (any MemoryStoreProvider)? { nil }
+
   func toggleJob(id: String, enabled: Bool) async throws -> JobSpec {
     throw ArisooError.executionFailed("Job toggling is not supported by this backend.")
   }
@@ -97,6 +104,12 @@ public extension ArisooWebBackend {
 
   func catalogMetadata() async throws -> JSONValue {
     .object(["schemas": .array([])])
+  }
+
+  func catalogMetadata(
+    schema: String?, table: String?, search: String?, includeDetails: Bool?
+  ) async throws -> JSONValue {
+    try await catalogMetadata()
   }
 
   func explainSQL(_ sql: String, analyze: Bool) async throws -> JSONValue {

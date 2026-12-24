@@ -236,7 +236,7 @@ enum EmbeddedUIStyles {
       padding: .62rem clamp(.9rem, 2.2vw, 1.5rem);
       display: flex; align-items: center; flex-wrap: wrap; gap: .6rem;
     }
-    main { padding: 1.15rem clamp(.9rem, 2.2vw, 1.5rem) 2.5rem; max-width: 96rem; width: 100%; }
+    main { padding: 1.15rem clamp(.9rem, 2.2vw, 1.5rem) 2.5rem; width: 100%; max-width: none; }
     .topbar-left { display: flex; flex-direction: column; min-width: 0; margin-right: auto; }
     .breadcrumb { font-size: .7rem; font-weight: 560; color: var(--subtle); }
     h1 { margin: 0; font-size: 1rem; font-weight: 700; letter-spacing: -.02em; line-height: 1.2; }
@@ -630,16 +630,28 @@ enum EmbeddedUIStyles {
     /* Visual Explain Plan */
     .explain-panel { padding: .82rem; display: flex; flex-direction: column; gap: .68rem; }
     .explain-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem; }
-    .explain-tree { display: flex; flex-direction: column; gap: .38rem; overflow-x: auto; }
-    .explain-node {
-      border: 1px solid var(--border); border-radius: .55rem;
-      background: var(--bg-surface); padding: .48rem .66rem;
+    .explain-tree { overflow-x: auto; }
+    .explain-row {
+      margin-inline-start: var(--depth, 0rem); display: flex; align-items: center;
+      gap: .45rem; min-height: 2rem; padding: 0 .45rem; position: relative;
     }
-    .explain-node > summary {
-      list-style: none; cursor: pointer; display: flex; flex-direction: column; gap: .26rem;
+    .explain-row[data-branch]::before {
+      content: ""; height: 1.06rem; width: .65rem; position: absolute; inset: 0 auto auto -.65rem;
+      border-left: 1px solid var(--border-strong); border-bottom: 1px solid var(--border-strong);
     }
-    .explain-node > summary::-webkit-details-marker { display: none; }
-    .explain-row { display: flex; align-items: center; gap: .46rem; flex-wrap: wrap; }
+    .explain-flow { overflow: auto; }
+    .explain-flow svg { display: block; min-width: 26rem; }
+    .explain-flow path { stroke: var(--border-strong); stroke-width: 1; fill: none; }
+    .explain-flow rect { fill: var(--bg-inset); stroke: var(--border-strong); }
+    .explain-flow g { cursor: pointer; }
+    .explain-flow g:focus rect { stroke: var(--accent); stroke-width: 2; }
+    .explain-flow text { fill: var(--ink); font-size: 12px; }
+    .explain-inspector { padding: .6rem; border-top: 1px solid var(--border); }
+    .memory-entries { display: grid; gap: .5rem; padding-top: .5rem; }
+    .memory-entries p { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .memory-namespace { padding-inline-start: .7rem; }
+    .sql-preview-diff { display: grid; gap: .5rem; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); }
+    .sql-preview-diff pre { overflow: auto; }
     .explain-op {
       display: inline-flex; align-items: center; border-radius: .36rem;
       padding: .1rem .44rem; font-size: .68rem; font-weight: 700; letter-spacing: .02em;
@@ -650,14 +662,6 @@ enum EmbeddedUIStyles {
     .explain-op.agg { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
     .explain-op.filter { background: var(--good-bg); color: var(--good); border-color: rgba(22, 163, 74, .28); }
     .explain-op.cte { background: var(--bg-inset); color: var(--ink); border-color: var(--border-strong); }
-    .explain-meta { font-size: .71rem; color: var(--muted); word-break: break-word; }
-    .explain-bar { height: 4px; border-radius: 999px; background: var(--bg-inset); overflow: hidden; margin-top: .12rem; }
-    .explain-bar > div { height: 100%; border-radius: 999px; background: var(--accent); }
-    .explain-children {
-      margin: .44rem 0 0 .85rem; padding-left: .68rem;
-      border-left: 1px solid var(--border-strong);
-      display: flex; flex-direction: column; gap: .38rem;
-    }
     pre.explain-raw {
       margin: 0; padding: .68rem .8rem; border-radius: .55rem;
       background: var(--log-bg); color: var(--log-ink); border: 1px solid var(--border);
@@ -698,7 +702,7 @@ enum EmbeddedUIStyles {
     }
     .cmd-backdrop { display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; }
     .drawer-backdrop { display: flex; justify-content: flex-end; align-items: stretch; z-index: 60; }
-    .cmd-backdrop[hidden], .drawer-backdrop[hidden] { display: none; }
+    [hidden] { display: none !important; }
     #cmd-palette {
       width: min(38rem, 92vw); background: var(--bg-surface); border: 1px solid var(--border);
       border-radius: .85rem; overflow: hidden; box-shadow: var(--shadow-lg);
@@ -727,7 +731,6 @@ enum EmbeddedUIStyles {
       padding: .52rem .9rem; border-radius: .6rem; font-size: .79rem; font-weight: 600;
       background: var(--bg-surface); border: 1px solid var(--border-strong); box-shadow: var(--shadow-lg);
     }
-    .toast[hidden] { display: none; }
 
     /* Responsive */
     @media (max-width: 1080px) {

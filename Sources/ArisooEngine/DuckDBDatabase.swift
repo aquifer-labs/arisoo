@@ -86,12 +86,33 @@ public final class DuckDBConnection: @unchecked Sendable {
     try execute(sql, timeoutSeconds: 300, showDiagnostics: true)
   }
 
-  func query(_ sql: String, budget: QueryBudget, showDiagnostics: Bool) throws -> QueryTable {
+  func query(
+    _ sql: String, budget: QueryBudget, showDiagnostics: Bool, bindings: [CellValue] = []
+  ) throws -> QueryTable {
     try run(sql, timeoutSeconds: budget.timeoutSeconds) { start, checkTimeout in
       var statement: duckdb_prepared_statement?
       defer { duckdb_destroy_prepare(&statement) }
       guard duckdb_prepare(handle, sql, &statement) == DuckDBSuccess else {
         throw statementError(duckdb_prepare_error(statement), showDiagnostics: showDiagnostics)
+      }
+
+      guard duckdb_nparams(statement) == bindings.count else {
+        throw ArisooError.invalidSQL("Incorrect number of SQL parameters.")
+      }
+      for (offset, binding) in bindings.enumerated() {
+        let index = idx_t(offset + 1)
+        let status: duckdb_state
+        switch binding {
+        case .null: status = duckdb_bind_null(statement, index)
+        case .bool(let value): status = duckdb_bind_boolean(statement, index, value)
+        case .int64(let value): status = duckdb_bind_int64(statement, index, value)
+        case .double(let value): status = duckdb_bind_double(statement, index, value)
+        case .string(let value):
+          status = duckdb_bind_varchar_length(statement, index, value, idx_t(value.utf8.count))
+        }
+        guard status == DuckDBSuccess else {
+          throw statementError(duckdb_prepare_error(statement), showDiagnostics: showDiagnostics)
+        }
       }
 
       let types = (0..<duckdb_prepared_statement_column_count(statement)).map {
@@ -100,7 +121,8 @@ public final class DuckDBConnection: @unchecked Sendable {
       var projection: duckdb_prepared_statement?
       defer { duckdb_destroy_prepare(&projection) }
       // Bind casts by position to preserve queries with duplicate output names.
-      if duckdb_prepared_statement_type(statement) == DUCKDB_STATEMENT_TYPE_SELECT,
+      if bindings.isEmpty,
+        duckdb_prepared_statement_type(statement) == DUCKDB_STATEMENT_TYPE_SELECT,
         types.contains(where: { !$0.supportsDirectDecoding })
       {
         let aliases = types.indices.map { "c\($0)" }
@@ -196,9 +218,84 @@ public final class DuckDBConnection: @unchecked Sendable {
     }
   }
 
+  func stageAndExecute(
+    rows: [[CellValue]], stage: String, prepare: String, write: String, timeoutSeconds: Double
+  ) throws {
+    try run(write, timeoutSeconds: timeoutSeconds, checkAfterCompletion: false) { _, checkTime in
+      func execute(_ sql: String) throws {
+        guard !sql.utf8.contains(0) else { throw ArisooError.invalidSQL("Invalid batch SQL.") }
+        var result = duckdb_result()
+        defer { duckdb_destroy_result(&result) }
+        guard duckdb_query(handle, sql, &result) == DuckDBSuccess else {
+          throw resultError(&result, showDiagnostics: false)
+        }
+      }
+
+      try execute("BEGIN TRANSACTION")
+      do {
+        try execute(prepare)
+        try append(rows, to: stage, checkTime: checkTime)
+        try execute(write)
+        try execute("DROP TABLE temp.main.\(ArisooEngine.sqlIdentifier(stage))")
+        try checkTime()
+        try execute("COMMIT")
+      } catch {
+        try execute("ROLLBACK")
+        throw error
+      }
+    }
+  }
+
+  private func append(
+    _ rows: [[CellValue]], to table: String, checkTime: () throws -> Void
+  ) throws {
+    guard !table.isEmpty, !table.utf8.contains(0) else {
+      throw ArisooError.invalidConfig("Invalid appender table.")
+    }
+    var appender: duckdb_appender?
+    let created = duckdb_appender_create_ext(handle, "temp", "main", table, &appender)
+    func check(_ status: duckdb_state) throws {
+      guard status == DuckDBSuccess else {
+        throw ArisooError.databaseError("DuckDB appender rejected the batch.")
+      }
+    }
+    do {
+      try check(created)
+      let width = duckdb_appender_column_count(appender)
+      for row in rows {
+        try checkTime()
+        guard row.count == width else {
+          throw ArisooError.invalidData("Appender row does not match the staging schema.")
+        }
+        for cell in row {
+          switch cell {
+          case .null: try check(duckdb_append_null(appender))
+          case .bool(let value): try check(duckdb_append_bool(appender, value))
+          case .int64(let value): try check(duckdb_append_int64(appender, value))
+          case .double(let value): try check(duckdb_append_double(appender, value))
+          case .string(let value):
+            try check(duckdb_append_varchar_length(appender, value, idx_t(value.utf8.count)))
+          }
+        }
+        try check(duckdb_appender_end_row(appender))
+      }
+      try check(duckdb_appender_close(appender))
+    } catch {
+      if appender != nil {
+        let destroyed = duckdb_appender_destroy(&appender)
+        if destroyed != DuckDBSuccess {
+          throw ArisooError.databaseError("DuckDB discarded a failed appender batch.")
+        }
+      }
+      throw error
+    }
+    try check(duckdb_appender_destroy(&appender))
+  }
+
   private func run<T>(
     _ sql: String,
     timeoutSeconds: Double,
+    checkAfterCompletion: Bool = true,
     body: (ContinuousClock.Instant, () throws -> Void) throws -> T
   ) throws -> T {
     guard !sql.utf8.contains(0) else {
@@ -236,7 +333,7 @@ public final class DuckDBConnection: @unchecked Sendable {
         }
       }
       let result = Result { try body(start, checkTimeout) }
-      try checkTimeout()
+      if checkAfterCompletion { try checkTimeout() }
       return try result.get()
     }
   }

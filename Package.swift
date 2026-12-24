@@ -18,6 +18,9 @@ let duckdbLinkerSettings: [LinkerSetting] = [
   ]),
 ]
 
+let cliInfoPlist = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+  .appendingPathComponent("Sources/arisoo/Info.plist").path
+
 let package = Package(
   name: "arisoo",
   platforms: [.macOS(.v15)],
@@ -72,7 +75,12 @@ let package = Package(
         "ArisooMCP",
         "ArisooWeb",
       ],
-      swiftSettings: duckdbSwiftSettings
+      exclude: ["Info.plist"],
+      swiftSettings: duckdbSwiftSettings,
+      linkerSettings: [.unsafeFlags([
+        "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist",
+        "-Xlinker", cliInfoPlist,
+      ])]
     ),
     .testTarget(
       name: "ArisooCoreTests",
@@ -97,7 +105,10 @@ let package = Package(
     ),
     .testTarget(
       name: "ArisooCLITests",
-      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooMCP", "ArisooWeb"]
+      dependencies: [
+        "arisoo", "ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooMCP", "ArisooWeb",
+        "ArisooOrchestrator",
+      ]
     ),
   ],
   swiftLanguageModes: [.v6]

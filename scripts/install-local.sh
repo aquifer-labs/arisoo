@@ -2,22 +2,25 @@
 set -euo pipefail
 
 REPO_DIR="${0:A:h:h}"
-BUILD_DIR="/Volumes/t7_ssd/build-cache/arisoo-release"
-DEST="/usr/local/bin/arisoo"
-SIGN_ID="${ARISOO_CODESIGN_ID:-Apple Development: kuzmin.vv@yahoo.com (YQH9329NUG)}"
+: "${ARISOO_BUILD_DIR:?Set ARISOO_BUILD_DIR to a scratch directory on an external volume.}"
+BUILD_DIR="$ARISOO_BUILD_DIR"
+BUILD_WRAPPER="${ARISOO_BUILD_WRAPPER:-heavy-run}"
+DEST="${ARISOO_INSTALL_PATH:-/usr/local/bin/arisoo}"
+SIGN_ID="${ARISOO_CODESIGN_ID:-}"
 BUNDLE_ID="com.aquiferlabs.arisoo"
 
-if [ ! -d "/Volumes/t7_ssd" ]; then
-  echo "Error: /Volumes/t7_ssd is not mounted." >&2
+if ! command -v "$BUILD_WRAPPER" >/dev/null; then
+  echo "Set ARISOO_BUILD_WRAPPER to the path of the build lock wrapper." >&2
   exit 1
 fi
 
-"$HOME/Documents/homelab/bin/heavy-run" -- /bin/zsh -c "cd '$REPO_DIR' && swift build -c release --scratch-path '$BUILD_DIR'"
+cd "$REPO_DIR"
+"$BUILD_WRAPPER" -- swift build -c release --scratch-path "$BUILD_DIR"
 install -m 755 "$BUILD_DIR/release/arisoo" "$DEST"
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_ID"; then
+if [[ -n "$SIGN_ID" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq -- "$SIGN_ID"; then
   codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$DEST"
-  echo "Signed $DEST with '$SIGN_ID' (identifier=$BUNDLE_ID)"
+  echo "Signed $DEST (identifier=$BUNDLE_ID)"
 else
-  echo "Warning: identity '$SIGN_ID' not found; leaving linker signature." >&2
+  echo "Code-signing identity unavailable. The binary retains its linker signature." >&2
 fi
 "$DEST" version

@@ -44,6 +44,41 @@ struct ArisooCLI {
         try await runDoctor(args: rest)
       case "icloud-sync":
         try runICloudSync(args: rest)
+      case "doc-extract":
+        guard let file = rest.first, !file.hasPrefix("-"), let tenant = flag("--tenant", in: rest),
+          let domain = flag("--domain", in: rest)
+        else { throw ArisooError.invalidConfig("Provide a document, tenant and domain.") }
+        let config = try loadConfig(from: rest)
+        guard let scope = config.tenants[tenant],
+          scope.domains.isEmpty || scope.domains.contains(where: { $0.lowercased() == domain })
+        else { throw ArisooError.tenantViolation("Document domain is not authorized.") }
+        let url = URL(fileURLWithPath: file)
+        let document = try DocumentExtractor.extract(url)
+        let engine = try makeEngine(
+          config: config, tenant: .tenant(tenant), poolSize: 1, includeFederation: false)
+        do {
+          try await DocumentEvidence.store(
+            document, id: flag("--id", in: rest) ?? url.lastPathComponent, domain: domain,
+            tenant: tenant, catalog: scope.catalogAlias, engine: engine)
+        } catch {
+          await engine.close()
+          throw error
+        }
+        await engine.close()
+        print("Stored \(document.chunks.count) evidence chunks.")
+      case "semantic":
+        guard rest.first == "sync-metabase", let url = flag("--url", in: rest) else {
+          throw ArisooError.invalidConfig("Usage: arisoo semantic sync-metabase --url <url>")
+        }
+        let diff = try await MetabaseGlossary.diff(config: loadConfig(from: rest), baseURL: url)
+        print(try diff.jsonString(prettyPrinted: true))
+      case "oura":
+        guard rest.first == "auth", let tenant = flag("--tenant", in: rest),
+          let port = UInt16(flag("--port", in: rest) ?? "8765")
+        else { throw ArisooError.invalidConfig("Usage: arisoo oura auth --tenant <tenant>") }
+        let callback = OuraAuthorization(
+          port: port, path: flag("--path", in: rest) ?? "/oura-callback")
+        try await callback.authorize(config: loadConfig(from: rest), tenant: tenant)
       case "backup":
         try await runBackup(args: rest)
       case "deploy":
@@ -70,7 +105,10 @@ struct ArisooCLI {
         arisoo ui [--bind host:port] [--config path]
         arisoo daemon [--config path]
         arisoo maintenance [--delete-threshold 0.25] [--expire-days 2] [--config path]
-        arisoo backup [--dest dir] [--pg-container name | --pg-dsn dsn] [--verify-hashes] [--config path]
+        arisoo doc-extract <file> --tenant <tenant> --domain <domain> [--id id] [--config path]
+        arisoo semantic sync-metabase --url <url> [--config path]
+        arisoo oura auth --tenant <tenant> [--port 8765] [--path /oura-callback] [--config path]
+        arisoo backup [--dest dir] [--pg-container name | --pg-dsn dsn] [--volume-uuid uuid] [--config path]
         arisoo tenant <list|verify|init|bootstrap> [--config path]
         arisoo deploy <status|generate> [--runtime native|apple-container|docker|orbstack] [--out dir] [--config path]
         arisoo doctor [--config path]
@@ -547,6 +585,7 @@ struct ArisooCLI {
       backend: backend,
       mode: mode,
       deniedCatalogPrefixes: deniedPrefixes,
+      tenantCatalogAlias: catalogAlias,
       sharedCatalogAlias: config.lake.alias,
       sharedAllowedSchemas: sharedAllowedSchemas,
       compatLegacyTools: hasFlag("--compat-ducklake-ro", in: args)
@@ -627,22 +666,50 @@ struct ArisooCLI {
       ?? config.lake.backupDirectory
       ?? URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
       .appendingPathComponent("backups").path
-    let verifyHashes = hasFlag("--verify-hashes", in: args)
     let pgContainer = flag("--pg-container", in: args)
       ?? ProcessInfo.processInfo.environment["ARISOO_PG_CONTAINER"]
     let pgDSN = flag("--pg-dsn", in: args) ?? config.lake.catalogDSN
     let isPostgres = pgDSN.hasPrefix("postgres:") || pgDSN.hasPrefix("ducklake:postgres:")
 
     let fm = FileManager.default
-    let rootURL = URL(fileURLWithPath: destRoot, isDirectory: true)
+    let rootURL = URL(fileURLWithPath: config.resolvedPath(destRoot), isDirectory: true)
+      .resolvingSymlinksInPath()
+    let source = URL(fileURLWithPath: config.resolvedPath(config.lake.dataPath), isDirectory: true)
+      .resolvingSymlinksInPath()
+    let srcData = source.path
+    guard rootURL.path != srcData, !rootURL.path.hasPrefix(srcData + "/") else {
+      throw ArisooError.invalidConfig("Backup destination must be outside the source data directory.")
+    }
+    let components = rootURL.pathComponents
+    if components.count >= 3, components[1] == "Volumes" {
+      let mount = URL(fileURLWithPath: "/Volumes").appending(path: components[2], directoryHint: .isDirectory)
+      guard let actualRoot = try? mount.resourceValues(forKeys: [.volumeURLKey]).volume,
+        actualRoot.resolvingSymlinksInPath().path == mount.resolvingSymlinksInPath().path
+      else { throw ArisooError.invalidData("Backup target volume is not mounted.") }
+    }
     try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
+    func volumeID(_ url: URL) throws -> String {
+      guard let uuid = try url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString else {
+        throw ArisooError.invalidData("Backup target has no volume UUID.")
+      }
+      return uuid.lowercased()
+    }
+    let targetVolume = try volumeID(rootURL)
+    if let expected = flag("--volume-uuid", in: args), expected.lowercased() != targetVolume {
+      throw ArisooError.invalidData("Backup target volume UUID does not match.")
+    }
 
     let previousData = (try? fm.contentsOfDirectory(
       at: rootURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
     ))?
-      .filter {
-        fm.fileExists(atPath: $0.appendingPathComponent(".complete").path)
-          && fm.fileExists(atPath: $0.appendingPathComponent("data").path)
+      .filter { candidate in
+        let marker = candidate.appending(path: ".complete")
+        guard let data = try? Data(contentsOf: marker),
+          let completed = try? JSONValue.parse(data: data)
+        else { return false }
+        let directory = candidate.appending(path: "data")
+        return completed.objectValue?["volume_uuid"]?.stringValue == targetVolume
+          && (try? volumeID(directory)) == targetVolume
       }
       .sorted { $0.lastPathComponent < $1.lastPathComponent }
       .last?.appendingPathComponent("data").path
@@ -650,29 +717,51 @@ struct ArisooCLI {
     let stamp = ISO8601DateFormatter().string(from: .now)
       .replacingOccurrences(of: ":", with: "")
       .replacingOccurrences(of: "-", with: "")
-    let dest = rootURL.appendingPathComponent(stamp, isDirectory: true)
-    try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+    let dest = rootURL.appendingPathComponent(stamp + "-" + UUID().uuidString, isDirectory: true)
+    try fm.createDirectory(at: dest, withIntermediateDirectories: false)
+    guard try volumeID(dest) == targetVolume else {
+      throw ArisooError.invalidData("Backup target volume changed.")
+    }
 
+    guard config.lake.engine == .ducklake else {
+      throw ArisooError.invalidConfig("Backup requires a DuckLake catalog.")
+    }
     let secrets = config.makeSecretProvider()
-    let pgPassword = try config.lake.passwordSecret.flatMap { try secrets.secret(named: $0) }
-      ?? (try? secrets.secret(named: "PGPASSWORD"))
+    let pgPassword = isPostgres
+      ? try config.lake.passwordSecret.flatMap { try secrets.secret(named: $0) }
+        ?? (try? secrets.secret(named: "PGPASSWORD"))
+      : nil
     let pgConn = PostgresCLI.Connection.parse(dsn: pgDSN, container: pgContainer)
-    var snapshotVersion: Int64?
-    var dumpURL: URL?
-
-    if isPostgres {
-      let liveEngine = try makeEngine(config: config, readOnly: false, poolSize: 1, includeFederation: false)
-      try? await liveEngine.execute("CALL ducklake_flush_inlined_data(\(ArisooEngine.sqlSingleQuoted(config.lake.alias)))")
-      let snapTable = try await liveEngine.query(
-        "SELECT max(snapshot_id) FROM ducklake_snapshots(\(ArisooEngine.sqlSingleQuoted(config.lake.alias)))",
-        budget: QueryBudget(maxRows: 1, maxBytes: 128, timeoutSeconds: 15)
-      )
-      if case .int64(let snap) = snapTable.rows.first?.first {
-        snapshotVersion = snap
+    let quote = ArisooEngine.sqlSingleQuoted
+    let identifier = ArisooEngine.sqlIdentifier
+    let catalogCopy = dest.appending(path: "catalog.ducklake")
+    let liveEngine = try makeEngine(
+      config: config, readOnly: false, poolSize: 1, includeFederation: false)
+    let snap: Int64
+    do {
+      try await liveEngine.execute("CALL ducklake_flush_inlined_data(\(quote(config.lake.alias)))")
+      let table = try await liveEngine.query(
+        "SELECT max(snapshot_id) FROM ducklake_snapshots(\(quote(config.lake.alias)))",
+        budget: QueryBudget(maxRows: 1, maxBytes: 128, timeoutSeconds: 15))
+      guard case .int64(let snapshot) = table.rows.first?.first else {
+        throw ArisooError.invalidData("The live catalog has no snapshot ID.")
       }
+      snap = snapshot
+      if !isPostgres {
+        let metadata = identifier("__ducklake_metadata_" + config.lake.alias)
+        try await liveEngine.execute("""
+          ATTACH \(quote(catalogCopy.path)) AS backup_catalog;
+          COPY FROM DATABASE \(metadata) TO backup_catalog;
+          DETACH backup_catalog;
+          """)
+      }
+    } catch {
       await liveEngine.close()
-
-      let outDump = dest.appendingPathComponent("catalog.dump")
+      throw error
+    }
+    await liveEngine.close()
+    let dumpURL = dest.appending(path: "catalog.dump")
+    if isPostgres {
       var dumpArgs = ["-Fc", "-U", pgConn.user, "-d", pgConn.dbname]
       if pgConn.container == nil {
         dumpArgs = ["-h", pgConn.host, "-p", pgConn.port] + dumpArgs
@@ -682,20 +771,18 @@ struct ArisooCLI {
         args: dumpArgs,
         conn: pgConn,
         password: pgPassword,
-        stdoutToFile: outDump
+        stdoutToFile: dumpURL
       )
       guard dumpRes.exitCode == 0 else {
         throw ArisooError.executionFailed("pg_dump failed (rc=\(dumpRes.exitCode)): \(dumpRes.stderr.prefix(300))")
       }
-      dumpURL = outDump
-      print("Dumped PostgreSQL catalog to \(outDump.path)")
+      print("Dumped PostgreSQL catalog to \(dumpURL.path)")
     }
 
-    let srcData = config.resolvedPath(config.lake.dataPath)
     let dstData = dest.appendingPathComponent("data").path
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/rsync")
-    var rsyncArgs = ["-a"]
+    var rsyncArgs = ["-a", "--no-links", "--checksum"]
     if let previousData {
       rsyncArgs += ["--link-dest", previousData]
     }
@@ -708,17 +795,25 @@ struct ArisooCLI {
     }
     print("Backed up Parquet data to \(dstData)")
 
-    if verifyHashes, isPostgres, let dumpURL, let snap = snapshotVersion {
-      let tempDB = "arisoo_verify_\(stamp.lowercased().replacingOccurrences(of: "t", with: "").replacingOccurrences(of: "z", with: ""))"
+    var restoreStatements = [
+      "LOAD ducklake",
+      "ATTACH \(quote("ducklake:" + catalogCopy.path)) AS restored "
+        + "(READ_ONLY, DATA_PATH \(quote(dstData + "/")), OVERRIDE_DATA_PATH true)",
+    ]
+    var restoreDatabase: String?
+    defer {
+      if let restoreDatabase {
+        _ = try? PostgresCLI.queryScalar(
+          "DROP DATABASE IF EXISTS \(restoreDatabase) WITH (FORCE);",
+          conn: pgConn, password: pgPassword, dbnameOverride: "postgres")
+      }
+    }
+    if isPostgres {
+      let tempDB = "arisoo_verify_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
       _ = try PostgresCLI.queryScalar(
         "CREATE DATABASE \(tempDB);", conn: pgConn, password: pgPassword, dbnameOverride: "postgres"
       )
-      defer {
-        _ = try? PostgresCLI.queryScalar(
-          "DROP DATABASE IF EXISTS \(tempDB) WITH (FORCE);",
-          conn: pgConn, password: pgPassword, dbnameOverride: "postgres"
-        )
-      }
+      restoreDatabase = tempDB
       var restoreArgs = ["--no-owner", "--no-privileges", "-U", pgConn.user, "-d", tempDB]
       if pgConn.container == nil {
         restoreArgs = ["-h", pgConn.host, "-p", pgConn.port] + restoreArgs
@@ -740,41 +835,75 @@ struct ArisooCLI {
       restoredLake.catalogDSN = "postgres:dbname=\(tempDB) host=\(pgConn.host) port=\(pgConn.port) user=\(pgConn.user)"
       restoredLake.dataPath = dstData + "/"
 
-      let liveEngine = try makeEngine(config: config, readOnly: true, poolSize: 1, includeFederation: false)
-      let restoredAttach = try DuckLakeManager.attachStatements(
-        for: restoredLake, secretProvider: secrets, readOnly: true
-      )
-      let restoredEngine = try ArisooEngine(
-        config: EngineConfig(threads: 2, memoryLimit: "1GB", poolSize: 1, attachStatements: restoredAttach)
-      )
-      let report: BackupVerificationReport
-      do {
-        report = try await DuckLakeManager.verifyBackupRowHashes(
-          liveEngine: liveEngine,
-          liveAlias: config.lake.alias,
-          restoredEngine: restoredEngine,
-          restoredAlias: "restored",
-          snapshotVersion: snap
-        )
-      } catch {
-        await restoredEngine.close()
-        await liveEngine.close()
-        throw error
-      }
-      await restoredEngine.close()
-      await liveEngine.close()
-      guard report.matches else {
-        let bad = report.tables.filter { !$0.matches }.map { "\($0.schema).\($0.name)" }
-        throw ArisooError.executionFailed(
-          "Backup hash verification failed at snapshot \(snap): \(bad.joined(separator: ", "))"
-        )
-      }
-      print("Verified \(report.tables.count) table(s) at snapshot \(snap): all row hashes match")
+      restoreStatements = try DuckLakeManager.attachStatements(
+        for: restoredLake, secretProvider: secrets, readOnly: true)
     }
 
-    try (ISO8601DateFormatter().string(from: .now) + "\n").write(
-      to: dest.appendingPathComponent(".complete"), atomically: true, encoding: .utf8
-    )
+    let sourceEngine = try makeEngine(
+      config: config, readOnly: true, poolSize: 1, includeFederation: false)
+    let report: BackupVerificationReport
+    do {
+      let restored = try ArisooEngine(config: EngineConfig(
+        threads: 2, memoryLimit: "1GB", poolSize: 1, attachStatements: restoreStatements,
+        sandboxExternalAccess: true, allowedPaths: [dstData, catalogCopy.path]))
+      do {
+        let version = try await restored.query(
+          "SELECT max(snapshot_id) FROM ducklake_snapshots('restored')",
+          budget: QueryBudget(maxRows: 1, maxBytes: 128, timeoutSeconds: 15))
+        guard version.rows.first?.first == .int64(snap) else {
+          throw ArisooError.invalidData("Restored catalog snapshot ID differs from the backup.")
+        }
+        let paths = ["schema", "table", "data_file", "delete_file"].map { suffix in
+          """
+          SELECT 1 FROM __ducklake_metadata_restored.ducklake_\(suffix)
+          WHERE begin_snapshot <= \(snap) AND (end_snapshot IS NULL OR end_snapshot > \(snap))
+            AND (path_is_relative IS NOT TRUE OR regexp_matches(path, '(^|/)[.][.](/|$)'))
+          """
+        }
+        let unsafe = try await restored.query(
+          paths.joined(separator: " UNION ALL ") + " LIMIT 1",
+          budget: QueryBudget(maxRows: 1, maxBytes: 128, timeoutSeconds: 15))
+        guard unsafe.returnedRows == 0 else {
+          throw ArisooError.invalidData("Restored catalog contains paths outside the backup.")
+        }
+        report = try await DuckLakeManager.verifyBackupRowHashes(
+          liveEngine: sourceEngine, liveAlias: config.lake.alias, restoredEngine: restored,
+          restoredAlias: "restored", snapshotVersion: snap)
+      } catch {
+        await restored.close()
+        throw error
+      }
+      await restored.close()
+    } catch {
+      await sourceEngine.close()
+      throw error
+    }
+    await sourceEngine.close()
+    guard report.matches else {
+      let bad = report.tables.filter { !$0.matches }.map { "\($0.schema).\($0.name)" }
+      throw ArisooError.executionFailed(
+        "Backup hash verification failed at snapshot \(snap): \(bad.joined(separator: ", "))")
+    }
+    print("Verified \(report.tables.count) table(s) at snapshot \(snap): all row hashes match")
+
+    let verify = Process()
+    verify.executableURL = proc.executableURL
+    verify.arguments = ["-a", "--no-links", "--checksum", "--dry-run", "--itemize-changes",
+      srcData + "/", dstData + "/"]
+    let changes = Pipe()
+    verify.standardOutput = changes
+    try verify.run()
+    let diff = changes.fileHandleForReading.readDataToEndOfFile()
+    verify.waitUntilExit()
+    guard verify.terminationStatus == 0, diff.isEmpty,
+      try volumeID(dest) == targetVolume,
+      try volumeID(URL(fileURLWithPath: dstData)) == targetVolume
+    else { throw ArisooError.invalidData("Backup copy or target volume verification failed.") }
+    let marker: JSONValue = .object([
+      "verified_at": .string(Date.now.ISO8601Format()), "volume_uuid": .string(targetVolume),
+      "snapshot_id": .integer(snap),
+    ])
+    try AtomicFile.write(marker.encoded(), to: dest.appendingPathComponent(".complete"))
     print("Marked backup complete at \(dest.appendingPathComponent(".complete").path)")
   }
 
@@ -946,6 +1075,9 @@ struct ArisooCLI {
         passwordSecret: config.lake.passwordSecret,
         defaultContainer: ProcessInfo.processInfo.environment["ARISOO_PG_CONTAINER"]
       ),
+      OuraSyncJob(config: config, makeEngineForScope: scopedEngineFactory),
+      HostMetricsJob(config: config, makeEngine: engineFactory),
+      EventKitSyncJob(config: config, makeEngineForScope: scopedEngineFactory),
       LakeDriftJob(
         config: config,
         makeEngineForScope: scopedEngineFactory
@@ -959,7 +1091,10 @@ struct ArisooCLI {
       swiftJobs: swiftJobs,
       sqlHandler: { spec, context, _ in
         let start = ContinuousClock.now
-        let rawTenant = context.params["tenant"] ?? spec.params["tenant"] ?? "shared"
+        let rawTenant = context.params["tenant"] ?? spec.params["tenant"] ?? spec.tenant ?? "shared"
+        if let configured = spec.tenant, rawTenant != configured {
+          throw ArisooError.tenantViolation("Job target conflicts with its configured tenant.")
+        }
         let tenant = try TenantScope(raw: rawTenant)
         let catalogAlias: String
         if case .tenant(let id) = tenant {
@@ -1036,7 +1171,14 @@ struct ArisooCLI {
       poolConcurrency: poolConcurrency,
       onRunFinished: { record, spec in
         guard spec.kind == .sql || spec.kind == .swift else { return }
-        await mirrorJobRunToLake(record: record, config: config, makeEngine: engineFactory)
+        if let id = record.tenant, let alias = config.tenants[id]?.catalogAlias {
+          await mirrorJobRunToLake(record: record, catalogAlias: alias) { readOnly in
+            try scopedEngineFactory(.tenant(id), readOnly)
+          }
+        } else if record.tenant == nil {
+          await mirrorJobRunToLake(
+            record: record, catalogAlias: config.lake.alias, makeEngine: engineFactory)
+        }
       }
     )
   }

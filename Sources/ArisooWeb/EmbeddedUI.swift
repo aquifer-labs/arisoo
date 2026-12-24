@@ -45,7 +45,8 @@ enum EmbeddedUI {
           <button type="button" role="tab" id="tab-jobs" aria-controls="jobs" aria-selected="false" tabindex="-1" title="Pipelines, schedules, Gantt timelines, logs, and XCom"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>Jobs</button>
           <div class="nav-group-label">Assets</div>
           <button type="button" role="tab" id="tab-models" aria-controls="models" aria-selected="false" tabindex="-1" title="SQL models, data quality audits, and execution plans"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5-8 4.5-8-4.5L12 3z"/><path d="M4 12.5l8 4.5 8-4.5M4 17l8 4.5 8-4.5"/></svg>Models</button>
-          <button type="button" role="tab" id="tab-sql" aria-controls="sql" aria-selected="false" tabindex="-1" title="Multi-tab DuckDB and YQL query workbench"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l5 5-5 5M12 17h8"/></svg>SQL Explorer</button>
+          <button type="button" role="tab" id="tab-sql" aria-controls="sql" aria-selected="false" tabindex="-1" title="Multi-tab DuckDB and ArisooSQL query workbench"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l5 5-5 5M12 17h8"/></svg>SQL Explorer</button>
+          <button type="button" role="tab" id="tab-memory" aria-controls="memory" aria-selected="false" tabindex="-1">Memory &amp; Context</button>
           <div class="nav-group-label">Platform</div>
           <button type="button" role="tab" id="tab-tenants" aria-controls="tenants" aria-selected="false" tabindex="-1" title="Isolated tenant catalogs and external storage connectors"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 19v-1.5a3.5 3.5 0 00-7 0V19"/><circle cx="12.5" cy="9.5" r="3"/><path d="M5 19v-1a3 3 0 012.2-2.9M19 19v-1a3 3 0 00-2-2.8"/></svg>Tenants</button>
           <button type="button" role="tab" id="tab-operations" aria-controls="operations" aria-selected="false" tabindex="-1" title="Pools, Keychain secrets, variables, XCom browser, and maintenance"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 00.3 1.8l.1.1-1.9 1.9-.1-.1a1.6 1.6 0 00-1.8-.3 1.6 1.6 0 00-1 1.5V20h-2.6v-.2a1.6 1.6 0 00-1-1.5 1.6 1.6 0 00-1.8.3l-.1.1-1.9-1.9.1-.1a1.6 1.6 0 00.3-1.8 1.6 1.6 0 00-1.5-1H4v-2.6h.2a1.6 1.6 0 001.5-1 1.6 1.6 0 00-.3-1.8l-.1-.1 1.9-1.9.1.1a1.6 1.6 0 001.8.3 1.6 1.6 0 001-1.5V4h2.6v.2a1.6 1.6 0 001 1.5 1.6 1.6 0 001.8-.3l.1-.1 1.9 1.9-.1.1a1.6 1.6 0 00-.3 1.8 1.6 1.6 0 001.5 1H20v2.6h-.2a1.6 1.6 0 00-1.5 1z"/></svg>Operations</button>
@@ -215,7 +216,7 @@ enum EmbeddedUI {
             <div class="section-head" style="margin-top:0;">
               <div>
                 <h2>SQL Models &amp; Audits</h2>
-                <p class="lead">DuckDB and YQL transformation assets materialized in the external lakehouse catalog.</p>
+                <p class="lead">DuckDB and ArisooSQL transformation assets materialized in the external lakehouse catalog.</p>
               </div>
               <div class="toolbar">
                 <div id="model-subtabs" class="subtabs">
@@ -264,10 +265,11 @@ enum EmbeddedUI {
                 <form id="query-form" class="editor-card surface-card">
                   <div id="sql-tabs" class="sql-tabs"></div>
                   <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.4rem;margin-bottom:.45rem;">
-                    <label for="query" style="font-weight:660;font-size:.82rem;">Read-only DuckDB + ArisooSQL (YQL) Editor</label>
+                    <label for="query" style="font-weight:660;font-size:.82rem;">Read-only ArisooSQL Editor</label>
                     <div class="toolbar" id="sql-presets"></div>
                   </div>
-                  <textarea id="query" rows="7" spellcheck="false" required placeholder="SELECT * FROM ... or YQL: $a = SELECT 1 AS x, 2 AS y; SELECT * WITHOUT (y) FROM $a;"></textarea>
+                  <textarea id="query" rows="7" spellcheck="false" required placeholder="SELECT * FROM ... or ArisooSQL: $a = SELECT 1 AS x, 2 AS y; SELECT * WITHOUT (y) FROM $a;"></textarea>
+                  <div id="sql-completions" class="toolbar" aria-label="SQL suggestions" hidden></div>
                   <div class="toolbar" style="margin-top:.5rem;">
                     <button type="submit" class="btn primary" title="Execute read-only SQL query (Cmd+Enter)">Run Query</button>
                     <button type="button" id="sql-compile" class="btn sm" title="Show the compiled DuckDB SQL without running it">Compile Preview</button>
@@ -285,7 +287,7 @@ enum EmbeddedUI {
                   </div>
                   <div id="compiled-preview" hidden style="margin-top:.55rem;">
                     <div class="subtle" style="font-size:.7rem;font-weight:650;">Compiled DuckDB SQL</div>
-                    <pre id="compiled-sql" class="code"></pre>
+                    <div id="compiled-sql" class="code"></div>
                   </div>
                 </form>
                 <div id="query-result"></div>
@@ -376,6 +378,22 @@ enum EmbeddedUI {
                 <div id="ops-snippet-tabs" class="subtabs"></div>
               </div>
               <div id="ops-snippets"></div>
+            </div>
+          </section>
+          <section id="memory" role="tabpanel" aria-labelledby="tab-memory" hidden>
+            <div class="section-head"><h2>Memory &amp; Context</h2></div>
+            <div class="sql-layout">
+              <aside class="surface-card card" id="memory-namespaces" aria-label="Namespaces"></aside>
+              <div>
+                <div class="toolbar">
+                  <input id="memory-query" type="search" aria-label="Search memory" placeholder="Search memory">
+                  <select id="memory-filter" aria-label="Memory status">
+                    <option value="active">Active</option>
+                    <option value="archived">Archived</option>
+                  </select>
+                </div>
+                <div id="memory-results" aria-live="polite"></div>
+              </div>
             </div>
           </section>
         </main>

@@ -2,7 +2,7 @@
 
 Traditional data stacks assume a cloud warehouse, a Kubernetes cluster, and a dedicated data engineering team. When applied to a personal, household, or small-team lakehouse driven by 24/7 AI agents, they impose massive operational and token overhead.
 
-| Dimension | dbt / SQLMesh + Airflow / Dagster / Windmill | Arisoo (아리수) |
+| Dimension | dbt / SQLMesh + Airflow / Dagster | Arisoo (아리수) |
 | --- | --- | --- |
 | **Install & boot** | Docker Compose, JVM/Python venvs, Postgres metadata DBs, multiple workers, YAML/Jinja boilerplate | One native binary (`brew install aquifer-labs/tap/arisoo && arisoo init`), `<2s` to live lakehouse |
 | **Idle memory** | ~1.5–2.5 GiB across scheduler, webserver, workers, and UI containers | ~15–30 MiB native Swift process |

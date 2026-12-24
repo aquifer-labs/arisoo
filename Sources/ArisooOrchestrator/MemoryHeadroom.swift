@@ -1,3 +1,4 @@
+import ArisooCore
 import Darwin
 import Foundation
 
@@ -22,4 +23,37 @@ public enum MemoryHeadroom {
     let bytes = min(pages * UInt64(pageSize), ProcessInfo.processInfo.physicalMemory)
     return Int(bytes / (1024 * 1024))
   }
+
+  public struct Metrics: Sendable {
+    public let memoryAvailableMB: Int
+    public let physicalMemoryBytes: UInt64
+    public let logicalCPUCount: Int32
+    public let uptimeSeconds: TimeInterval
+    public let volumeAvailableBytes: UInt64
+    public let volumeTotalBytes: UInt64
+    public let loadAverage: Double
+  }
+
+  /// Samples native host and filesystem counters without launching child processes.
+  public static func sample(volumePath: String) throws -> Metrics {
+    var volume = statfs()
+    guard statfs(volumePath, &volume) == 0 else {
+      throw ArisooError.executionFailed("Cannot read host filesystem counters.")
+    }
+    var cpus: Int32 = 0
+    var cpuSize = MemoryLayout.size(ofValue: cpus)
+    var memory: UInt64 = 0
+    var memorySize = MemoryLayout.size(ofValue: memory)
+    var load: Double = 0
+    guard sysctlbyname("hw.logicalcpu", &cpus, &cpuSize, nil, 0) == 0,
+      sysctlbyname("hw.memsize", &memory, &memorySize, nil, 0) == 0,
+      getloadavg(&load, 1) == 1
+    else { throw ArisooError.executionFailed("Cannot read host machine counters.") }
+    return Metrics(
+      memoryAvailableMB: availableMemoryMB(), physicalMemoryBytes: memory, logicalCPUCount: cpus,
+      uptimeSeconds: ProcessInfo.processInfo.systemUptime,
+      volumeAvailableBytes: volume.f_bavail * UInt64(volume.f_bsize),
+      volumeTotalBytes: volume.f_blocks * UInt64(volume.f_bsize), loadAverage: load)
+  }
+
 }

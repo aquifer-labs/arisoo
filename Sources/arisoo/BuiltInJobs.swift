@@ -509,7 +509,7 @@ struct LakeDriftJob: ArisooJob {
 /// Best-effort mirroring of completed native SQL/Swift runs into `<alias>.ops.job__runs`.
 func mirrorJobRunToLake(
   record: JobRunRecord,
-  config: ArisooConfig,
+  catalogAlias: String,
   makeEngine: @Sendable (Bool) throws -> ArisooEngine
 ) async {
   let status: String
@@ -520,11 +520,15 @@ func mirrorJobRunToLake(
   case .running: return
   }
   let q = ArisooEngine.sqlSingleQuoted
-  let alias = ArisooEngine.sqlIdentifier(config.lake.alias)
+  let alias = ArisooEngine.sqlIdentifier(catalogAlias)
   let detail = (record.summary ?? record.errorDetail ?? "").prefix(400)
   let ts = record.startedAt.ISO8601Format()
   let durationMs = Int64(record.durationMs ?? 0)
   let sql = """
+    CREATE SCHEMA IF NOT EXISTS \(alias).ops;
+    CREATE TABLE IF NOT EXISTS \(alias).ops.job__runs (
+      ts TIMESTAMPTZ, job VARCHAR, status VARCHAR, rows_out BIGINT, duration_ms BIGINT, detail VARCHAR
+    );
     INSERT INTO \(alias).ops.job__runs (ts, job, status, rows_out, duration_ms, detail)
     VALUES (TIMESTAMPTZ \(q(ts)), \(q(record.jobID)), \(q(status)), 0, \(durationMs), \(q(String(detail))))
     """

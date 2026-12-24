@@ -13,8 +13,6 @@ Arisoo supports three deployment runtimes via `arisoo deploy status` and `arisoo
 1. Run **Arisoo** natively (`--runtime native`) under `launchd` so DuckDB 2.0, DuckLake 1.1, collectors, Web UI, and stdio/HTTP MCP talk directly to local Parquet storage and macOS Keychain with zero VM overhead.
 2. Run companion stateful Linux services (PostgreSQL catalog, Metabase JVM) on **Docker / OrbStack** until upstream `apple/container` lands `VZMemoryBalloonDevice` reclamation (`#1698`, `#1867`), `--restart` autostart (`#286`, `#2142`), and external APFS `chown` fixes (`#1830`).
 
-> Research note: experimental virtio/physical-backing reclamation in `principalwater/SwiftOSPrimitives` and `principalwater/ContainerWorkspace` (`CHECKPOINT-2026-10-18.md`) has verified lab reclamation (`1304/1340 MiB` retired in `1.08–1.18 s`), with all five production gates still open. Once those gates close or upstream Apple Containerization ships native ballooning, `apple-container` can graduate to the single default container runtime without changing Arisoo's configuration or SQL models.
-
 ## Commands
 
 ```bash
