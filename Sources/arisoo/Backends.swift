@@ -506,7 +506,8 @@ struct LiveWebBackend: ArisooWebBackend {
   }
 
   func planModels() async throws -> [String] {
-    try await ModelRunner.plan(models: loadModelsSafe(), executor: executor)
+    try await ModelRunner.plan(
+      models: loadModelsSafe().filter { $0.scope == .shared }, executor: executor)
   }
 
   func applyModels(
