@@ -101,7 +101,7 @@ struct ArisooCLI {
         arisoo init [dir]
         arisoo run <job-id|--all> [--config path]
         arisoo sql <plan|apply|audit|drift|freshness|lineage|query> [--config path] [--tenant id] [--schemas a,b] [sql|model]
-        arisoo mcp [--stdio | --http host:port] [--config path] [--tenant id] [--mode readonly|author]
+        arisoo mcp [--stdio | --http host:port] [--config path] [--tenant id] [--mode readonly|author] [--allow-shared-write]
         arisoo ui [--bind host:port] [--config path]
         arisoo daemon [--config path]
         arisoo maintenance [--delete-threshold 0.25] [--expire-days 2] [--config path]
@@ -172,9 +172,16 @@ struct ArisooCLI {
 
   static func makeReadWriteEngine(
     for config: ArisooConfig,
+    tenant: TenantScope = .shared,
     includeFederation: Bool = true
   ) throws -> ArisooEngine {
-    try makeEngine(config: config, readOnly: false, poolSize: 1, includeFederation: includeFederation)
+    try makeEngine(
+      config: config,
+      tenant: tenant,
+      readOnly: false,
+      poolSize: 1,
+      includeFederation: includeFederation
+    )
   }
 
   static func makeReadOnlyEngine(
@@ -543,6 +550,7 @@ struct ArisooCLI {
     let rawTenant = flag("--tenant", in: args) ?? "shared"
     let tenant = try TenantScope(raw: rawTenant)
     let mode = MCPMode(rawValue: flag("--mode", in: args) ?? "readonly") ?? .readOnly
+    let allowSharedWrite = hasFlag("--allow-shared-write", in: args)
     let isReadOnly = (mode == .readOnly)
 
     let catalogAlias: String
@@ -573,7 +581,8 @@ struct ArisooCLI {
       executor: engine,
       scheduler: nil,
       catalogAlias: catalogAlias,
-      stateDir: config.lake.stateDirectory
+      stateDir: config.lake.stateDirectory,
+      allowSharedWrite: allowSharedWrite
     )
     let sharedAllowedSchemas: [String]
     if case .tenant(let tid) = tenant {
@@ -588,7 +597,8 @@ struct ArisooCLI {
       tenantCatalogAlias: catalogAlias,
       sharedCatalogAlias: config.lake.alias,
       sharedAllowedSchemas: sharedAllowedSchemas,
-      compatLegacyTools: hasFlag("--compat-ducklake-ro", in: args)
+      compatLegacyTools: hasFlag("--compat-ducklake-ro", in: args),
+      allowSharedWrite: allowSharedWrite
     )
 
     if let httpBind = flag("--http", in: args) {

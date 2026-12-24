@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="Arisoo lakehouse hero banner">
+  <defs>
+    <linearGradient id="bgD" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D0F16"/>
+      <stop offset="55%" stop-color="#131624"/>
+      <stop offset="100%" stop-color="#0E1722"/>
+    </linearGradient>
+    <radialGradient id="washD" cx="18%" cy="48%" r="46%">
+      <stop offset="0%" stop-color="#7C5CFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#7C5CFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="washDAqua" cx="86%" cy="62%" r="44%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="waveD1" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#A799FF" stop-opacity="0.0"/>
+      <stop offset="40%" stop-color="#A799FF" stop-opacity="0.32"/>
+      <stop offset="78%" stop-color="#38BDF8" stop-opacity="0.44"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="waveD2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#A799FF" stop-opacity="0.0"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="tileD" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34334C"/>
+      <stop offset="100%" stop-color="#1E1E2E"/>
+    </linearGradient>
+    <linearGradient id="bodyTopD" x1="0.15" y1="0.05" x2="0.88" y2="0.92">
+      <stop offset="0%" stop-color="#DDD4FF"/>
+      <stop offset="45%" stop-color="#A794FF"/>
+      <stop offset="100%" stop-color="#6B51E2"/>
+    </linearGradient>
+    <linearGradient id="bodyBotD" x1="0.15" y1="0.05" x2="0.88" y2="0.95">
+      <stop offset="0%" stop-color="#C4B6FF"/>
+      <stop offset="55%" stop-color="#8A72F4"/>
+      <stop offset="100%" stop-color="#4F34BC"/>
+    </linearGradient>
+    <linearGradient id="rivD" x1="0" y1="0.8" x2="1" y2="0.2">
+      <stop offset="0%" stop-color="#228CE6"/>
+      <stop offset="52%" stop-color="#7EE8FF"/>
+      <stop offset="100%" stop-color="#28A4EB"/>
+    </linearGradient>
+    <linearGradient id="leafD" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#C6FCE5"/>
+      <stop offset="52%" stop-color="#4ADE9D"/>
+      <stop offset="100%" stop-color="#189265"/>
+    </linearGradient>
+    <filter id="shD" x="-16%" y="-14%" width="132%" height="140%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.48"/>
+    </filter>
+    <clipPath id="uClipD"><polygon points="20,20 180,20 180,74 20,118"/></clipPath>
+    <clipPath id="lClipD"><polygon points="20,124 180,80 180,185 20,185"/></clipPath>
+    <path id="silD" d="M100 68 C87 55 60 57 50 79 C41 101 47 134 65 153 C76 164 87 166 96 162 C98 161 102 161 104 162 C113 166 124 164 135 153 C153 134 159 101 150 79 C140 57 113 55 100 68 Z"/>
+  </defs>
+
+  <rect width="1200" height="300" rx="22" fill="url(#bgD)"/>
+  <rect width="1200" height="300" rx="22" fill="url(#washD)"/>
+  <rect width="1200" height="300" rx="22" fill="url(#washDAqua)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="298.5" rx="21.25" fill="none" stroke="rgba(255,255,255,0.10)" stroke-width="1.5"/>
+
+  <!-- Subtle glowing Han River hydrologic curves (clear of tagline) -->
+  <path d="M560 254 C710 218 820 278 970 202 C1070 152 1138 158 1200 132" fill="none" stroke="url(#waveD1)" stroke-width="3" stroke-linecap="round"/>
+  <path d="M620 272 C770 240 880 288 1015 224 C1098 184 1152 184 1200 166" fill="none" stroke="url(#waveD2)" stroke-width="2" stroke-linecap="round"/>
+  <path d="M720 284 C870 258 960 290 1090 238 C1140 218 1172 214 1200 204" fill="none" stroke="#38BDF8" stroke-opacity="0.18" stroke-width="1.4" stroke-linecap="round"/>
+
+  <!-- Sculpted Arisoo emblem (dark frosted obsidian tile) -->
+  <g transform="translate(64,50)" filter="url(#shD)">
+    <rect x="14" y="14" width="172" height="172" rx="42" fill="url(#tileD)" stroke="rgba(255,255,255,0.18)" stroke-width="1.4"/>
+    <g clip-path="url(#lClipD)"><use href="#silD" fill="url(#bodyBotD)"/></g>
+    <path d="M49 115 L151 85 C154 88 152 94 145 97 L57 123 C51 124 48 120 49 115 Z" fill="#F2EEFF" opacity="0.90"/>
+    <g transform="translate(-2,-4)" clip-path="url(#uClipD)">
+      <use href="#silD" fill="url(#bodyTopD)"/>
+      <path d="M58 87 C57 72 69 63 85 65 C76 68 68 76 65 90 Z" fill="#FFFFFF" opacity="0.52"/>
+    </g>
+    <path d="M49 120 C46 130 52 141 69 139 C86 137 97 115 116 108 C131 103 147 103 154 96 C157 102 154 112 145 115 C135 118 124 115 112 120 C96 127 88 147 68 148 C52 149 44 137 47 125 Z" fill="url(#rivD)"/>
+    <path d="M102 60 C100 44 108 32 122 27 C124 43 117 56 102 60 Z" fill="url(#leafD)"/>
+  </g>
+
+  <!-- Crisp hero typography -->
+  <text x="304" y="138" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', system-ui, sans-serif" font-size="68" font-weight="720" letter-spacing="-2.4" fill="#F5F7FC">Arisoo</text>
+  <text x="530" y="136" font-family="-apple-system, 'Apple SD Gothic Neo', sans-serif" font-size="30" font-weight="500" letter-spacing="-0.5" fill="#B0A3FF">아리수</text>
+  <text x="306" y="180" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif" font-size="22" font-weight="460" letter-spacing="-0.3" fill="#A8B1C6">One native Swift 6.4 lakehouse binary for Apple Silicon.</text>
+  <text x="306" y="216" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="14" font-weight="500" fill="#8B95AC">DuckDB 2.0  ·  DuckLake 1.1  ·  Zero 3rd-party deps  ·  Native MCP  ·  MIT</text>
+</svg>

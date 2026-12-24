@@ -1,4 +1,5 @@
 import ArisooCore
+import ArisooSQL
 @testable import ArisooWeb
 import Darwin
 import Dispatch
@@ -47,9 +48,12 @@ struct ArisooWebTests {
     #expect(html.contains("[hidden] { display: none !important; }"))
     #expect(html.contains("width: 100%; max-width: none;"))
     #expect(html.contains("Cost Flow"))
-    #expect(html.contains("#7c5cff"))
-    #expect(html.contains("#d9f99d"))
-    #expect(html.contains("#38bdf8"))
+    #expect(html.contains("#7555EE"))
+    #expect(html.contains("#54D3FF"))
+    #expect(html.contains("#3BC88E"))
+    #expect(html.contains("mem-graph-wrap"))
+    #expect(html.contains("mem-inspector"))
+    #expect(html.contains("asset-propose-btn"))
     #expect(html.contains("sql-completions"))
     #expect(html.contains("memory/revise"))
     #expect(!html.contains("YQL"))
@@ -135,15 +139,101 @@ struct ArisooWebTests {
     #expect(favicon.headers["content-type"] == "image/svg+xml")
     let faviconSVG = String(decoding: favicon.body, as: UTF8.self)
     #expect(faviconSVG.contains("<svg"))
-    #expect(faviconSVG.contains("#7c5cff"))
-    #expect(faviconSVG.contains("#d9f99d"))
-    #expect(faviconSVG.contains("#38bdf8"))
+    #expect(faviconSVG.contains("#7555EE"))
+    #expect(faviconSVG.contains("#54D3FF"))
+    #expect(faviconSVG.contains("#3BC88E"))
     let headRoot = try await request("/", method: "HEAD")
     #expect(headRoot.status == 200)
     #expect(headRoot.body.isEmpty)
     let headHealth = try await request("/api/health", method: "HEAD")
     #expect(headHealth.status == 200)
     #expect(headHealth.body.isEmpty)
+  }
+
+  @Test
+  func memoryUnlockGateEnforcesProxyCookie() async throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("arisoo-web-mem-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = FileMemoryStore(file: dir.appendingPathComponent("mem.json"))
+    _ = try await store.create(MemoryCreateRequest(
+      collection: "public", namespace: "team/ops", content: "Shared note", tags: ["ops"]
+    ))
+    _ = try await store.create(MemoryCreateRequest(
+      collection: "secret", namespace: "me/private", content: "Private note", tags: ["priv"]
+    ))
+    let backend = GatedMemoryWebBackend(store: store)
+
+    func roundTrip(_ wire: String) throws -> Reply {
+      var pair = [Int32](repeating: -1, count: 2)
+      try #require(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+      let client = pair[0], peer = pair[1]
+      ArisooWebServer.serveClient(peer, using: backend, allowedHosts: ["arisoo.local.example"]) {
+        _ = Darwin.close(peer)
+      }
+      defer { _ = Darwin.close(client) }
+      try Data(wire.utf8).withUnsafeBytes { bytes in
+        let base = try #require(bytes.baseAddress)
+        var sent = 0
+        while sent < bytes.count {
+          let n = Darwin.send(client, base + sent, bytes.count - sent, 0)
+          try #require(n > 0)
+          sent += n
+        }
+      }
+      _ = Darwin.shutdown(client, SHUT_WR)
+      var data = Data()
+      var buf = [UInt8](repeating: 0, count: 8192)
+      while true {
+        let n = Darwin.recv(client, &buf, buf.count, 0)
+        if n <= 0 { break }
+        data.append(contentsOf: buf.prefix(n))
+      }
+      return try Reply(data)
+    }
+
+    // Proxied request starts locked (only non-private collection visible)
+    let lockedReply = try roundTrip(
+      "GET /api/memory HTTP/1.1\r\nHost: arisoo.local.example\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n"
+    )
+    let lockedJSON = try lockedReply.json().objectValue
+    #expect(lockedJSON?["unlocked"] == .bool(false))
+    #expect(lockedJSON?["lockedCollections"] == .array([.string("secret")]))
+    // Direct collection request to locked private collection fails closed (403)
+    let deniedReply = try roundTrip(
+      "GET /api/memory?collection=secret HTTP/1.1\r\nHost: arisoo.local.example\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n"
+    )
+    #expect(deniedReply.status == 403)
+
+    // Bad unlock token rejected
+    let badBody = #"{"token":"wrong"}"#
+    let badUnlock = try roundTrip(
+      "POST /api/memory/unlock HTTP/1.1\r\nHost: arisoo.local.example\r\n"
+        + "X-Forwarded-For: 203.0.113.7\r\nContent-Length: \(badBody.utf8.count)\r\n\r\n" + badBody
+    )
+    #expect(badUnlock.status == 403)
+
+    // Valid unlock token returns HttpOnly SameSite=Strict cookie
+    let okBody = #"{"token":"open-sesame"}"#
+    let okUnlock = try roundTrip(
+      "POST /api/memory/unlock HTTP/1.1\r\nHost: arisoo.local.example\r\n"
+        + "X-Forwarded-For: 203.0.113.7\r\nContent-Length: \(okBody.utf8.count)\r\n\r\n" + okBody
+    )
+    #expect(okUnlock.status == 200)
+    let setCookie = try #require(okUnlock.headers["set-cookie"])
+    #expect(setCookie.contains("HttpOnly"))
+    #expect(setCookie.contains("SameSite=Strict"))
+    let cookiePair = String(setCookie.split(separator: ";").first ?? "")
+
+    // Subsequent proxied request with cookie is unlocked
+    let unlockedReply = try roundTrip(
+      "GET /api/memory HTTP/1.1\r\nHost: arisoo.local.example\r\n"
+        + "X-Forwarded-For: 203.0.113.7\r\nCookie: \(cookiePair)\r\n\r\n"
+    )
+    let unlockedJSON = try unlockedReply.json().objectValue
+    #expect(unlockedJSON?["unlocked"] == .bool(true))
+    #expect(unlockedJSON?["lockedCollections"] == .array([]))
   }
 
   struct ReadEndpoint: Sendable {
@@ -406,6 +496,31 @@ private struct Reply: Sendable {
     #expect(headers["content-type"] == "application/json; charset=utf-8")
     return try JSONValue.parse(data: body)
   }
+}
+
+private struct GatedMemoryWebBackend: ArisooWebBackend, QueryExecutor {
+  let projectName = "Gated Memory Test"
+  var executor: any QueryExecutor { self }
+  let store: FileMemoryStore
+  var memoryStore: (any MemoryStoreProvider)? { store }
+  var privateMemoryCollections: [String] { ["secret"] }
+  func verifyMemoryUnlockToken(_ token: String) async -> Bool { token == "open-sesame" }
+  func memorySessionSigningKey() async -> Data? { Data("unit-test-hmac-key-material-32b!".utf8) }
+  func health() async -> JSONValue { .object(["status": .string("ok")]) }
+  func listJobs() async -> [JobSpec] { [] }
+  func recentRuns(limit: Int) async throws -> [JobRunRecord] { [] }
+  func triggerJob(id: String) async throws -> JobRunRecord { throw ArisooError.notFound(id) }
+  func listModels() async -> [ModelSpec] { [] }
+  func lineageGraph() async -> JSONValue { .object(["nodes": .array([]), "edges": .array([])]) }
+  func freshness() async throws -> [FreshnessStatus] { [] }
+  func listTenants() async -> [String] { [] }
+  func runReadOnlySQL(_ sql: String, maxRows: Int) async throws -> QueryTable {
+    QueryTable(columns: [], rows: [], truncated: false, elapsedMs: 0)
+  }
+  func query(_ sql: String, budget: QueryBudget) async throws -> QueryTable {
+    QueryTable(columns: [], rows: [], truncated: false, elapsedMs: 0)
+  }
+  func execute(_ sql: String, timeoutSeconds: Double) async throws {}
 }
 
 private struct MockWebBackend: ArisooWebBackend, QueryExecutor {

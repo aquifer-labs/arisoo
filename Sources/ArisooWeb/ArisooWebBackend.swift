@@ -7,6 +7,9 @@ public protocol ArisooWebBackend: Sendable {
   var projectName: String { get }
   var executor: any QueryExecutor { get }
   var memoryStore: (any MemoryStoreProvider)? { get }
+  var privateMemoryCollections: [String] { get }
+  func verifyMemoryUnlockToken(_ token: String) async -> Bool
+  func memorySessionSigningKey() async -> Data?
   func health() async -> JSONValue
   func listJobs() async -> [JobSpec]
   func recentRuns(limit: Int) async throws -> [JobRunRecord]
@@ -64,6 +67,9 @@ public protocol ArisooWebBackend: Sendable {
 
 public extension ArisooWebBackend {
   var memoryStore: (any MemoryStoreProvider)? { nil }
+  var privateMemoryCollections: [String] { [] }
+  func verifyMemoryUnlockToken(_ token: String) async -> Bool { false }
+  func memorySessionSigningKey() async -> Data? { nil }
 
   func toggleJob(id: String, enabled: Bool) async throws -> JobSpec {
     throw ArisooError.executionFailed("Job toggling is not supported by this backend.")

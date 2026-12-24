@@ -106,7 +106,7 @@ public enum SQLReadOnlyGuard {
   }
 }
 
-private struct SQLLexer {
+struct SQLLexer {
   enum Token: Equatable {
     case word(String)
     case quotedIdentifier(String)

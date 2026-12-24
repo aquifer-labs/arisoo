@@ -2,19 +2,69 @@ import ArisooCore
 import Darwin
 import Foundation
 
-/// A revisable memory entry with an optional document evidence pointer.
-public struct MemoryEntry: Sendable, Codable {
-  public let id: UUID
-  public let namespace: String
-  public let title: String
-  public var content: String
-  public let evidenceRef: String?
-  public var revision: UUID
-  public var archived: Bool
+/// A typed relation triple attached to a memory entry.
+public struct MemoryRelation: Sendable, Codable, Equatable {
+  public var subject: String
+  public var predicate: String
+  public var object: String
+  public var targetID: String?
 
   public init(
-    id: UUID = UUID(), namespace: String, title: String, content: String,
-    evidenceRef: String? = nil, revision: UUID = UUID(), archived: Bool = false
+    subject: String,
+    predicate: String,
+    object: String,
+    targetID: String? = nil
+  ) {
+    self.subject = subject
+    self.predicate = predicate
+    self.object = object
+    self.targetID = targetID
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case subject, predicate, object
+    case targetID = "source_node_id"
+  }
+}
+
+/// A revisable memory entry with optional metadata, relations, and evidence pointer.
+public struct MemoryEntry: Sendable, Codable {
+  public let id: UUID
+  public var namespace: String
+  public var title: String
+  public var content: String
+  public var evidenceRef: String?
+  public var revision: UUID
+  public var archived: Bool
+  public var collection: String?
+  public var tags: [String]
+  public var recordKind: String?
+  public var tier: String?
+  public var scope: String?
+  public var createdAt: String?
+  public var accessCount: Int?
+  public var nodeID: String?
+  public var supersedesID: String?
+  public var relations: [MemoryRelation]
+
+  public init(
+    id: UUID = UUID(),
+    namespace: String,
+    title: String,
+    content: String,
+    evidenceRef: String? = nil,
+    revision: UUID = UUID(),
+    archived: Bool = false,
+    collection: String? = nil,
+    tags: [String] = [],
+    recordKind: String? = nil,
+    tier: String? = nil,
+    scope: String? = nil,
+    createdAt: String? = nil,
+    accessCount: Int? = nil,
+    nodeID: String? = nil,
+    supersedesID: String? = nil,
+    relations: [MemoryRelation] = []
   ) {
     self.id = id
     self.namespace = namespace
@@ -23,18 +73,670 @@ public struct MemoryEntry: Sendable, Codable {
     self.evidenceRef = evidenceRef
     self.revision = revision
     self.archived = archived
+    self.collection = collection
+    self.tags = tags
+    self.recordKind = recordKind
+    self.tier = tier
+    self.scope = scope
+    self.createdAt = createdAt
+    self.accessCount = accessCount
+    self.nodeID = nodeID
+    self.supersedesID = supersedesID
+    self.relations = relations
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, namespace, title, content, revision, archived
+    case id, namespace, title, content, revision, archived, collection, tags, tier, scope, relations
     case evidenceRef = "evidence_ref"
+    case recordKind = "record_kind"
+    case createdAt = "created_at"
+    case accessCount = "access_count"
+    case nodeID = "node_id"
+    case supersedesID = "supersedes_id"
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(UUID.self, forKey: .id)
+    namespace = try c.decode(String.self, forKey: .namespace)
+    title = try c.decode(String.self, forKey: .title)
+    content = try c.decode(String.self, forKey: .content)
+    evidenceRef = try c.decodeIfPresent(String.self, forKey: .evidenceRef)
+    revision = try c.decode(UUID.self, forKey: .revision)
+    archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
+    collection = try c.decodeIfPresent(String.self, forKey: .collection)
+    tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+    recordKind = try c.decodeIfPresent(String.self, forKey: .recordKind)
+    tier = try c.decodeIfPresent(String.self, forKey: .tier)
+    scope = try c.decodeIfPresent(String.self, forKey: .scope)
+    createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+    accessCount = try c.decodeIfPresent(Int.self, forKey: .accessCount)
+    nodeID = try c.decodeIfPresent(String.self, forKey: .nodeID)
+    supersedesID = try c.decodeIfPresent(String.self, forKey: .supersedesID)
+    relations = try c.decodeIfPresent([MemoryRelation].self, forKey: .relations) ?? []
+  }
+}
+
+public struct MemoryQuery: Sendable, Codable {
+  public var collections: [String]?
+  public var namespace: String?
+  public var tag: String?
+  public var recordKind: String?
+  public var state: String
+  public var query: String
+  public var sort: String
+  public var limit: Int
+  public var offset: Int
+
+  public init(
+    collections: [String]? = nil,
+    namespace: String? = nil,
+    tag: String? = nil,
+    recordKind: String? = nil,
+    state: String = "active",
+    query: String = "",
+    sort: String = "recent",
+    limit: Int = 50,
+    offset: Int = 0
+  ) {
+    self.collections = collections
+    self.namespace = namespace
+    self.tag = tag
+    self.recordKind = recordKind
+    self.state = state
+    self.query = query
+    self.sort = sort
+    self.limit = max(1, min(limit, 250))
+    self.offset = max(0, offset)
+  }
+}
+
+public struct MemorySearchPage: Sendable, Codable {
+  public var items: [MemoryEntry]
+  public var total: Int
+  public var hasMore: Bool
+  public var collections: [String]
+
+  public init(items: [MemoryEntry], total: Int, hasMore: Bool, collections: [String]) {
+    self.items = items
+    self.total = total
+    self.hasMore = hasMore
+    self.collections = collections
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case items, total, collections
+    case hasMore = "hasMore"
+  }
+}
+
+public struct MemoryFacetBucket: Sendable, Codable, Equatable {
+  public var value: String
+  public var count: Int
+
+  public init(value: String, count: Int) {
+    self.value = value
+    self.count = count
+  }
+}
+
+public struct MemoryFacets: Sendable, Codable {
+  public var total: Int
+  public var collections: [MemoryFacetBucket]
+  public var namespaces: [MemoryFacetBucket]
+  public var tags: [MemoryFacetBucket]
+  public var recordKinds: [MemoryFacetBucket]
+  public var states: [MemoryFacetBucket]
+
+  public init(
+    total: Int = 0,
+    collections: [MemoryFacetBucket] = [],
+    namespaces: [MemoryFacetBucket] = [],
+    tags: [MemoryFacetBucket] = [],
+    recordKinds: [MemoryFacetBucket] = [],
+    states: [MemoryFacetBucket] = []
+  ) {
+    self.total = total
+    self.collections = collections
+    self.namespaces = namespaces
+    self.tags = tags
+    self.recordKinds = recordKinds
+    self.states = states
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case total, collections, namespaces, tags, states
+    case recordKinds = "record_kinds"
+  }
+}
+
+public struct MemoryNeighborSummary: Sendable, Codable {
+  public var id: String
+  public var kind: String
+  public var label: String
+  public var relation: String
+  public var direction: String
+
+  public init(id: String, kind: String, label: String, relation: String, direction: String) {
+    self.id = id
+    self.kind = kind
+    self.label = label
+    self.relation = relation
+    self.direction = direction
+  }
+}
+
+public struct MemoryDetail: Sendable, Codable {
+  public var entry: MemoryEntry
+  public var neighbors: [MemoryNeighborSummary]
+
+  public init(entry: MemoryEntry, neighbors: [MemoryNeighborSummary] = []) {
+    self.entry = entry
+    self.neighbors = neighbors
+  }
+}
+
+public struct MemoryCreateRequest: Sendable, Codable {
+  public var collection: String?
+  public var namespace: String
+  public var title: String?
+  public var content: String
+  public var tags: [String]
+  public var recordKind: String?
+  public var tier: String?
+  public var evidenceRef: String?
+
+  public init(
+    collection: String? = nil,
+    namespace: String,
+    title: String? = nil,
+    content: String,
+    tags: [String] = [],
+    recordKind: String? = nil,
+    tier: String? = nil,
+    evidenceRef: String? = nil
+  ) {
+    self.collection = collection
+    self.namespace = namespace
+    self.title = title
+    self.content = content
+    self.tags = tags
+    self.recordKind = recordKind
+    self.tier = tier
+    self.evidenceRef = evidenceRef
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case collection, namespace, title, content, tags, tier
+    case recordKind = "record_kind"
+    case evidenceRef = "evidence_ref"
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    collection = try c.decodeIfPresent(String.self, forKey: .collection)
+    namespace = try c.decode(String.self, forKey: .namespace)
+    title = try c.decodeIfPresent(String.self, forKey: .title)
+    content = try c.decode(String.self, forKey: .content)
+    tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+    recordKind = try c.decodeIfPresent(String.self, forKey: .recordKind)
+    tier = try c.decodeIfPresent(String.self, forKey: .tier)
+    evidenceRef = try c.decodeIfPresent(String.self, forKey: .evidenceRef)
+  }
+}
+
+public struct MemoryReviseRequest: Sendable, Codable {
+  public var id: UUID
+  public var revision: UUID?
+  public var collection: String?
+  public var title: String?
+  public var content: String?
+  public var namespace: String?
+  public var tags: [String]?
+  public var recordKind: String?
+  public var evidenceRef: String?
+  public var archive: Bool?
+
+  public init(
+    id: UUID,
+    revision: UUID? = nil,
+    collection: String? = nil,
+    title: String? = nil,
+    content: String? = nil,
+    namespace: String? = nil,
+    tags: [String]? = nil,
+    recordKind: String? = nil,
+    evidenceRef: String? = nil,
+    archive: Bool? = nil
+  ) {
+    self.id = id
+    self.revision = revision
+    self.collection = collection
+    self.title = title
+    self.content = content
+    self.namespace = namespace
+    self.tags = tags
+    self.recordKind = recordKind
+    self.evidenceRef = evidenceRef
+    self.archive = archive
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case id, revision, collection, title, content, namespace, tags, archive
+    case recordKind = "record_kind"
+    case evidenceRef = "evidence_ref"
+  }
+}
+
+public struct MemoryLinkRequest: Sendable, Codable {
+  public var id: UUID
+  public var collection: String?
+  public var subject: String?
+  public var predicate: String
+  public var object: String
+  public var targetID: String?
+  public var remove: Bool
+
+  public init(
+    id: UUID,
+    collection: String? = nil,
+    subject: String? = nil,
+    predicate: String,
+    object: String,
+    targetID: String? = nil,
+    remove: Bool = false
+  ) {
+    self.id = id
+    self.collection = collection
+    self.subject = subject
+    self.predicate = predicate
+    self.object = object
+    self.targetID = targetID
+    self.remove = remove
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case id, collection, subject, predicate, object, remove
+    case targetID = "target_id"
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(UUID.self, forKey: .id)
+    collection = try c.decodeIfPresent(String.self, forKey: .collection)
+    subject = try c.decodeIfPresent(String.self, forKey: .subject)
+    predicate = try c.decode(String.self, forKey: .predicate)
+    object = try c.decode(String.self, forKey: .object)
+    targetID = try c.decodeIfPresent(String.self, forKey: .targetID)
+    remove = try c.decodeIfPresent(Bool.self, forKey: .remove) ?? false
+  }
+}
+
+public struct MemoryGraphRequest: Sendable, Codable {
+  public var collections: [String]?
+  public var namespace: String?
+  public var query: String
+  public var focusID: UUID?
+  public var includeSharedTags: Bool
+  public var limit: Int
+
+  public init(
+    collections: [String]? = nil,
+    namespace: String? = nil,
+    query: String = "",
+    focusID: UUID? = nil,
+    includeSharedTags: Bool = false,
+    limit: Int = 80
+  ) {
+    self.collections = collections
+    self.namespace = namespace
+    self.query = query
+    self.focusID = focusID
+    self.includeSharedTags = includeSharedTags
+    self.limit = max(10, min(limit, 120))
+  }
+}
+
+public struct MemoryGraphNode: Sendable, Codable, Equatable {
+  public var id: String
+  public var kind: String  // "memory", "evidence", "entity"
+  public var label: String
+  public var namespace: String?
+  public var collection: String?
+  public var recordKind: String?
+  public var archived: Bool
+  public var tags: [String]
+  public var degree: Int
+
+  public init(
+    id: String,
+    kind: String,
+    label: String,
+    namespace: String? = nil,
+    collection: String? = nil,
+    recordKind: String? = nil,
+    archived: Bool = false,
+    tags: [String] = [],
+    degree: Int = 0
+  ) {
+    self.id = id
+    self.kind = kind
+    self.label = label
+    self.namespace = namespace
+    self.collection = collection
+    self.recordKind = recordKind
+    self.archived = archived
+    self.tags = tags
+    self.degree = degree
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case id, kind, label, namespace, collection, archived, tags, degree
+    case recordKind = "record_kind"
+  }
+}
+
+public struct MemoryGraphEdge: Sendable, Codable, Equatable {
+  public var from: String
+  public var to: String
+  public var kind: String  // "supersedes", "revision_of", "relation", "evidence", "shared_tag"
+  public var label: String
+
+  public init(from: String, to: String, kind: String, label: String) {
+    self.from = from
+    self.to = to
+    self.kind = kind
+    self.label = label
+  }
+}
+
+public struct MemoryGraph: Sendable, Codable {
+  public var nodes: [MemoryGraphNode]
+  public var edges: [MemoryGraphEdge]
+  public var totalMemories: Int
+
+  public init(nodes: [MemoryGraphNode], edges: [MemoryGraphEdge], totalMemories: Int) {
+    self.nodes = nodes
+    self.edges = edges
+    self.totalMemories = totalMemories
   }
 }
 
 /// Resolves memory for an already-authorized control-plane session.
 public protocol MemoryStoreProvider: Sendable {
+  var configuredCollections: [String] { get }
   func search(namespace: String?, query: String, archived: Bool) async throws -> [MemoryEntry]
   func revise(id: UUID, revision: UUID, content: String?, archive: Bool) async throws -> MemoryEntry
+  func query(_ filter: MemoryQuery) async throws -> MemorySearchPage
+  func facets(collections: [String]?) async throws -> MemoryFacets
+  func getItem(id: UUID, collection: String?, allowedCollections: [String]?) async throws -> MemoryDetail
+  func create(_ req: MemoryCreateRequest) async throws -> MemoryEntry
+  func reviseExtended(_ req: MemoryReviseRequest, allowedCollections: [String]?) async throws -> MemoryEntry
+  func link(_ req: MemoryLinkRequest, allowedCollections: [String]?) async throws -> MemoryEntry
+  func graph(_ req: MemoryGraphRequest) async throws -> MemoryGraph
+}
+
+public extension MemoryStoreProvider {
+  var configuredCollections: [String] { [] }
+  func query(_ filter: MemoryQuery) async throws -> MemorySearchPage {
+    let wantArchived: [Bool] = switch filter.state.lowercased() {
+    case "archived": [true]
+    case "all": [false, true]
+    default: [false]
+    }
+    var combined: [MemoryEntry] = []
+    for flag in wantArchived {
+      combined.append(contentsOf: try await search(
+        namespace: filter.namespace, query: filter.query, archived: flag
+      ))
+    }
+    let filtered = combined.filter { entry in
+      (filter.collections == nil || filter.collections?.isEmpty == true
+        || (entry.collection.map { filter.collections?.contains($0) == true } ?? true))
+        && (filter.tag == nil || filter.tag?.isEmpty == true || entry.tags.contains(filter.tag ?? ""))
+        && (filter.recordKind == nil || filter.recordKind?.isEmpty == true
+          || entry.recordKind == filter.recordKind)
+    }
+    let slice = Array(filtered.dropFirst(filter.offset).prefix(filter.limit))
+    return MemorySearchPage(
+      items: slice,
+      total: filtered.count,
+      hasMore: filter.offset + slice.count < filtered.count,
+      collections: Array(Set(filtered.compactMap(\.collection))).sorted()
+    )
+  }
+
+  func facets(collections: [String]?) async throws -> MemoryFacets {
+    let page = try await query(MemoryQuery(
+      collections: collections, state: "all", limit: 250, offset: 0
+    ))
+    var nsCounts: [String: Int] = [:]
+    var tagCounts: [String: Int] = [:]
+    var kindCounts: [String: Int] = [:]
+    var stateCounts: [String: Int] = [:]
+    var colCounts: [String: Int] = [:]
+    for entry in page.items {
+      nsCounts[entry.namespace, default: 0] += 1
+      stateCounts[entry.archived ? "archived" : "active", default: 0] += 1
+      if let col = entry.collection { colCounts[col, default: 0] += 1 }
+      if let rk = entry.recordKind, !rk.isEmpty { kindCounts[rk, default: 0] += 1 }
+      for tag in entry.tags { tagCounts[tag, default: 0] += 1 }
+    }
+    func buckets(_ map: [String: Int], limit: Int = 80) -> [MemoryFacetBucket] {
+      map.map { MemoryFacetBucket(value: $0.key, count: $0.value) }
+        .sorted { $0.count != $1.count ? $0.count > $1.count : $0.value < $1.value }
+        .prefix(limit)
+        .map { $0 }
+    }
+    return MemoryFacets(
+      total: page.total,
+      collections: buckets(colCounts),
+      namespaces: buckets(nsCounts, limit: 120),
+      tags: buckets(tagCounts, limit: 60),
+      recordKinds: buckets(kindCounts),
+      states: buckets(stateCounts)
+    )
+  }
+
+  func getItem(
+    id: UUID, collection: String?, allowedCollections: [String]?
+  ) async throws -> MemoryDetail {
+    let page = try await query(MemoryQuery(
+      collections: allowedCollections, state: "all", limit: 250
+    ))
+    guard let entry = page.items.first(where: { $0.id == id }) else {
+      throw ArisooError.notFound("Memory entry not found.")
+    }
+    return MemoryDetail(entry: entry, neighbors: MemoryGraphBuilder.neighbors(for: entry, among: page.items))
+  }
+
+  func create(_ req: MemoryCreateRequest) async throws -> MemoryEntry {
+    throw ArisooError.executionFailed("Memory creation is not supported by this provider.")
+  }
+
+  func reviseExtended(
+    _ req: MemoryReviseRequest, allowedCollections: [String]?
+  ) async throws -> MemoryEntry {
+    guard let rev = req.revision else {
+      throw ArisooError.invalidData("Memory revision UUID is required.")
+    }
+    return try await revise(
+      id: req.id, revision: rev, content: req.content, archive: req.archive ?? false
+    )
+  }
+
+  func link(
+    _ req: MemoryLinkRequest, allowedCollections: [String]?
+  ) async throws -> MemoryEntry {
+    throw ArisooError.executionFailed("Memory linking is not supported by this provider.")
+  }
+
+  func graph(_ req: MemoryGraphRequest) async throws -> MemoryGraph {
+    let page = try await query(MemoryQuery(
+      collections: req.collections, namespace: req.namespace,
+      state: "all", query: req.query, limit: req.limit
+    ))
+    return MemoryGraphBuilder.build(
+      entries: page.items,
+      focusID: req.focusID,
+      includeSharedTags: req.includeSharedTags,
+      limit: req.limit
+    )
+  }
+}
+
+/// Deterministic bounded graph builder shared by `FileMemoryStore` and `QdrantMemoryStore`.
+public enum MemoryGraphBuilder {
+  public static func build(
+    entries: [MemoryEntry],
+    focusID: UUID? = nil,
+    includeSharedTags: Bool = false,
+    limit: Int = 80
+  ) -> MemoryGraph {
+    let capped = Array(entries.prefix(max(10, min(limit, 120))))
+    var nodes: [String: MemoryGraphNode] = [:]
+    var edges: [MemoryGraphEdge] = []
+    var seenEdges = Set<String>()
+    var byID: [String: String] = [:]
+    var byNodeID: [String: String] = [:]
+    for entry in capped {
+      let key = entry.id.uuidString
+      byID[key] = key
+      if let nid = entry.nodeID, !nid.isEmpty { byNodeID[nid] = key }
+      nodes[key] = MemoryGraphNode(
+        id: key,
+        kind: "memory",
+        label: entry.title,
+        namespace: entry.namespace,
+        collection: entry.collection,
+        recordKind: entry.recordKind,
+        archived: entry.archived,
+        tags: entry.tags
+      )
+    }
+
+    func addEdge(from: String, to: String, kind: String, label: String) {
+      guard from != to else { return }
+      let sig = "\(from)|\(to)|\(kind)|\(label)"
+      guard seenEdges.insert(sig).inserted else { return }
+      edges.append(MemoryGraphEdge(from: from, to: to, kind: kind, label: label))
+    }
+
+    var extraCount = 0
+    let maxExtras = 36
+    for entry in capped {
+      let from = entry.id.uuidString
+      if let sup = entry.supersedesID, !sup.isEmpty {
+        let target = byNodeID[sup] ?? byID[sup]
+        if let target {
+          addEdge(from: from, to: target, kind: "supersedes", label: "supersedes")
+        }
+      }
+      if let ev = entry.evidenceRef, !ev.isEmpty {
+        let evKey = "ev:" + ev
+        if nodes[evKey] == nil, extraCount < maxExtras {
+          extraCount += 1
+          nodes[evKey] = MemoryGraphNode(id: evKey, kind: "evidence", label: ev)
+        }
+        if nodes[evKey] != nil {
+          addEdge(from: from, to: evKey, kind: "evidence", label: "evidence")
+        }
+      }
+      for rel in entry.relations {
+        let resolvedTarget = rel.targetID.flatMap { byNodeID[$0] ?? byID[$0] }
+        if let target = resolvedTarget {
+          addEdge(from: from, to: target, kind: "relation", label: rel.predicate)
+        } else if !rel.object.isEmpty {
+          let label = String(rel.object.prefix(42))
+          let entKey = "ent:" + label.lowercased()
+          if nodes[entKey] == nil, extraCount < maxExtras {
+            extraCount += 1
+            nodes[entKey] = MemoryGraphNode(id: entKey, kind: "entity", label: label)
+          }
+          if nodes[entKey] != nil {
+            addEdge(from: from, to: entKey, kind: "relation", label: rel.predicate)
+          }
+        }
+      }
+    }
+
+    if includeSharedTags {
+      var byTag: [String: [String]] = [:]
+      for entry in capped {
+        for tag in entry.tags where !tag.isEmpty {
+          byTag[tag, default: []].append(entry.id.uuidString)
+        }
+      }
+      var tagEdges = 0
+      for (tag, ids) in byTag.sorted(by: { $0.value.count < $1.value.count }) {
+        guard ids.count >= 2, ids.count <= 8 else { continue }
+        for i in 0..<(ids.count - 1) {
+          addEdge(from: ids[i], to: ids[i + 1], kind: "shared_tag", label: "#" + tag)
+          tagEdges += 1
+          if tagEdges >= 48 { break }
+        }
+        if tagEdges >= 48 { break }
+      }
+    }
+
+    if let focusID {
+      let fKey = focusID.uuidString
+      var keep = Set<String>([fKey])
+      for edge in edges where edge.from == fKey || edge.to == fKey {
+        keep.insert(edge.from)
+        keep.insert(edge.to)
+      }
+      edges = edges.filter { keep.contains($0.from) && keep.contains($0.to) }
+      nodes = nodes.filter { keep.contains($0.key) }
+    }
+
+    var deg: [String: Int] = [:]
+    for edge in edges {
+      deg[edge.from, default: 0] += 1
+      deg[edge.to, default: 0] += 1
+    }
+    let finalNodes = nodes.values.map { n -> MemoryGraphNode in
+      var copy = n
+      copy.degree = deg[n.id, default: 0]
+      return copy
+    }.sorted { $0.degree != $1.degree ? $0.degree > $1.degree : $0.id < $1.id }
+
+    return MemoryGraph(nodes: finalNodes, edges: edges, totalMemories: capped.count)
+  }
+
+  public static func neighbors(
+    for entry: MemoryEntry, among all: [MemoryEntry]
+  ) -> [MemoryNeighborSummary] {
+    var out: [MemoryNeighborSummary] = []
+    let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.id.uuidString, $0) })
+    let byNode = Dictionary(
+      all.compactMap { e in e.nodeID.map { ($0, e) } },
+      uniquingKeysWith: { first, _ in first }
+    )
+    if let ev = entry.evidenceRef, !ev.isEmpty {
+      out.append(MemoryNeighborSummary(
+        id: ev, kind: "evidence", label: ev, relation: "evidence", direction: "out"
+      ))
+    }
+    if let sup = entry.supersedesID, !sup.isEmpty {
+      let t = byNode[sup] ?? byID[sup]
+      out.append(MemoryNeighborSummary(
+        id: t?.id.uuidString ?? sup, kind: "memory",
+        label: t?.title ?? sup, relation: "supersedes", direction: "out"
+      ))
+    }
+    for rel in entry.relations {
+      let t = rel.targetID.flatMap { byNode[$0] ?? byID[$0] }
+      out.append(MemoryNeighborSummary(
+        id: t?.id.uuidString ?? rel.object,
+        kind: t == nil ? "entity" : "memory",
+        label: t?.title ?? rel.object,
+        relation: rel.predicate,
+        direction: "out"
+      ))
+    }
+    return out
+  }
 }
 
 /// Uses a project-local JSON store with atomic revision and cross-process writer exclusion.
@@ -43,25 +745,161 @@ public actor FileMemoryStore: MemoryStoreProvider {
 
   public init(file: URL) { self.file = file }
 
-  public func search(namespace: String?, query: String, archived: Bool) throws -> [MemoryEntry] {
-    guard query.utf8.count <= 1024, namespace?.utf8.count ?? 0 <= 256 else {
+  public func search(namespace: String?, query: String, archived: Bool) async throws -> [MemoryEntry] {
+    let page = try await self.query(MemoryQuery(
+      namespace: namespace,
+      state: archived ? "archived" : "active",
+      query: query,
+      sort: "namespace",
+      limit: 250,
+      offset: 0
+    ))
+    return page.items
+  }
+
+  public func query(_ filter: MemoryQuery) async throws -> MemorySearchPage {
+    guard filter.query.utf8.count <= 1024, filter.namespace?.utf8.count ?? 0 <= 256 else {
       throw ArisooError.invalidData("Memory search limit exceeded.")
     }
-    return Array(try entries().lazy.filter {
-      $0.archived == archived
-        && (namespace == nil || $0.namespace == namespace || $0.namespace.hasPrefix((namespace ?? "") + "/"))
-        && (query.isEmpty || [$0.title, $0.content, $0.namespace].contains {
-          $0.localizedCaseInsensitiveContains(query)
-        })
-    }.prefix(250))
+    let want = filter.state.lowercased()
+    var matched = try entries().filter { entry in
+      let stateOK = want == "all" || (want == "archived" ? entry.archived : !entry.archived)
+      let nsOK = filter.namespace == nil || filter.namespace?.isEmpty == true
+        || entry.namespace == filter.namespace
+        || entry.namespace.hasPrefix((filter.namespace ?? "") + "/")
+      let tagOK = filter.tag == nil || filter.tag?.isEmpty == true
+        || entry.tags.contains(filter.tag ?? "")
+      let kindOK = filter.recordKind == nil || filter.recordKind?.isEmpty == true
+        || entry.recordKind == filter.recordKind
+      let colOK = filter.collections == nil || filter.collections?.isEmpty == true
+        || (entry.collection.map { filter.collections?.contains($0) == true } ?? true)
+      let qOK = filter.query.isEmpty
+        || ([entry.title, entry.content, entry.namespace] + entry.tags).contains {
+          $0.localizedCaseInsensitiveContains(filter.query)
+        }
+      return stateOK && nsOK && tagOK && kindOK && colOK && qOK
+    }
+    switch filter.sort {
+    case "used":
+      matched.sort { ($0.accessCount ?? 0, $0.title) > ($1.accessCount ?? 0, $1.title) }
+    case "namespace":
+      matched.sort { ($0.namespace, $0.title) < ($1.namespace, $1.title) }
+    default:
+      matched.sort { ($0.createdAt ?? "", $0.title) > ($1.createdAt ?? "", $1.title) }
+    }
+    let slice = Array(matched.dropFirst(filter.offset).prefix(filter.limit))
+    return MemorySearchPage(
+      items: slice,
+      total: matched.count,
+      hasMore: filter.offset + slice.count < matched.count,
+      collections: Array(Set(matched.compactMap(\.collection))).sorted()
+    )
+  }
+
+  public func create(_ req: MemoryCreateRequest) async throws -> MemoryEntry {
+    let content = req.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    let ns = req.namespace.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !content.isEmpty, content.utf8.count <= 16_384, !ns.isEmpty, ns.utf8.count <= 256 else {
+      throw ArisooError.invalidData("Memory namespace and content are required.")
+    }
+    return try withLock {
+      var list = try entries()
+      let derivedTitle = (req.title?.trimmingCharacters(in: .whitespacesAndNewlines))
+        .flatMap { $0.isEmpty ? nil : $0 }
+        ?? String(content.split(whereSeparator: \.isNewline).first?.prefix(88) ?? Substring(ns))
+      let entry = MemoryEntry(
+        namespace: ns,
+        title: derivedTitle,
+        content: content,
+        evidenceRef: req.evidenceRef,
+        collection: req.collection ?? "local",
+        tags: req.tags,
+        recordKind: req.recordKind ?? "record",
+        tier: req.tier ?? "long_term",
+        createdAt: Date.now.ISO8601Format(),
+        accessCount: 0
+      )
+      list.append(entry)
+      try persist(list)
+      return entry
+    }
   }
 
   public func revise(
     id: UUID, revision: UUID, content: String?, archive: Bool
-  ) throws -> MemoryEntry {
-    guard archive || content?.isEmpty == false, content?.utf8.count ?? 0 <= 16_384 else {
-      throw ArisooError.invalidData("Memory revision is empty or too large.")
+  ) async throws -> MemoryEntry {
+    try await reviseExtended(
+      MemoryReviseRequest(id: id, revision: revision, content: content, archive: archive),
+      allowedCollections: nil
+    )
+  }
+
+  public func reviseExtended(
+    _ req: MemoryReviseRequest, allowedCollections: [String]?
+  ) async throws -> MemoryEntry {
+    if let content = req.content {
+      guard content.utf8.count <= 16_384 else {
+        throw ArisooError.invalidData("Memory revision is too large.")
+      }
+      if req.archive == false, content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        throw ArisooError.invalidData("Memory revision cannot be empty.")
+      }
     }
+    return try withLock {
+      var list = try entries()
+      guard let index = list.firstIndex(where: { $0.id == req.id }) else {
+        throw ArisooError.notFound("Memory entry not found.")
+      }
+      if let rev = req.revision, list[index].revision != rev {
+        throw ArisooError.invalidData("Memory entry changed. Reload and retry.")
+      }
+      if let title = req.title { list[index].title = title }
+      if let content = req.content { list[index].content = content }
+      if let ns = req.namespace, !ns.isEmpty { list[index].namespace = ns }
+      if let tags = req.tags { list[index].tags = tags }
+      if let rk = req.recordKind { list[index].recordKind = rk }
+      if let ev = req.evidenceRef { list[index].evidenceRef = ev.isEmpty ? nil : ev }
+      if let archive = req.archive { list[index].archived = archive }
+      list[index].revision = UUID()
+      try persist(list)
+      return list[index]
+    }
+  }
+
+  public func link(
+    _ req: MemoryLinkRequest, allowedCollections: [String]?
+  ) async throws -> MemoryEntry {
+    return try withLock {
+      var list = try entries()
+      guard let index = list.firstIndex(where: { $0.id == req.id }) else {
+        throw ArisooError.notFound("Memory entry not found.")
+      }
+      let rel = MemoryRelation(
+        subject: req.subject ?? list[index].title,
+        predicate: req.predicate,
+        object: req.object,
+        targetID: req.targetID
+      )
+      if req.remove {
+        list[index].relations.removeAll {
+          $0.predicate == rel.predicate && $0.object == rel.object
+        }
+        if req.predicate == "supersedes", list[index].supersedesID == (req.targetID ?? req.object) {
+          list[index].supersedesID = nil
+        }
+      } else {
+        if !list[index].relations.contains(rel) { list[index].relations.append(rel) }
+        if req.predicate == "supersedes" {
+          list[index].supersedesID = req.targetID ?? req.object
+        }
+      }
+      list[index].revision = UUID()
+      try persist(list)
+      return list[index]
+    }
+  }
+
+  private func withLock<T>(_ body: () throws -> T) throws -> T {
     let lock = open(file.appendingPathExtension("lock").path,
       O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
     guard lock >= 0 else { throw ArisooError.executionFailed("Memory revision lock is unavailable.") }
@@ -69,17 +907,13 @@ public actor FileMemoryStore: MemoryStoreProvider {
     guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
       throw ArisooError.executionFailed("Memory is being revised. Reload and retry.")
     }
-    var entries = try entries()
-    guard let index = entries.firstIndex(where: { $0.id == id && !$0.archived }),
-      entries[index].revision == revision
-    else { throw ArisooError.invalidData("Memory entry changed. Reload and retry.") }
-    if let content { entries[index].content = content }
-    entries[index].archived = archive
-    entries[index].revision = UUID()
-    let data = try JSONEncoder().encode(entries)
+    return try body()
+  }
+
+  private func persist(_ list: [MemoryEntry]) throws {
+    let data = try JSONEncoder().encode(list)
     guard data.count <= 8 * 1024 * 1024 else { throw ArisooError.invalidData("Memory store is full.") }
     try AtomicFile.write(data, to: file)
-    return entries[index]
   }
 
   private func entries() throws -> [MemoryEntry] {

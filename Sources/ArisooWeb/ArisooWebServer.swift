@@ -1,5 +1,6 @@
 import ArisooCore
 import ArisooSQL
+import CryptoKit
 import Darwin
 import Dispatch
 import Foundation
@@ -218,6 +219,7 @@ public final class ArisooWebServer: Sendable {
 private struct HTTPRequest {
   let method: String
   let target: String
+  let headers: [String: String]
   let body: Data
 
   static func read(from descriptor: Int32, allowedHosts: [String]) throws -> HTTPRequest {
@@ -306,7 +308,8 @@ private struct HTTPRequest {
     let bodyEnd = headerEnd.upperBound + length
     while bytes.count < bodyEnd { try receive(upTo: bodyEnd - bytes.count) }
     return HTTPRequest(
-      method: method, target: String(requestLine[1]), body: bytes[headerEnd.upperBound..<bodyEnd]
+      method: method, target: String(requestLine[1]), headers: headers,
+      body: bytes[headerEnd.upperBound..<bodyEnd]
     )
   }
 
@@ -376,18 +379,152 @@ private struct HTTPRequest {
         guard let memory = backend.memoryStore else {
           throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
         }
+        let access = await memoryAccess(using: backend, store: memory)
         let namespace = queryItems.first { $0.name == "namespace" }?.value
+        let tag = queryItems.first { $0.name == "tag" }?.value
+        let recordKind = queryItems.first { $0.name == "record_kind" }?.value
         let query = queryItems.first { $0.name == "q" }?.value ?? ""
-        let archived = queryItems.first { $0.name == "archived" }?.value == "true"
-        return try await .json(JSONValue.from(
-          memory.search(namespace: namespace, query: query, archived: archived)))
+        let archivedFlag = queryItems.first { $0.name == "archived" }?.value
+        let state = queryItems.first { $0.name == "state" }?.value
+          ?? (archivedFlag == "true" ? "archived" : "active")
+        let sort = queryItems.first { $0.name == "sort" }?.value ?? "recent"
+        let limit = queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 50
+        let offset = queryItems.first { $0.name == "offset" }?.value.flatMap(Self.decimal) ?? 0
+        let requestedCols = queryItems.first { $0.name == "collection" }?.value
+          .flatMap { $0.isEmpty ? nil : [$0] }
+        if let requestedCols, requestedCols.contains(where: access.locked.contains) {
+          throw HTTPFailure(403, "Private memory collection is locked. Unlock to view.")
+        }
+        let scopedCols = access.intersect(requestedCols)
+        if let legacy = queryItems.first(where: { $0.name == "legacy" })?.value, legacy == "1" {
+          let page = try await memory.query(MemoryQuery(
+            collections: scopedCols, namespace: namespace, tag: tag, recordKind: recordKind,
+            state: state, query: query, sort: sort, limit: max(1, min(limit, 250)), offset: offset
+          ))
+          return try .json(page.items)
+        }
+        if let requestedCols, !requestedCols.isEmpty, scopedCols?.isEmpty == true {
+          throw HTTPFailure(403, "Private memory collection is locked. Unlock to view.")
+        }
+        let page = try await memory.query(MemoryQuery(
+          collections: scopedCols, namespace: namespace, tag: tag, recordKind: recordKind,
+          state: state, query: query, sort: sort, limit: max(1, min(limit, 250)), offset: offset
+        ))
+        return try .json(MemoryPageEnvelope(
+          items: page.items,
+          total: page.total,
+          hasMore: page.hasMore,
+          collections: access.allowed ?? page.collections,
+          unlocked: access.unlocked,
+          lockedCollections: access.locked
+        ))
+      case "/api/memory/facets":
+        try require("GET")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        let access = await memoryAccess(using: backend, store: memory)
+        let requestedCols = queryItems.first { $0.name == "collection" }?.value
+          .flatMap { $0.isEmpty ? nil : [$0] }
+        let scopedCols = access.intersect(requestedCols)
+        let facets = try await memory.facets(collections: scopedCols)
+        return try .json(MemoryFacetsEnvelope(
+          facets: facets,
+          unlocked: access.unlocked,
+          lockedCollections: access.locked
+        ))
+      case "/api/memory/item":
+        try require("GET")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        guard let idStr = queryItems.first(where: { $0.name == "id" })?.value,
+          let id = UUID(uuidString: idStr)
+        else { throw HTTPFailure.badRequest("Expected valid memory id UUID.") }
+        let access = await memoryAccess(using: backend, store: memory)
+        let col = queryItems.first { $0.name == "collection" }?.value
+        if let col, access.locked.contains(col) {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        return try await .json(memory.getItem(id: id, collection: col, allowedCollections: access.allowed))
+      case "/api/memory/graph":
+        try require("GET")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        let access = await memoryAccess(using: backend, store: memory)
+        let requestedCols = queryItems.first { $0.name == "collection" }?.value
+          .flatMap { $0.isEmpty ? nil : [$0] }
+        if let requestedCols, requestedCols.contains(where: access.locked.contains) {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        let scopedCols = access.intersect(requestedCols)
+        if let requestedCols, !requestedCols.isEmpty, scopedCols?.isEmpty == true {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        let ns = queryItems.first { $0.name == "namespace" }?.value
+        let q = queryItems.first { $0.name == "q" }?.value ?? ""
+        let focus = queryItems.first { $0.name == "focus" }?.value.flatMap(UUID.init(uuidString:))
+        let sharedTags = queryItems.first { $0.name == "shared_tags" }?.value == "1"
+        let limit = queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 80
+        return try await .json(memory.graph(MemoryGraphRequest(
+          collections: scopedCols, namespace: ns, query: q, focusID: focus,
+          includeSharedTags: sharedTags, limit: limit
+        )))
+      case "/api/memory/store":
+        try require("POST")
+        guard let memory = backend.memoryStore,
+          let req = try? JSONDecoder().decode(MemoryCreateRequest.self, from: body)
+        else { throw HTTPFailure.badRequest("Invalid memory store payload.") }
+        let access = await memoryAccess(using: backend, store: memory)
+        if let col = req.collection, access.locked.contains(col) {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        var adjusted = req
+        if adjusted.collection == nil, let first = access.allowed?.first {
+          adjusted.collection = first
+        }
+        return try await .json(memory.create(adjusted))
       case "/api/memory/revise":
         try require("POST")
         guard let memory = backend.memoryStore,
-          let update = try? JSONDecoder().decode(MemoryUpdate.self, from: body)
+          let update = try? JSONDecoder().decode(MemoryReviseRequest.self, from: body)
         else { throw HTTPFailure.badRequest("Invalid memory revision.") }
-        return try await .json(JSONValue.from(memory.revise(
-          id: update.id, revision: update.revision, content: update.content, archive: update.archive)))
+        let access = await memoryAccess(using: backend, store: memory)
+        if let col = update.collection, access.locked.contains(col) {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        return try await .json(memory.reviseExtended(update, allowedCollections: access.allowed))
+      case "/api/memory/link":
+        try require("POST")
+        guard let memory = backend.memoryStore,
+          let req = try? JSONDecoder().decode(MemoryLinkRequest.self, from: body)
+        else { throw HTTPFailure.badRequest("Invalid memory link payload.") }
+        let access = await memoryAccess(using: backend, store: memory)
+        if let col = req.collection, access.locked.contains(col) {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        return try await .json(memory.link(req, allowedCollections: access.allowed))
+      case "/api/memory/unlock":
+        try require("POST")
+        guard let req = try? JSONDecoder().decode(MemoryUnlockRequest.self, from: body),
+          !req.token.isEmpty
+        else { throw HTTPFailure.badRequest("Unlock token is required.") }
+        guard await backend.verifyMemoryUnlockToken(req.token),
+          let key = await backend.memorySessionSigningKey()
+        else { throw HTTPFailure(403, "Invalid unlock token.") }
+        let exp = Int(Date().timeIntervalSince1970) + 86_400
+        let cookieVal = Self.signSessionCookie(exp: exp, key: key)
+        let secureFlag = headers["x-forwarded-proto"]?.lowercased() == "https" ? "; Secure" : ""
+        let setCookie = "arisoo_mem_session=\(cookieVal); HttpOnly; SameSite=Strict; Path=/api/memory; Max-Age=86400\(secureFlag)"
+        var resp = try HTTPResponse.json(JSONValue.object(["unlocked": .bool(true)]))
+        resp.setCookie = setCookie
+        return resp
+      case "/api/memory/lock":
+        try require("POST")
+        var resp = try HTTPResponse.json(JSONValue.object(["unlocked": .bool(false)]))
+        resp.setCookie = "arisoo_mem_session=; HttpOnly; SameSite=Strict; Path=/api/memory; Max-Age=0"
+        return resp
       case "/api/sources":
         try require("GET")
         return try await .json(backend.listSources().map { source in
@@ -614,6 +751,73 @@ private struct HTTPRequest {
     }
   }
 
+  private struct MemoryAccess {
+    let unlocked: Bool
+    let allowed: [String]?
+    let locked: [String]
+
+    func intersect(_ requested: [String]?) -> [String]? {
+      let req = requested?.filter { !locked.contains($0) }
+      guard let allowed else { return req }
+      guard let req, !req.isEmpty else { return allowed }
+      return req.filter { allowed.contains($0) }
+    }
+  }
+
+  private func memoryAccess(
+    using backend: any ArisooWebBackend, store: any MemoryStoreProvider
+  ) async -> MemoryAccess {
+    let priv = backend.privateMemoryCollections
+    guard !priv.isEmpty else {
+      return MemoryAccess(unlocked: true, allowed: nil, locked: [])
+    }
+    let isProxied = headers["x-forwarded-for"] != nil
+    if !isProxied {
+      return MemoryAccess(unlocked: true, allowed: nil, locked: [])
+    }
+    if let cookie = cookieValue(named: "arisoo_mem_session"),
+      let key = await backend.memorySessionSigningKey(),
+      Self.verifySessionCookie(cookie, key: key)
+    {
+      return MemoryAccess(unlocked: true, allowed: nil, locked: [])
+    }
+    let all = store.configuredCollections
+    let allowed = all.isEmpty ? nil : all.filter { !priv.contains($0) }
+    return MemoryAccess(unlocked: false, allowed: allowed, locked: priv)
+  }
+
+  private func cookieValue(named name: String) -> String? {
+    guard let raw = headers["cookie"] else { return nil }
+    for part in raw.split(separator: ";") {
+      let kv = part.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
+      if kv.count == 2, kv[0] == name { return String(kv[1]) }
+    }
+    return nil
+  }
+
+  private static func signSessionCookie(exp: Int, key: Data) -> String {
+    let payload = String(exp)
+    let mac = HMAC<SHA256>.authenticationCode(
+      for: Data(payload.utf8), using: SymmetricKey(data: key)
+    )
+    let sig = Data(mac).map { String(format: "%02x", $0) }.joined()
+    return "\(payload).\(sig)"
+  }
+
+  private static func verifySessionCookie(_ cookie: String, key: Data) -> Bool {
+    let parts = cookie.split(separator: ".", maxSplits: 1)
+    guard parts.count == 2, let exp = Int(parts[0]),
+      exp > Int(Date().timeIntervalSince1970)
+    else { return false }
+    let expected = signSessionCookie(exp: exp, key: key)
+    let a = Array(cookie.utf8)
+    let b = Array(expected.utf8)
+    guard a.count == b.count else { return false }
+    var diff: UInt8 = 0
+    for i in 0..<a.count { diff |= a[i] ^ b[i] }
+    return diff == 0
+  }
+
   private func require(_ allowed: String...) throws {
     guard allowed.contains(method) else {
       throw HTTPFailure(405, "Method not allowed.", allow: allowed.joined(separator: ", "))
@@ -621,21 +825,43 @@ private struct HTTPRequest {
   }
 
   private static let faviconSVG = #"""
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Arisoo logo">
-      <rect x="2" y="2" width="44" height="44" rx="12" fill="#7c5cff"/>
-      <rect x="2.75" y="2.75" width="42.5" height="42.5" rx="11.25" fill="none" stroke="rgba(255,255,255,0.28)" stroke-width="1"/>
-      <path d="M25.5 11.5c1.8-2.6 4.7-3.6 7-3-.2 2.8-1.9 5.2-4.8 5.6-1 .1-1.9-.1-2.2-.6z" fill="#d9f99d"/>
-      <path d="M24 16.5c-2.6-2.1-6.5-1.7-8.7.9-2.8 3.2-2.7 10.6.8 15.8 2.1 3.1 4.2 5.4 6.5 4.8.9-.2 1.9-.2 2.8 0 2.3.6 4.4-1.7 6.5-4.8 3.5-5.2 3.6-12.6.8-15.8-2.2-2.6-6.1-3-8.7-.9z" fill="rgba(255,255,255,0.96)"/>
-      <path d="M13 30c4-2.2 7.2 2.2 11 0s7-2.2 11 0" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
-    </svg>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Arisoo logo"><defs><linearGradient id="at" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#EAE6F6"/></linearGradient><linearGradient id="ag" x1="0.15" y1="0.05" x2="0.88" y2="0.95"><stop offset="0%" stop-color="#B9A6FF"/><stop offset="48%" stop-color="#7555EE"/><stop offset="100%" stop-color="#4829BC"/></linearGradient><linearGradient id="ar" x1="0" y1="0.8" x2="1" y2="0.2"><stop offset="0%" stop-color="#227CE6"/><stop offset="55%" stop-color="#54D3FF"/><stop offset="100%" stop-color="#1E8AE0"/></linearGradient><linearGradient id="al" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#B4FAD9"/><stop offset="52%" stop-color="#3BC88E"/><stop offset="100%" stop-color="#16835A"/></linearGradient></defs><rect x="2" y="2" width="44" height="44" rx="11" fill="url(#at)" stroke="#D6CFF0" stroke-width="1"/><path d="M24 16.2c-3.4-3-10.2-2.6-12.5 2.8-2.3 5.4-.7 13.4 3.7 18 2.4 2.6 5.2 3 7.3 2 1-.4 2-.4 3 0 2.1 1 4.9.6 7.3-2 4.4-4.6 6-12.6 3.7-18-2.3-5.4-9.1-5.8-12.5-2.8z" fill="url(#ag)"/><path d="M11 27.6L37 19.8c.5.7.2 2-1.2 2.6L12.8 29.2c-1.3.3-2.1-.6-1.8-1.6z" fill="#FAF8FF" opacity="0.96"/><path d="M15.4 18.6c.4-1.8 2.6-3.1 4.9-2.8-1.6.6-3.2 1.8-3.8 3.6z" fill="#FFFFFF" opacity="0.58"/><path d="M11.6 29.5c-.4 2.4 1.3 4.5 5 4 4-.5 6.4-5.4 10.9-7.1 3.3-1.3 6.7-1.4 8.3-2.8.6 1.5-.1 3.5-2 4.2-2.3.8-4.7 0-7.3 1.2-3.8 1.7-5.6 6.2-10.1 6.5-3.6.2-5.5-2.2-5.2-4.8z" fill="url(#ar)"/><path d="M24.6 13.6c-.4-3.4 1.4-6 4.4-7 .4 3.4-1.2 6.2-4.4 7z" fill="url(#al)"/></svg>
     """#
 }
 
-private struct MemoryUpdate: Decodable {
-  let id: UUID
-  let revision: UUID
-  let content: String?
-  let archive: Bool
+private struct MemoryUnlockRequest: Decodable {
+  let token: String
+}
+
+private struct MemoryPageEnvelope: Encodable {
+  let items: [MemoryEntry]
+  let total: Int
+  let hasMore: Bool
+  let collections: [String]
+  let unlocked: Bool
+  let lockedCollections: [String]
+}
+
+private struct MemoryFacetsEnvelope: Encodable {
+  let total: Int
+  let collections: [MemoryFacetBucket]
+  let namespaces: [MemoryFacetBucket]
+  let tags: [MemoryFacetBucket]
+  let record_kinds: [MemoryFacetBucket]
+  let states: [MemoryFacetBucket]
+  let unlocked: Bool
+  let lockedCollections: [String]
+
+  init(facets: MemoryFacets, unlocked: Bool, lockedCollections: [String]) {
+    self.total = facets.total
+    self.collections = facets.collections
+    self.namespaces = facets.namespaces
+    self.tags = facets.tags
+    self.record_kinds = facets.recordKinds
+    self.states = facets.states
+    self.unlocked = unlocked
+    self.lockedCollections = lockedCollections
+  }
 }
 
 private struct SQLRequest: Decodable {
@@ -764,6 +990,7 @@ private struct HTTPResponse {
   var contentType = "application/json; charset=utf-8"
   let body: Data
   var allow: String?
+  var setCookie: String?
 
   static func json(_ value: some Encodable) throws -> HTTPResponse {
     let encoder = JSONEncoder()
@@ -792,6 +1019,7 @@ private struct HTTPResponse {
     head += "Content-Type: \(contentType)\r\nContent-Length: \(body.count)\r\n"
     head += "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
     if let allow { head += "Allow: \(allow)\r\n" }
+    if let setCookie { head += "Set-Cookie: \(setCookie)\r\n" }
     if contentType.hasPrefix("text/html") {
       head += "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; "
       head += "style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "

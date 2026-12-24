@@ -957,7 +957,7 @@ enum EmbeddedUIStyles {
       font-size: 12.5px;
       color: var(--ink);
     }
-    .wb-comp button:hover { background: var(--accent-soft); color: var(--accent); }
+    .wb-comp button:hover, .wb-comp button.active { background: var(--accent-soft); color: var(--accent); }
 
     .wb-lower {
       flex: 1 1 auto;
@@ -1178,30 +1178,175 @@ enum EmbeddedUIStyles {
     .gantt-bar.running { background: var(--run-dot); }
 
     /* MEMORY */
+    .mem-search-wrap { position: relative; display: flex; align-items: center; }
+    .mem-search-wrap .side-search { width: 100%; padding-right: 26px; }
+    .mem-search-clear {
+      position: absolute;
+      right: 6px;
+      border: 0;
+      background: transparent;
+      color: var(--ink-3);
+      font-size: 13px;
+      padding: 2px 5px;
+      border-radius: 6px;
+    }
+    .mem-search-clear:hover { color: var(--ink); background: var(--glass-pill-bg); }
+    .mem-facet-lbl {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-3);
+      margin: 6px 2px 2px;
+    }
+    .mem-pills, .mem-tag-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      max-height: 92px;
+      overflow-y: auto;
+    }
+    .mem-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: 1px solid var(--line);
+      background: var(--surface-tint);
+      color: var(--ink-2);
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 11.5px;
+      font-weight: 500;
+    }
+    .mem-pill:hover { border-color: var(--line-strong); color: var(--ink); }
+    .mem-pill.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-line);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .mem-pill.lock { border-style: dashed; color: var(--warn); }
+    .mem-ns-scroll { max-height: 220px; min-height: 90px; overflow-y: auto; }
+    .mem-lock-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      border-radius: 12px;
+      background: var(--surface-tint);
+      border: 1px dashed var(--line-strong);
+      font-size: var(--text-sub);
+      color: var(--ink-2);
+    }
+    .mem-list-wrap {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
     .mem-cards {
       flex: 1 1 auto;
       min-height: 0;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
       overflow-y: auto;
       padding-right: 4px;
     }
     .mem-card {
-      padding: 16px 18px;
-      border-radius: 14px;
+      padding: 13px 15px;
+      border-radius: 13px;
       background: var(--surface-plain);
       border: 1px solid var(--line);
+      cursor: pointer;
+      transition: border-color 130ms var(--ease), background-color 130ms var(--ease);
     }
+    .mem-card:hover { border-color: var(--line-strong); }
+    .mem-card.sel { border-color: var(--accent); background: var(--accent-soft); }
     .mem-head {
       display: flex;
       align-items: baseline;
       justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 5px;
+      gap: 10px;
+      margin-bottom: 4px;
     }
-    .mem-title { font-size: 14px; font-weight: 620; color: var(--ink); }
-    .mem-body { margin: 0 0 10px; color: var(--ink-2); max-width: 72ch; white-space: pre-wrap; }
+    .mem-title { font-size: 13.5px; font-weight: 620; color: var(--ink); }
+    .mem-snippet {
+      margin: 0 0 8px;
+      color: var(--ink-2);
+      font-size: var(--text-sub);
+      line-height: 1.45;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .mem-meta-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--ink-3);
+    }
+    .mem-pager {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 2px 0;
+    }
+    .mem-edge-filters {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      z-index: 10;
+      display: flex;
+      gap: 2px;
+      padding: 3px;
+      border-radius: 999px;
+    }
+    .mem-graph-svg { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+    .mem-edge { fill: none; stroke: var(--conduit); stroke-width: 1.4; transition: opacity 150ms var(--ease), stroke 150ms var(--ease); }
+    .mem-edge.supersedes { stroke-dasharray: 4 3; stroke: var(--warn-dot); }
+    .mem-edge.evidence { stroke: var(--ok-dot); }
+    .mem-edge.shared_tag { stroke-dasharray: 2 3; opacity: 0.55; }
+    .mem-edge.hot { stroke: var(--conduit-hot); stroke-width: 2.1; opacity: 1; }
+    .mem-edge.dim { opacity: 0.2; }
+    .mem-node { cursor: pointer; transition: opacity 150ms var(--ease); }
+    .mem-node rect.m-box { fill: var(--glass-bg-strong); stroke: var(--line-strong); stroke-width: 1.1; }
+    .mem-node.kind-evidence rect.m-box { stroke: var(--ok-dot); }
+    .mem-node.kind-entity rect.m-box { stroke-dasharray: 3 2; }
+    .mem-node.selected rect.m-box { stroke: var(--accent); stroke-width: 2; fill: var(--accent-soft); }
+    .mem-node.dim { opacity: 0.38; }
+    .mem-md { font-size: 13px; line-height: 1.55; color: var(--ink); word-break: break-word; }
+    .mem-md h1, .mem-md h2, .mem-md h3, .mem-md h4 { margin: 10px 0 4px; font-weight: 650; }
+    .mem-md h1 { font-size: 16px; }
+    .mem-md h2 { font-size: 14.5px; }
+    .mem-md h3, .mem-md h4 { font-size: 13.5px; }
+    .mem-md p { margin: 0 0 8px; }
+    .mem-md ul, .mem-md ol { margin: 0 0 8px; padding-left: 18px; }
+    .mem-md li { margin: 2px 0; }
+    .mem-md blockquote { margin: 6px 0; padding: 4px 10px; border-left: 3px solid var(--accent-line); color: var(--ink-2); }
+    .mem-md code { font-family: var(--font-mono); font-size: 12px; background: var(--code-bg); padding: 1px 4px; border-radius: 5px; }
+    .mem-md pre { margin: 6px 0; padding: 9px 10px; background: var(--code-bg); border: 1px solid var(--line); border-radius: 9px; overflow-x: auto; font-family: var(--font-mono); font-size: 12px; }
+    .mem-md pre code { background: transparent; padding: 0; }
+    .mem-md a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+    .stat-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .stat-card {
+      padding: 12px 14px;
+      border-radius: 13px;
+      background: var(--surface-plain);
+      border: 1px solid var(--line);
+    }
+    .stat-val { font-size: 20px; font-weight: 660; color: var(--ink); font-variant-numeric: tabular-nums; }
+    .stat-lbl { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
     .mem-link {
       border: 0;
       background: transparent;

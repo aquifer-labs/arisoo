@@ -28,13 +28,7 @@ enum EmbeddedUI {
       <!-- Slim Discord-style Floating Liquid Glass Left Icon Rail -->
       <aside class="rail glass" aria-label="Primary navigation">
         <div class="rail-brand" title="Arisoo · %PROJECT_NAME%">
-          <svg viewBox="0 0 48 48" role="img" aria-label="Arisoo logo">
-            <rect x="2" y="2" width="44" height="44" rx="12" fill="#7c5cff"/>
-            <rect x="2.75" y="2.75" width="42.5" height="42.5" rx="11.25" fill="none" stroke="rgba(255,255,255,0.28)" stroke-width="1"/>
-            <path d="M25.5 11.5c1.8-2.6 4.7-3.6 7-3-.2 2.8-1.9 5.2-4.8 5.6-1 .1-1.9-.1-2.2-.6z" fill="#d9f99d"/>
-            <path d="M24 16.5c-2.6-2.1-6.5-1.7-8.7.9-2.8 3.2-2.7 10.6.8 15.8 2.1 3.1 4.2 5.4 6.5 4.8.9-.2 1.9-.2 2.8 0 2.3.6 4.4-1.7 6.5-4.8 3.5-5.2 3.6-12.6.8-15.8-2.2-2.6-6.1-3-8.7-.9z" fill="rgba(255,255,255,0.96)"/>
-            <path d="M13 30c4-2.2 7.2 2.2 11 0s7-2.2 11 0" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
-          </svg>
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Arisoo logo"><defs><linearGradient id="at" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#EAE6F6"/></linearGradient><linearGradient id="ag" x1="0.15" y1="0.05" x2="0.88" y2="0.95"><stop offset="0%" stop-color="#B9A6FF"/><stop offset="48%" stop-color="#7555EE"/><stop offset="100%" stop-color="#4829BC"/></linearGradient><linearGradient id="ar" x1="0" y1="0.8" x2="1" y2="0.2"><stop offset="0%" stop-color="#227CE6"/><stop offset="55%" stop-color="#54D3FF"/><stop offset="100%" stop-color="#1E8AE0"/></linearGradient><linearGradient id="al" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#B4FAD9"/><stop offset="52%" stop-color="#3BC88E"/><stop offset="100%" stop-color="#16835A"/></linearGradient></defs><rect x="2" y="2" width="44" height="44" rx="11" fill="url(#at)" stroke="#D6CFF0" stroke-width="1"/><path d="M24 16.2c-3.4-3-10.2-2.6-12.5 2.8-2.3 5.4-.7 13.4 3.7 18 2.4 2.6 5.2 3 7.3 2 1-.4 2-.4 3 0 2.1 1 4.9.6 7.3-2 4.4-4.6 6-12.6 3.7-18-2.3-5.4-9.1-5.8-12.5-2.8z" fill="url(#ag)"/><path d="M11 27.6L37 19.8c.5.7.2 2-1.2 2.6L12.8 29.2c-1.3.3-2.1-.6-1.8-1.6z" fill="#FAF8FF" opacity="0.96"/><path d="M15.4 18.6c.4-1.8 2.6-3.1 4.9-2.8-1.6.6-3.2 1.8-3.8 3.6z" fill="#FFFFFF" opacity="0.58"/><path d="M11.6 29.5c-.4 2.4 1.3 4.5 5 4 4-.5 6.4-5.4 10.9-7.1 3.3-1.3 6.7-1.4 8.3-2.8.6 1.5-.1 3.5-2 4.2-2.3.8-4.7 0-7.3 1.2-3.8 1.7-5.6 6.2-10.1 6.5-3.6.2-5.5-2.2-5.2-4.8z" fill="url(#ar)"/><path d="M24.6 13.6c-.4-3.4 1.4-6 4.4-7 .4 3.4-1.2 6.2-4.4 7z" fill="url(#al)"/></svg>
         </div>
 
         <nav class="rail-nav" role="tablist" aria-label="Spaces">
@@ -148,6 +142,7 @@ enum EmbeddedUI {
               </div>
               <div style="display:flex;align-items:center;gap:8px;">
                 <button type="button" class="btn capsule sm" id="asset-run-audits" hidden>Run Audits</button>
+                <button type="button" class="btn capsule sm" id="asset-propose-btn">+ Propose Model</button>
                 <button type="button" class="btn capsule sm" id="asset-plan-btn">Plan</button>
                 <button type="button" class="btn capsule sm" id="asset-cmd-btn"><span class="kbd" style="border:0;background:transparent;padding:0;">Cmd+K</span></button>
                 <button type="button" class="btn capsule prominent sm" id="asset-materialize">Materialize</button>
@@ -241,23 +236,72 @@ enum EmbeddedUI {
           <aside id="pipe-inspector" class="inspector-sheet glass" aria-label="Run inspector"></aside>
         </section>
 
-        <!-- 5. MEMORY -->
+        <!-- 5. MEMORY (Faceted Search + List & Interactive Relationship Graph + Markdown Reader) -->
         <section id="space-memory" class="space" role="tabpanel" aria-labelledby="tab-memory" hidden>
-          <aside class="side-sheet glass" aria-label="Memory namespaces">
-            <h2 class="side-title">Memory</h2>
-            <input type="search" id="mem-search" class="side-search" placeholder="Search context...">
-            <div class="side-list" id="mem-ns-list"></div>
+          <aside class="side-sheet glass" aria-label="Memory filters">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <h2 class="side-title">Memory</h2>
+              <button type="button" id="mem-clear-filters" class="btn ghost sm" hidden>Reset</button>
+            </div>
+            <div class="mem-search-wrap">
+              <input type="search" id="mem-search" class="side-search" placeholder="Search memories...">
+              <button type="button" id="mem-search-clear" class="mem-search-clear" aria-label="Clear search" hidden>x</button>
+            </div>
+            <div class="mem-facet-lbl">Collections</div>
+            <div class="mem-pills" id="mem-col-pills"></div>
+            <div class="mem-facet-lbl">Kind</div>
+            <div class="mem-pills" id="mem-kind-pills"></div>
+            <div class="mem-facet-lbl">Namespaces</div>
+            <div class="side-list mem-ns-scroll" id="mem-ns-list"></div>
+            <div class="mem-facet-lbl">Tags</div>
+            <div class="mem-tag-chips" id="mem-tag-chips"></div>
           </aside>
           <div class="assets-center">
             <div class="capsule-bar">
-              <div class="capsule-group glass" id="mem-filter" role="group" aria-label="Memory state">
-                <button type="button" class="cap-btn active" data-arch="false">Active</button>
-                <button type="button" class="cap-btn" data-arch="true">Archived</button>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div class="capsule-group glass" id="mem-view-mode" role="group" aria-label="Memory view">
+                  <button type="button" class="cap-btn active" data-view="list">List</button>
+                  <button type="button" class="cap-btn" data-view="graph">Graph</button>
+                </div>
+                <div class="capsule-group glass" id="mem-filter" role="group" aria-label="Memory state">
+                  <button type="button" class="cap-btn active" data-state="active">Active</button>
+                  <button type="button" class="cap-btn" data-state="archived">Archived</button>
+                  <button type="button" class="cap-btn" data-state="all">All</button>
+                </div>
+                <div id="mem-sort-lb"></div>
               </div>
-              <span id="mem-count" class="muted num" style="font-size:var(--text-sub);"></span>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span id="mem-count" class="muted num" style="font-size:var(--text-sub);"></span>
+                <button type="button" class="btn capsule prominent sm" id="mem-new-btn">+ New Memory</button>
+              </div>
             </div>
-            <div class="mem-cards" id="mem-list"></div>
+            <div id="mem-lock-bar" class="mem-lock-bar" hidden></div>
+            <div id="mem-list-wrap" class="mem-list-wrap">
+              <div class="mem-cards" id="mem-list"></div>
+              <div class="mem-pager" id="mem-pager" hidden>
+                <button type="button" class="btn capsule sm" id="mem-prev">Prev</button>
+                <span id="mem-page-info" class="muted num" style="font-size:var(--text-sub);"></span>
+                <button type="button" class="btn capsule sm" id="mem-next">Next</button>
+              </div>
+            </div>
+            <div id="mem-graph-wrap" class="graph-canvas" hidden>
+              <div class="mem-edge-filters glass" id="mem-edge-filters">
+                <button type="button" class="cap-btn active" data-edge="relation">Relations</button>
+                <button type="button" class="cap-btn active" data-edge="supersedes">Revisions</button>
+                <button type="button" class="cap-btn active" data-edge="evidence">Evidence</button>
+                <button type="button" class="cap-btn" data-edge="shared_tag">Shared Tags</button>
+              </div>
+              <div id="mem-graph-mount"></div>
+              <span id="mem-graph-note" class="graph-note"></span>
+              <div class="graph-hud glass">
+                <button type="button" class="cap-btn" id="mg-out" style="padding:0 10px;" aria-label="Zoom out">-</button>
+                <span id="mg-pct" class="num muted" style="min-width:40px;text-align:center;font-size:12.5px;">100%</span>
+                <button type="button" class="cap-btn" id="mg-in" style="padding:0 10px;" aria-label="Zoom in">+</button>
+                <button type="button" class="cap-btn" id="mg-fit" style="padding:0 10px;">Fit</button>
+              </div>
+            </div>
           </div>
+          <aside id="mem-inspector" class="inspector-sheet glass" aria-label="Memory reader"></aside>
         </section>
 
         <!-- 6. SETTINGS -->

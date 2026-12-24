@@ -5,7 +5,10 @@ import ArisooOrchestrator
 import ArisooPolyglot
 import ArisooSQL
 import ArisooWeb
+import CryptoKit
+import Darwin
 import Foundation
+import Security
 
 /// Live `ArisooMCPBackend` backed by `ArisooEngine`, `ArisooSQL`, and optional `Scheduler`.
 struct LiveMCPBackend: ArisooMCPBackend {
@@ -15,6 +18,7 @@ struct LiveMCPBackend: ArisooMCPBackend {
   let scheduler: Scheduler?
   let catalogAlias: String
   let stateDir: String
+  var allowSharedWrite: Bool = false
 
   func catalog(
     schema: String?, search: String?, includeColumns: Bool, includeFreshness: Bool
@@ -178,33 +182,122 @@ struct LiveMCPBackend: ArisooMCPBackend {
   func applyModel(name: String, sql: String, kind: String, doc: String?) async throws -> JSONValue {
     let (spec, models) = try modelUpdate(name: name, sql: sql, kind: kind, doc: doc)
     let audits = try loadAudits()
-    let proposal = try await ModelRunner.proposeModel(
-      model: spec,
-      audits: audits,
-      existingModels: models,
-      executor: executor,
-      catalogPrefix: catalogAlias
+    let rwEngine = try ArisooCLI.makeReadWriteEngine(
+      for: config, tenant: tenant, includeFederation: true
     )
-    guard proposal.auditResults.allSatisfy(\.passed) else {
-      throw ArisooError.executionFailed("Proposal failed audits; refusing to apply '\(name)'.")
-    }
+    let outcomes: [ModelRunOutcome]
+    do {
+      let proposal = try await ModelRunner.proposeModel(
+        model: spec,
+        audits: audits,
+        existingModels: models,
+        executor: rwEngine,
+        catalogPrefix: catalogAlias
+      )
+      guard proposal.auditResults.allSatisfy(\.passed) else {
+        throw ArisooError.executionFailed("Proposal failed audits; refusing to apply '\(name)'.")
+      }
 
-    let fileURL = URL(fileURLWithPath: spec.sourcePath)
-    try FileManager.default.createDirectory(
-      at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let outcomes = try await ModelRunner.apply(
-      models: models.filter { $0.name.lowercased() != name.lowercased() } + [spec],
-      audits: audits,
-      executor: executor,
-      catalogPrefix: catalogAlias,
-      onlyModels: [name]
-    )
-    let existingMode = try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.posixPermissions]
-      as? NSNumber
-    try AtomicFile.write(
-      Data(SQLModelParser.formatModelFile(spec).utf8), to: fileURL,
-      permissions: existingMode?.uint16Value ?? 0o644)
+      let fileURL = URL(fileURLWithPath: spec.sourcePath)
+      try FileManager.default.createDirectory(
+        at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      outcomes = try await ModelRunner.apply(
+        models: models.filter { $0.name.lowercased() != name.lowercased() } + [spec],
+        audits: audits,
+        executor: rwEngine,
+        catalogPrefix: catalogAlias,
+        onlyModels: [name]
+      )
+      let existingMode = try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.posixPermissions]
+        as? NSNumber
+      var formatted = SQLModelParser.formatModelFile(spec)
+      if case .tenant(let id) = spec.scope, !formatted.hasPrefix("-- @scope:") {
+        formatted = "-- @scope: tenant:\(id)\n" + formatted
+      }
+      try AtomicFile.write(
+        Data(formatted.utf8), to: fileURL,
+        permissions: existingMode?.uint16Value ?? 0o644)
+      await rwEngine.close()
+    } catch {
+      await rwEngine.close()
+      throw error
+    }
     return try JSONValue.from(outcomes)
+  }
+
+  func executeWrite(sql: String, dryRun: Bool, reason: String) async throws -> JSONValue {
+    let denied = config.tenants.values.filter { $0.catalogAlias != catalogAlias }.map(\.catalogAlias)
+    let validated = try SQLWriteGuard.validate(
+      sql,
+      deniedCatalogPrefixes: denied,
+      tenant: tenant,
+      tenantCatalogAlias: catalogAlias,
+      sharedCatalogAlias: config.lake.alias,
+      allowSharedWrite: allowSharedWrite
+    )
+    let digest = SHA256.hash(data: Data(sql.utf8)).map { String(format: "%02x", $0) }.joined()
+    try appendWriteAudit(
+      tenant: tenant.label,
+      reason: reason,
+      sqlSHA256: digest,
+      verb: validated.verb,
+      dryRun: dryRun
+    )
+    if !dryRun {
+      try await executor.execute(sql, timeoutSeconds: 60)
+    }
+    var result: [String: JSONValue] = [
+      "ok": .bool(true),
+      "dry_run": .bool(dryRun),
+      "verb": .string(validated.verb),
+      "sql_sha256": .string(digest),
+    ]
+    if let target = validated.target {
+      result["target"] = .string(target)
+    }
+    return .object(result)
+  }
+
+  private func appendWriteAudit(
+    tenant: String,
+    reason: String,
+    sqlSHA256: String,
+    verb: String,
+    dryRun: Bool
+  ) throws {
+    let dirURL = URL(fileURLWithPath: config.resolvedPath(stateDir), isDirectory: true)
+    try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+    let auditURL = dirURL.appendingPathComponent("mcp-write-audit.jsonl")
+    let entry: JSONValue = .object([
+      "timestamp": .string(ISO8601DateFormatter().string(from: .now)),
+      "tenant": .string(tenant),
+      "reason": .string(reason),
+      "sql_sha256": .string(sqlSHA256),
+      "verb": .string(verb),
+      "dry_run": .bool(dryRun),
+    ])
+    var line = try entry.encoded()
+    line.append(0x0A)
+    let fd = Darwin.open(auditURL.path, O_CREAT | O_APPEND | O_WRONLY | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else {
+      throw ArisooError.executionFailed("Failed to open MCP write audit log (errno=\(errno)).")
+    }
+    defer { Darwin.close(fd) }
+    _ = Darwin.fchmod(fd, 0o600)
+    try line.withUnsafeBytes { raw in
+      guard let base = raw.baseAddress else { return }
+      var offset = 0
+      while offset < raw.count {
+        let written = Darwin.write(fd, base + offset, raw.count - offset)
+        if written > 0 {
+          offset += written
+        } else if written < 0, errno == EINTR {
+          continue
+        } else {
+          throw ArisooError.executionFailed("Failed to write MCP write audit log (errno=\(errno)).")
+        }
+      }
+    }
   }
 
   private func modelUpdate(
@@ -232,7 +325,15 @@ struct LiveMCPBackend: ArisooMCPBackend {
       tenantCatalogAlias: catalogAlias, sharedCatalogAlias: config.lake.alias,
       sharedAllowedSchemas: config.tenants[tenant.label]?.sharedAllowedSchemas ?? [])
     let visibleModels = models.filter { $0.scope == tenant }
-    let url = parts.reduce(URL(fileURLWithPath: directory)) { $0.appending(path: String($1)) }
+    let baseURL: URL
+    if case .tenant(let id) = tenant {
+      baseURL = URL(fileURLWithPath: directory)
+        .appending(path: "tenants")
+        .appending(path: id)
+    } else {
+      baseURL = URL(fileURLWithPath: directory)
+    }
+    let url = parts.reduce(baseURL) { $0.appending(path: String($1)) }
       .appendingPathExtension("sql")
     if existing == nil, FileManager.default.fileExists(atPath: url.path) {
       throw ArisooError.invalidConfig("The target file already exists.")
@@ -293,26 +394,64 @@ struct LiveWebBackend: ArisooWebBackend {
   let scheduler: Scheduler?
 
   let memoryStore: (any MemoryStoreProvider)?
+  private let ephemeralMemorySigningKey: Data
 
   init(config: ArisooConfig, executor: any QueryExecutor, scheduler: Scheduler?) {
     self.config = config
     self.executor = executor
     self.scheduler = scheduler
-    // The local control plane owns the store. A remote UI requires an explicit scoped provider.
-    if config.webAllowNonLoopback {
-      memoryStore = nil
-    } else if let mem = config.memory, let url = URL(string: mem.qdrantURL), !mem.collections.isEmpty {
+    var keyBytes = [UInt8](repeating: 0, count: 32)
+    _ = SecRandomCopyBytes(kSecRandomDefault, keyBytes.count, &keyBytes)
+    self.ephemeralMemorySigningKey = Data(keyBytes)
+
+    // Attach memoryStore even on non-loopback configs; ArisooWebServer enforces
+    // loopback/cookie unlock gating for privateMemoryCollections.
+    if let mem = config.memory, let url = URL(string: mem.qdrantURL), !mem.collections.isEmpty {
       memoryStore = QdrantMemoryStore(
         baseURL: url,
         collections: mem.collections,
         apiKeyEnv: mem.apiKeyEnv,
-        apiKeyFile: mem.apiKeyFile
+        apiKeyFile: mem.apiKeyFile,
+        cliCommand: mem.cliCommand
       )
     } else {
       memoryStore = FileMemoryStore(file: URL(
         fileURLWithPath: config.resolvedPath(config.lake.stateDirectory)
       ).appending(path: "memory.json"))
     }
+  }
+
+  var privateMemoryCollections: [String] {
+    config.memory?.privateCollections ?? []
+  }
+
+  func verifyMemoryUnlockToken(_ token: String) async -> Bool {
+    guard !token.isEmpty, let secretName = config.memory?.unlockSecret, !secretName.isEmpty else {
+      return false
+    }
+    guard let expected = try? config.makeSecretProvider().secret(named: secretName),
+      !expected.isEmpty
+    else {
+      return false
+    }
+    let actualBytes = Array(token.utf8)
+    let expectedBytes = Array(expected.utf8)
+    guard actualBytes.count == expectedBytes.count else { return false }
+    return actualBytes.withUnsafeBytes { left in
+      expectedBytes.withUnsafeBytes { right in
+        timingsafe_bcmp(left.baseAddress, right.baseAddress, left.count) == 0
+      }
+    }
+  }
+
+  func memorySessionSigningKey() async -> Data? {
+    if let secretName = config.memory?.unlockSecret, !secretName.isEmpty,
+      let secret = try? config.makeSecretProvider().secret(named: secretName),
+      !secret.isEmpty
+    {
+      return Data(SHA256.hash(data: Data(("arisoo-memory-session:" + secret).utf8)))
+    }
+    return ephemeralMemorySigningKey
   }
 
   var projectName: String { config.projectName }

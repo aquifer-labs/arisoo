@@ -37,6 +37,7 @@ public protocol ArisooMCPBackend: Sendable {
   func sources() async throws -> [FederationSource]
   func proposeModel(name: String, sql: String, kind: String, doc: String?) async throws -> JSONValue
   func applyModel(name: String, sql: String, kind: String, doc: String?) async throws -> JSONValue
+  func executeWrite(sql: String, dryRun: Bool, reason: String) async throws -> JSONValue
   func triggerJob(jobID: String) async throws -> JobRunRecord
 }
 
@@ -45,6 +46,10 @@ public extension ArisooMCPBackend {
     -> JSONValue
   {
     throw ArisooError.executionFailed("Semantic operations are unavailable.")
+  }
+
+  func executeWrite(sql: String, dryRun: Bool, reason: String) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Write execution is unavailable.")
   }
 
   func catalog(
@@ -92,6 +97,7 @@ public struct ArisooMCPServer: Sendable {
   private let tenantCatalogAlias: String?
   private let sharedCatalogAlias: String
   private let sharedAllowedSchemas: [String]
+  private let allowSharedWrite: Bool
   private let skills: [MCPSkill]
   private let taskStore: MCPTaskStore
 
@@ -103,6 +109,7 @@ public struct ArisooMCPServer: Sendable {
     sharedCatalogAlias: String = "lake",
     sharedAllowedSchemas: [String] = [],
     compatLegacyTools: Bool = false,
+    allowSharedWrite: Bool = false,
     skills: [MCPSkill] = ArisooMCPServer.defaultSkills,
     taskStore: MCPTaskStore = MCPTaskStore()
   ) {
@@ -113,6 +120,7 @@ public struct ArisooMCPServer: Sendable {
     self.sharedCatalogAlias = sharedCatalogAlias
     self.sharedAllowedSchemas = sharedAllowedSchemas
     self.compatLegacyTools = compatLegacyTools
+    self.allowSharedWrite = allowSharedWrite
     self.skills = skills
     self.taskStore = taskStore
   }
@@ -363,6 +371,9 @@ public struct ArisooMCPServer: Sendable {
         return Self.rpcError(-32602, "Unknown tool.", id: id)
       }
       if mode == .readOnly, tool.requiresAuthor {
+        if tool == .executeWrite {
+          return Self.rpcError(-32602, "Tool requires author mode.", id: id)
+        }
         result = Self.content("Tool requires author mode.", isError: true)
       } else {
         do {
@@ -474,6 +485,19 @@ public struct ArisooMCPServer: Sendable {
         result = try await backend.applyModel(name: name, sql: sql, kind: kind ?? "", doc: doc)
       }
       return try result.jsonString()
+    case .executeWrite:
+      let sql = try args.requiredString("sql")
+      let dryRun = try args.value("dry_run", as: \.boolValue) ?? false
+      let reason = try args.requiredString("reason")
+      try SQLWriteGuard.validate(
+        sql,
+        deniedCatalogPrefixes: deniedCatalogPrefixes,
+        tenant: tenant,
+        tenantCatalogAlias: tenantCatalogAlias,
+        sharedCatalogAlias: sharedCatalogAlias,
+        allowSharedWrite: allowSharedWrite
+      )
+      return try await backend.executeWrite(sql: sql, dryRun: dryRun, reason: reason).jsonString()
     case .trigger:
       let record = try await backend.triggerJob(jobID: args.requiredString("job_id"))
       return try JSONValue.from(record).jsonString()
@@ -613,6 +637,7 @@ private enum Tool: String, CaseIterable {
   case ragSearch = "arisoo_rag_search"
   case proposeModel = "arisoo_propose_model"
   case applyModel = "arisoo_apply_model"
+  case executeWrite = "arisoo_execute_write"
   case trigger = "arisoo_trigger"
   case ingestUpsert = "arisoo_ingest_upsert"
 
@@ -620,7 +645,7 @@ private enum Tool: String, CaseIterable {
 
   var requiresAuthor: Bool {
     switch self {
-    case .proposeModel, .applyModel, .trigger, .ingestUpsert: true
+    case .proposeModel, .applyModel, .executeWrite, .trigger, .ingestUpsert: true
     default: false
     }
   }
@@ -699,6 +724,14 @@ private enum Tool: String, CaseIterable {
         "kind": Self.property("string", choices: ModelKind.allCases.map(\.rawValue)),
       ]
       required = ["name", "sql"]
+    case .executeWrite:
+      description = "Execute a single governed SQL write statement within authorized scope."
+      properties = [
+        "sql": string,
+        "dry_run": bool,
+        "reason": string,
+      ]
+      required = ["sql", "reason"]
     case .trigger:
       description = "Trigger a job."
       properties = ["job_id": string]

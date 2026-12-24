@@ -10,21 +10,32 @@ struct OuraSyncJob: ArisooJob {
   let makeEngineForScope: @Sendable (TenantScope, Bool) throws -> ArisooEngine
 
   func run(context: JobContext, secrets: any SecretProvider) async throws -> JobExecutionResult {
-    guard let id = context.tenant, let tenant = config.tenants[id] else { return result(documents: false, heartrate: false) }
+    guard let id = context.tenant, let tenant = config.tenants[id] else {
+      return result(documents: false, heartrate: false)
+    }
+    let tableFormat = context.params["table_format"]?.lowercased() ?? "versioned"
     let client = OuraClient()
     let tokens: OuraTokenManager
     let engine: ArisooEngine
     do {
       tokens = try makeOuraManager(config: config, tenant: id, client: client, secrets: secrets)
       engine = try makeEngineForScope(.tenant(id), false)
+    } catch let error as OuraError where error == .authenticationRequired {
+      return awaitingConsentResult(tenant: id)
     } catch {
-      return result(documents: false, heartrate: false)
+      return result(
+        documents: false,
+        heartrate: false,
+        errorDetail: error.localizedDescription
+      )
     }
 
     let alias = ArisooEngine.sqlIdentifier(tenant.catalogAlias)
-    let endpoints = ["daily_activity", "daily_readiness", "daily_sleep", "sleep", "workout",
+    let endpoints = [
+      "daily_activity", "daily_readiness", "daily_sleep", "sleep", "workout",
       "daily_stress", "daily_spo2", "daily_resilience", "daily_cardiovascular_age",
-      "vo2_max", "session", "enhanced_tag"]
+      "vo2_max", "session", "enhanced_tag",
+    ]
     let formatter = ISO8601DateFormatter()
     let end = Date.now
     let days = min(90, max(1, context.params["days"].flatMap(Int.init) ?? 7))
@@ -33,9 +44,11 @@ struct OuraSyncJob: ArisooJob {
     let endDate = context.params["end_date"] ?? String(formatter.string(from: end).prefix(10))
     var documents = true
     var heartrate = true
+    var awaitingConsent = false
+    var failureDetail: String?
 
     do {
-      let batch = OuraBatch()
+      let batch = OuraBatch(fallbackDay: startDate)
       for endpoint in endpoints {
         try await client.pages(
           endpoint: endpoint, parameters: ["start_date": startDate, "end_date": endDate],
@@ -45,14 +58,24 @@ struct OuraSyncJob: ArisooJob {
         }
       }
       try await tokens.withSyncLease {
-        try await Self.write(await batch.rows, alias: alias, engine: engine, heartrate: false)
+        if tableFormat == "legacy_day" {
+          try await Self.writeLegacyDay(
+            await batch.legacyRows, alias: alias, engine: engine, heartrate: false
+          )
+        } else {
+          try await Self.write(await batch.rows, alias: alias, engine: engine, heartrate: false)
+        }
       }
+    } catch let error as OuraError where error == .authenticationRequired {
+      documents = false
+      awaitingConsent = true
     } catch {
       documents = false
+      failureDetail = error.localizedDescription
     }
     do {
       try Task.checkCancellation()
-      let batch = OuraBatch()
+      let batch = OuraBatch(fallbackDay: startDate)
       try await client.pages(
         endpoint: "heartrate",
         parameters: [
@@ -64,21 +87,54 @@ struct OuraSyncJob: ArisooJob {
         try await batch.collect(values, endpoint: "heartrate")
       }
       try await tokens.withSyncLease {
-        try await Self.write(await batch.rows, alias: alias, engine: engine, heartrate: true)
+        if tableFormat == "legacy_day" {
+          try await Self.writeLegacyDay(
+            await batch.legacyRows, alias: alias, engine: engine, heartrate: true
+          )
+        } else {
+          try await Self.write(await batch.rows, alias: alias, engine: engine, heartrate: true)
+        }
       }
+    } catch let error as OuraError where error == .authenticationRequired {
+      heartrate = false
+      awaitingConsent = true
     } catch {
       heartrate = false
+      failureDetail = failureDetail ?? error.localizedDescription
     }
     await engine.close()
-    return result(documents: documents, heartrate: heartrate)
+    if awaitingConsent {
+      return awaitingConsentResult(tenant: id)
+    }
+    return result(
+      documents: documents,
+      heartrate: heartrate,
+      errorDetail: failureDetail
+    )
   }
 
-  private func result(documents: Bool, heartrate: Bool) -> JobExecutionResult {
+  private func awaitingConsentResult(tenant: String) -> JobExecutionResult {
+    JobExecutionResult(
+      ok: false,
+      exitCode: 1,
+      summary: "oura_sync awaiting_oauth_consent",
+      errorDetail: "awaiting_oauth_consent: run 'arisoo oura auth --tenant \(tenant)' to connect Oura.",
+      outputBytes: 0,
+      rowsProcessed: 0,
+      durationMs: 0
+    )
+  }
+
+  private func result(
+    documents: Bool,
+    heartrate: Bool,
+    errorDetail: String? = nil
+  ) -> JobExecutionResult {
     JobExecutionResult(
       ok: documents && heartrate, exitCode: documents && heartrate ? 0 : 1,
       summary: "oura_sync documents=\(documents ? "ok" : "failed") "
         + "heartrate=\(heartrate ? "ok" : "failed")",
-      errorDetail: documents && heartrate ? nil : "Oura sync did not finish.",
+      errorDetail: documents && heartrate ? nil : (errorDetail ?? "Oura sync did not finish."),
       outputBytes: 0, rowsProcessed: 0, durationMs: 0)
   }
 
@@ -117,11 +173,45 @@ struct OuraSyncJob: ArisooJob {
       ORDER BY i.position;
       """)
   }
+
+  static func writeLegacyDay(
+    _ rows: [[CellValue]], alias: String, engine: ArisooEngine, heartrate: Bool
+  ) async throws {
+    let table = alias + ".raw.oura__" + (heartrate ? "heartrate" : "documents")
+    let stage = "oura_legacy_stage"
+    try await engine.stageAndExecute(rows: rows, stage: stage, prepare: """
+      CREATE SCHEMA IF NOT EXISTS \(alias).raw;
+      CREATE TABLE IF NOT EXISTS \(table) (
+        endpoint VARCHAR NOT NULL, id VARCHAR, day VARCHAR,
+        payload VARCHAR NOT NULL, _loaded_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TEMP TABLE \(stage) (
+        endpoint VARCHAR, id VARCHAR, day VARCHAR, payload VARCHAR
+      );
+      """, write: """
+      INSERT INTO \(table) (endpoint, id, day, payload, _loaded_at)
+      SELECT s.endpoint, s.id, s.day, s.payload, current_timestamp
+      FROM \(stage) s
+      WHERE NOT EXISTS (
+        SELECT 1 FROM \(table) p
+        WHERE p.endpoint = s.endpoint
+          AND p.id IS NOT DISTINCT FROM s.id
+          AND p.day IS NOT DISTINCT FROM s.day
+          AND p.payload = s.payload
+      );
+      """)
+  }
 }
 
 private actor OuraBatch {
+  let fallbackDay: String
   private(set) var rows: [[CellValue]] = []
+  private(set) var legacyRows: [[CellValue]] = []
   private var size = 0
+
+  init(fallbackDay: String) {
+    self.fallbackDay = fallbackDay
+  }
 
   func collect(_ values: [JSONValue], endpoint: String) throws {
     for value in values {
@@ -132,11 +222,18 @@ private actor OuraBatch {
       let id = object["id"]?.stringValue ?? (endpoint == "heartrate"
         ? object["timestamp"]?.stringValue.map { $0 + "|" + (object["source"]?.stringValue ?? "") }
         : nil)
+      let day = object["day"]?.stringValue
+        ?? object["timestamp"]?.stringValue.map { String($0.prefix(10)) }
+        ?? fallbackDay
+      let payloadString = String(decoding: payload, as: UTF8.self)
       let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+      let idCell: CellValue = id.flatMap { $0.isEmpty ? nil : .string($0) } ?? .null
       rows.append([
-        .int64(Int64(rows.count + 1)), .string(endpoint),
-        id.flatMap { $0.isEmpty ? nil : .string($0) } ?? .null,
-        .string(String(decoding: payload, as: UTF8.self)), .string(digest),
+        .int64(Int64(rows.count + 1)), .string(endpoint), idCell,
+        .string(payloadString), .string(digest),
+      ])
+      legacyRows.append([
+        .string(endpoint), idCell, .string(day), .string(payloadString),
       ])
     }
   }

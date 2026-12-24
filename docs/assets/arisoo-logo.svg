@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Arisoo logo">
+  <defs>
+    <!-- Porcelain squircle surface & subtle studio lighting -->
+    <linearGradient id="tileBase" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#F6F5FB"/>
+      <stop offset="100%" stop-color="#EAE6F6"/>
+    </linearGradient>
+    <radialGradient id="tileGlow" cx="30%" cy="22%" r="72%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="65%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tileRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="50%" stop-color="#DAD5EC" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#C5BBE4" stop-opacity="0.85"/>
+    </linearGradient>
+    <filter id="tileShadow" x="-14%" y="-10%" width="128%" height="132%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#2E1E6B" flood-opacity="0.14"/>
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#1E1448" flood-opacity="0.08"/>
+    </filter>
+    <filter id="emblemShadow" x="-20%" y="-15%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="12" stdDeviation="12" flood-color="#3E23A3" flood-opacity="0.22"/>
+    </filter>
+    <filter id="leafShadow" x="-30%" y="-30%" width="160%" height="180%">
+      <feDropShadow dx="0" dy="6" stdDeviation="5" flood-color="#0E6B4A" flood-opacity="0.22"/>
+    </filter>
+    <filter id="ribbonShadow" x="-20%" y="-25%" width="140%" height="160%">
+      <feDropShadow dx="0" dy="5" stdDeviation="5" flood-color="#0B4A8F" flood-opacity="0.28"/>
+    </filter>
+
+    <!-- Translucent violet-lavender glass fruit gradients -->
+    <linearGradient id="glassBodyTop" x1="0.18" y1="0.05" x2="0.86" y2="0.92">
+      <stop offset="0%" stop-color="#B9A6FF"/>
+      <stop offset="32%" stop-color="#8A6EF7"/>
+      <stop offset="72%" stop-color="#6243E2"/>
+      <stop offset="100%" stop-color="#4829BC"/>
+    </linearGradient>
+    <linearGradient id="glassBodyBot" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#9B82FF"/>
+      <stop offset="38%" stop-color="#7555EE"/>
+      <stop offset="78%" stop-color="#5332D4"/>
+      <stop offset="100%" stop-color="#3B1FA6"/>
+    </linearGradient>
+    <radialGradient id="glassFresnel" cx="30%" cy="22%" r="55%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="40%" stop-color="#E7E0FF" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#6243E2" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glassCaustic" cx="62%" cy="76%" r="48%">
+      <stop offset="0%" stop-color="#C8BDFF" stop-opacity="0.58"/>
+      <stop offset="55%" stop-color="#9B82FF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#5332D4" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Non-browning ivory-crystalline diagonal cut plane -->
+    <linearGradient id="sliceFace" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#EAE3FF"/>
+      <stop offset="28%" stop-color="#FFFFFF"/>
+      <stop offset="68%" stop-color="#FAF7FF"/>
+      <stop offset="100%" stop-color="#DDD4FC"/>
+    </linearGradient>
+    <linearGradient id="sliceEdge" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7A5EF0"/>
+      <stop offset="50%" stop-color="#D7CDFF"/>
+      <stop offset="100%" stop-color="#6A4AE4"/>
+    </linearGradient>
+
+    <!-- Flowing Han River aqua-sapphire glass ribbon -->
+    <linearGradient id="riverMain" x1="0" y1="0.8" x2="1" y2="0.15">
+      <stop offset="0%" stop-color="#227CE6"/>
+      <stop offset="30%" stop-color="#38BDF8"/>
+      <stop offset="62%" stop-color="#7FE8FF"/>
+      <stop offset="100%" stop-color="#1E8AE0"/>
+    </linearGradient>
+    <linearGradient id="riverHighlight" x1="0" y1="0.6" x2="1" y2="0.2">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#E0F7FF" stop-opacity="0.32"/>
+    </linearGradient>
+
+    <!-- Faceted emerald-mint glass leaf -->
+    <linearGradient id="leafLeft" x1="0.2" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#B9FADF"/>
+      <stop offset="46%" stop-color="#4FD69F"/>
+      <stop offset="100%" stop-color="#1F996B"/>
+    </linearGradient>
+    <linearGradient id="leafRight" x1="0" y1="0.1" x2="0.95" y2="0.95">
+      <stop offset="0%" stop-color="#7BEBC0"/>
+      <stop offset="52%" stop-color="#2AB681"/>
+      <stop offset="100%" stop-color="#137854"/>
+    </linearGradient>
+
+    <!-- Symmetrical, plump, unbitten Arisoo silhouette clipped to upper & lower halves -->
+    <clipPath id="upperHalf">
+      <polygon points="80,70 432,70 432,190 80,294"/>
+    </clipPath>
+    <clipPath id="lowerHalf">
+      <polygon points="80,310 432,206 432,455 80,455"/>
+    </clipPath>
+    <path id="arisooSilhouette"
+      d="M256 178 C222 146 154 150 130 206 C106 262 122 346 168 394 C194 422 224 426 246 416 C252 413 260 413 266 416 C288 426 318 422 344 394 C390 346 406 262 382 206 C358 150 290 146 256 178 Z"/>
+  </defs>
+
+  <!-- Sculpted Macray-grade porcelain squircle -->
+  <g filter="url(#tileShadow)">
+    <rect x="44" y="40" width="424" height="424" rx="102" fill="url(#tileBase)"/>
+    <rect x="44" y="40" width="424" height="424" rx="102" fill="url(#tileGlow)"/>
+    <rect x="44.75" y="40.75" width="422.5" height="422.5" rx="101.25" fill="none" stroke="url(#tileRim)" stroke-width="1.5"/>
+  </g>
+
+  <!-- Soft grounded contact shadow beneath emblem -->
+  <ellipse cx="256" cy="414" rx="84" ry="11" fill="#462AB8" opacity="0.11"/>
+
+  <!-- Main sculpted emblem (symmetrical, zero bite, tilted diagonal slice) -->
+  <g filter="url(#emblemShadow)">
+    <!-- Lower glass half -->
+    <g clip-path="url(#lowerHalf)">
+      <use href="#arisooSilhouette" fill="url(#glassBodyBot)"/>
+      <use href="#arisooSilhouette" fill="url(#glassCaustic)"/>
+      <!-- Subtle inner glass rim -->
+      <use href="#arisooSilhouette" fill="none" stroke="#DFD6FF" stroke-opacity="0.5" stroke-width="3"/>
+    </g>
+
+    <!-- Diagonal non-browning ivory-crystalline cut plane (lower edge lip) -->
+    <path d="M124 294 L386 218 C392 225 388 241 370 248 L146 313 C130 317 120 306 124 294 Z"
+          fill="url(#sliceFace)" stroke="url(#sliceEdge)" stroke-width="1.3" opacity="0.97"/>
+    <path d="M138 300 L372 232" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" opacity="0.92"/>
+
+    <!-- Upper glass crown shifted gently up-left for crisp tactile separation -->
+    <g transform="translate(-3,-5)" clip-path="url(#upperHalf)">
+      <use href="#arisooSilhouette" fill="url(#glassBodyTop)"/>
+      <use href="#arisooSilhouette" fill="url(#glassFresnel)"/>
+      <!-- Glossy curved specular highlight across upper-left lobe -->
+      <path d="M150 226 C148 188 178 164 218 168 C196 177 174 198 168 232 Z" fill="#FFFFFF" opacity="0.54"/>
+      <path d="M294 171 C324 169 354 184 366 212 C348 194 326 181 294 171 Z" fill="#FFFFFF" opacity="0.28"/>
+      <use href="#arisooSilhouette" fill="none" stroke="#EFEAFF" stroke-opacity="0.62" stroke-width="2.5"/>
+    </g>
+
+    <!-- Upper cut bevel highlight -->
+    <path d="M121 287 L379 211" stroke="#FFFFFF" stroke-width="2.0" stroke-linecap="round" opacity="0.90"/>
+  </g>
+
+  <!-- Flowing aqua-sapphire Han River glass ribbon tucked smoothly inside the silhouette -->
+  <g filter="url(#ribbonShadow)">
+    <path d="M126 312 C122 338 140 361 180 356 C222 350 248 298 296 280 C332 266 368 265 385 250 C392 266 384 287 364 295 C339 303 314 295 286 308 C245 326 226 374 178 377 C139 379 119 353 122 325 Z"
+          fill="url(#riverMain)"/>
+    <!-- Liquid Glass crest glint along top edge of river ribbon -->
+    <path d="M132 328 C136 348 156 358 182 355 C224 350 249 299 297 282 C329 271 361 270 378 258"
+          fill="none" stroke="url(#riverHighlight)" stroke-width="3.0" stroke-linecap="round"/>
+    <!-- Delicate lower glass bevel -->
+    <path d="M140 367 C158 374 179 375 198 369 C233 358 256 317 293 303 C319 294 342 296 362 290"
+          fill="none" stroke="#B6F2FF" stroke-opacity="0.52" stroke-width="1.5" stroke-linecap="round"/>
+  </g>
+
+  <!-- Hovering faceted emerald-mint glass leaf -->
+  <g filter="url(#leafShadow)" transform="translate(260,82) rotate(12)">
+    <!-- Left bright facet -->
+    <path d="M2 74 C-2 36 16 10 48 0 C38 28 24 54 2 74 Z" fill="url(#leafLeft)"/>
+    <!-- Right deeper facet -->
+    <path d="M2 74 C24 54 38 28 48 0 C54 36 38 66 2 74 Z" fill="url(#leafRight)"/>
+    <!-- Central crystalline ridge -->
+    <path d="M5 70 C24 50 36 28 46 4" fill="none" stroke="#E8FFF4" stroke-opacity="0.72" stroke-width="1.8" stroke-linecap="round"/>
+    <!-- Outer Fresnel rim -->
+    <path d="M2 74 C-2 36 16 10 48 0 C54 36 38 66 2 74 Z" fill="none" stroke="#D1FCE8" stroke-opacity="0.65" stroke-width="1.2"/>
+  </g>
+</svg>

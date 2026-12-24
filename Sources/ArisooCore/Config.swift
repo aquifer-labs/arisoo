@@ -113,19 +113,28 @@ public struct LakeConfig: Sendable, Codable, Equatable {
 public struct MemoryConfig: Sendable, Codable, Equatable {
   public var qdrantURL: String
   public var collections: [String]
+  public var privateCollections: [String]
   public var apiKeyEnv: String?
   public var apiKeyFile: String?
+  public var unlockSecret: String?
+  public var cliCommand: String?
 
   public init(
     qdrantURL: String,
     collections: [String] = [],
+    privateCollections: [String] = [],
     apiKeyEnv: String? = nil,
-    apiKeyFile: String? = nil
+    apiKeyFile: String? = nil,
+    unlockSecret: String? = nil,
+    cliCommand: String? = nil
   ) {
     self.qdrantURL = qdrantURL
     self.collections = collections
+    self.privateCollections = privateCollections
     self.apiKeyEnv = apiKeyEnv
     self.apiKeyFile = apiKeyFile
+    self.unlockSecret = unlockSecret
+    self.cliCommand = cliCommand
   }
 }
 
@@ -300,8 +309,11 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
       config.memory = MemoryConfig(
         qdrantURL: qdrantURL,
         collections: memory["collections"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+        privateCollections: memory["private_collections"]?.arrayValue?.compactMap(\.stringValue) ?? [],
         apiKeyEnv: memory["api_key_env"]?.stringValue,
-        apiKeyFile: memory["api_key_file"]?.stringValue
+        apiKeyFile: memory["api_key_file"]?.stringValue,
+        unlockSecret: memory["unlock_secret"]?.stringValue,
+        cliCommand: memory["cli_command"]?.stringValue
       )
     }
 

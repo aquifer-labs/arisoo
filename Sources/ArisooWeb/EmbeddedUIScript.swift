@@ -92,7 +92,11 @@ enum EmbeddedUIScript {
         return data;
       }
 
-      // Custom accessible listbox (zero native dropdowns)
+      // Custom accessible listbox (zero native dropdowns, single global click listener)
+      let activeListbox = null;
+      document.addEventListener('click', e => {
+        if (activeListbox && !activeListbox.wrap.contains(e.target)) activeListbox.close();
+      });
       function mountListbox(host, options, value, onChange, prefix = '') {
         let open = false;
         const safe = options.length ? options : [{ value: '', label: 'None' }];
@@ -114,7 +118,11 @@ enum EmbeddedUIScript {
           const c = safe.find(o => o.value === cur) || safe[0];
           lbl.textContent = (prefix ? prefix + ': ' : '') + c.label;
         };
-        const close = () => { open = false; menu.hidden = true; btn.setAttribute('aria-expanded', 'false'); };
+        const close = () => {
+          open = false; menu.hidden = true; btn.setAttribute('aria-expanded', 'false');
+          if (activeListbox && activeListbox.wrap === wrap) activeListbox = null;
+        };
+        const entry = { wrap, close };
         const draw = () => menu.replaceChildren(...safe.map((o, i) => {
           const b = el('button', o.label, 'lb-opt' + (i === fIdx ? ' focused' : ''));
           b.type = 'button';
@@ -124,20 +132,27 @@ enum EmbeddedUIScript {
           return b;
         }));
         btn.addEventListener('click', e => {
-          e.stopPropagation(); open = !open; menu.hidden = !open; btn.setAttribute('aria-expanded', String(open));
-          if (open) { fIdx = Math.max(0, safe.findIndex(o => o.value === cur)); draw(); }
+          e.stopPropagation();
+          if (open) { close(); return; }
+          if (activeListbox) activeListbox.close();
+          open = true; menu.hidden = false; btn.setAttribute('aria-expanded', 'true');
+          activeListbox = entry;
+          fIdx = Math.max(0, safe.findIndex(o => o.value === cur)); draw();
         });
         btn.addEventListener('keydown', e => {
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
-            if (!open) { open = true; menu.hidden = false; btn.setAttribute('aria-expanded', 'true'); }
+            if (!open) {
+              if (activeListbox) activeListbox.close();
+              open = true; menu.hidden = false; btn.setAttribute('aria-expanded', 'true');
+              activeListbox = entry;
+            }
             fIdx = (fIdx + (e.key === 'ArrowDown' ? 1 : -1) + safe.length) % safe.length;
             draw();
           } else if (e.key === 'Enter' && open) {
             e.preventDefault(); cur = safe[fIdx].value; close(); sync(); onChange(cur);
           } else if (e.key === 'Escape' && open) { e.preventDefault(); close(); }
         });
-        document.addEventListener('click', e => { if (open && !wrap.contains(e.target)) close(); });
         sync();
         wrap.append(btn, menu);
         host.replaceChildren(wrap);
@@ -190,11 +205,34 @@ enum EmbeddedUIScript {
         pipeSelJobId: null,
         pipeSelRun: null,
         pipeInspTab: 'logs',
+        pipeRunAllConfirm: false,
+        memView: 'list',
+        memState: 'active',
+        memCol: '',
         memNs: '',
+        memTag: '',
+        memKind: '',
+        memSort: 'recent',
         memSearch: '',
-        memArchived: false,
+        memOffset: 0,
+        memLimit: 40,
+        memTotal: 0,
+        memHasMore: false,
+        memUnlocked: true,
+        memLockedCols: [],
+        memFacets: null,
+        memItems: [],
+        memSelectedId: null,
+        memSelectedDetail: null,
         memConfirmId: null,
+        memGraph: { nodes: [], edges: [], totalMemories: 0 },
+        memGraphFocus: null,
+        memGraphZoom: 1,
+        memGraphPan: { x: 24, y: 24 },
+        memEdgeTypes: { relation: true, supersedes: true, evidence: true, shared_tag: false },
         memoryRenderSeq: 0,
+        compIdx: -1,
+        compHits: [],
         setSec: 'tenants',
         opsRenderSeq: 0,
         secConfirmKey: null,
@@ -451,6 +489,13 @@ enum EmbeddedUIScript {
 
         byId('asset-sub-nav').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.sub === state.assetSub));
         byId('asset-run-audits').hidden = state.assetSub !== 'audits';
+        const matBtn = byId('asset-materialize');
+        const showMat = state.assetSub === 'graph' || state.assetSub === 'list';
+        matBtn.hidden = !showMat;
+        if (showMat) {
+          const shortSel = state.assetSelected && state.assetSelected.includes('.') ? state.assetSelected.split('.').slice(1).join('.') : state.assetSelected;
+          matBtn.textContent = shortSel ? 'Materialize ' + (shortSel.length > 18 ? shortSel.slice(0, 17) + '...' : shortSel) : (state.assetDomain && state.assetDomain !== 'all' ? 'Materialize ' + state.assetDomain : 'Materialize All');
+        }
 
         // Scope nodes cleanly to active domain (plus 1-hop neighbors in River Graph!)
         let list = [...nodes.values()];
@@ -494,7 +539,11 @@ enum EmbeddedUIScript {
             shown.forEach(m => {
               const tr = tb.insertRow(); tr.className = 'click' + (state.assetSelected === m.id ? ' sel' : '');
               tr.append(el('td', m.id, 'mono'), el('td', m.title || m.id), el('td', m.domain || '-', 'muted'), el('td', m.tenant || 'shared', 'muted'), el('td', m.classification || 'internal', 'muted'));
-              tr.addEventListener('click', () => { state.assetSelected = m.id; renderSemanticInspector(m); });
+              tr.addEventListener('click', () => {
+                state.assetSelected = m.id;
+                tb.querySelectorAll('tr').forEach(row => row.classList.toggle('sel', row === tr));
+                renderSemanticInspector(m);
+              });
             });
             tWrap.replaceChildren(shown.length ? tbl : el('div', 'No semantic entries loaded.', 'empty-state'));
             if (shown[0] && !state.semantic.some(s => s.id === state.assetSelected)) renderSemanticInspector(shown[0]);
@@ -653,6 +702,11 @@ enum EmbeddedUIScript {
         });
         const parts = [el('div', m.id, 'insp-name'), kvs, el('p', m.description || 'No description.', 'muted')];
         if (m.sql_file) parts.push(el('div', 'SQL file: ' + m.sql_file, 'kv-k mono'));
+        const foot = el('div', null, 'insp-foot');
+        const openWb = el('button', 'Open SQL in Workbench', 'btn prominent sm'); openWb.type = 'button';
+        openWb.addEventListener('click', () => openInWorkbench(`-- Metric: ${m.id}\n-- Source: ${m.sql_file || 'semantic definition'}\nSELECT * FROM ${m.domain || 'marts'}.${m.id.replace(/[^a-zA-Z0-9_]/g, '_')} LIMIT 100;`, m.id + '.sql'));
+        foot.append(openWb);
+        parts.push(foot);
         insp.replaceChildren(...parts);
       }
 
@@ -711,7 +765,27 @@ enum EmbeddedUIScript {
 
       byId('asset-dom-search').addEventListener('input', renderAssets);
       byId('asset-sub-nav').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { state.assetSub = b.dataset.sub; renderAssets(); }));
+      byId('asset-propose-btn').addEventListener('click', openProposeModelDrawer);
       byId('asset-cmd-btn').addEventListener('click', () => openCmd());
+      function openProposeModelDrawer() {
+        const f = el('form'); f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '12px';
+        const nL = el('label', 'Model name (schema.table)', 'field'); const nm = el('input', null, 'input mono'); nm.required = true; nm.placeholder = 'marts.example_summary'; nL.append(nm);
+        const kL = el('div', null, 'field'); kL.append(el('span', 'Kind')); const kH = el('div'); const klb = mountListbox(kH, [{ value: 'view', label: 'view' }, { value: 'full', label: 'full' }, { value: 'incremental', label: 'incremental' }], 'view', () => {}); kL.append(kH);
+        const dL = el('label', 'Description', 'field'); const doc = el('input', null, 'input'); dL.append(doc);
+        const sL = el('label', 'SQL query', 'field'); const sq = el('textarea', null, 'input mono'); sq.rows = 6; sq.required = true; sq.placeholder = 'SELECT 1 AS ok'; sL.append(sq);
+        const sub = el('button', 'Propose Model', 'btn prominent sm'); sub.type = 'submit';
+        f.append(nL, kL, dL, sL, sub);
+        f.addEventListener('submit', async e => {
+          e.preventDefault(); sub.disabled = true;
+          try {
+            const rep = await api('models/propose', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: nm.value.trim(), kind: klb.getValue(), sql: sq.value, doc: doc.value.trim() || null }) });
+            closeDrawer();
+            openDrawer('Model Proposal: ' + nm.value.trim(), el('pre', JSON.stringify(rep, null, 2), 'sql-preview'));
+            toast('Proposed ' + nm.value.trim());
+          } catch (err) { toast(err.message, true); } finally { sub.disabled = false; }
+        });
+        openDrawer('Propose SQL Model', f);
+      }
       byId('asset-materialize').addEventListener('click', () => materializeAsset(state.assetSelected));
       byId('asset-plan-btn').addEventListener('click', async () => {
         try {
@@ -960,13 +1034,27 @@ enum EmbeddedUIScript {
         }
 
         if (state.wbOut === 'diff') {
-          const grid = el('div', null, 'diff-grid');
+          const wrap = el('div', null, 'wb-lower-main');
           const d = state.wbDiff;
-          if (!d) { emptyBox(grid, 'No format diff yet', 'Click Format or press Cmd+Shift+F.'); body.replaceChildren(grid); return; }
+          if (!d) { emptyBox(wrap, 'No format diff yet', 'Click Format or press Cmd+Shift+F.'); body.replaceChildren(wrap); return; }
+          const bar = el('div', null, 'toolbar'); bar.style.marginBottom = '10px';
+          const changed = String(d.compiled || '').trim() !== String(d.orig || '').trim();
+          const applyBtn = el('button', changed ? 'Apply to Editor' : 'Already Normalized', 'btn prominent sm'); applyBtn.type = 'button'; applyBtn.disabled = !changed;
+          applyBtn.addEventListener('click', () => {
+            byId('wb-textarea').value = d.compiled;
+            state.wbTabs[state.wbTabIdx].sql = d.compiled;
+            saveWbTabs(); syncHighlight();
+            state.wbDiff = { orig: d.compiled, compiled: d.compiled };
+            toast('Applied compiled SQL to editor');
+            renderWbLower();
+          });
+          bar.append(applyBtn);
+          const grid = el('div', null, 'diff-grid');
           const p1 = el('div'); p1.append(el('div', 'ArisooSQL source', 'kv-k'), el('pre', d.orig, 'sql-preview'));
           const p2 = el('div'); p2.append(el('div', 'Compiled DuckDB SQL', 'kv-k'), el('pre', d.compiled, 'sql-preview'));
           grid.append(p1, p2);
-          body.replaceChildren(grid);
+          wrap.append(bar, grid);
+          body.replaceChildren(wrap);
           return;
         }
 
@@ -1102,27 +1190,49 @@ enum EmbeddedUIScript {
       }
 
       let compTimer;
+      function renderCompPop() {
+        const pop = byId('sql-completions'), ta = byId('wb-textarea');
+        if (!state.compHits.length) { pop.hidden = true; return; }
+        pop.replaceChildren(...state.compHits.map(([lbl, rep, tokLen, end], i) => {
+          const b = el('button', lbl, i === state.compIdx ? 'active' : ''); b.type = 'button';
+          b.addEventListener('click', () => {
+            ta.setRangeText(rep, end - tokLen, end, 'end');
+            state.wbTabs[state.wbTabIdx].sql = ta.value; saveWbTabs(); syncHighlight();
+            pop.hidden = true; state.compHits = []; state.compIdx = -1; ta.focus();
+          });
+          return b;
+        }));
+        pop.hidden = false;
+      }
       function suggestComp() {
         const ta = byId('wb-textarea'), pop = byId('sql-completions');
         const end = ta.selectionStart, before = ta.value.slice(0, end);
         const tok = (before.match(/[\w.]*$/) || [''])[0];
-        if (tok.length < 2) { pop.hidden = true; return; }
+        if (tok.length < 2) { pop.hidden = true; state.compHits = []; state.compIdx = -1; return; }
         const tokL = tok.toLowerCase();
-        const hits = state.catalogTree.flatMap(s => s.tables.filter(t => (s.name + '.' + t.name).toLowerCase().includes(tokL)).map(t => [s.name + '.' + t.name, `${quoteIdent(s.name)}.${quoteIdent(t.name)}`])).slice(0, 6);
-        if (!hits.length) { pop.hidden = true; return; }
-        pop.replaceChildren(...hits.map(([lbl, rep]) => {
-          const b = el('button', lbl); b.type = 'button';
-          b.addEventListener('click', () => { ta.setRangeText(rep, end - tok.length, end, 'end'); state.wbTabs[state.wbTabIdx].sql = ta.value; saveWbTabs(); syncHighlight(); pop.hidden = true; ta.focus(); });
-          return b;
-        }));
-        pop.hidden = false;
+        state.compHits = state.catalogTree.flatMap(s => s.tables.filter(t => (s.name + '.' + t.name).toLowerCase().includes(tokL)).map(t => [s.name + '.' + t.name, `${quoteIdent(s.name)}.${quoteIdent(t.name)}`, tok.length, end])).slice(0, 6);
+        state.compIdx = state.compHits.length ? 0 : -1;
+        renderCompPop();
       }
 
       byId('wb-textarea').addEventListener('input', () => { state.wbTabs[state.wbTabIdx].sql = byId('wb-textarea').value; saveWbTabs(); syncHighlight(); clearTimeout(compTimer); compTimer = setTimeout(suggestComp, 120); });
       byId('wb-textarea').addEventListener('scroll', () => { byId('wb-pre').scrollTop = byId('wb-textarea').scrollTop; byId('wb-pre').scrollLeft = byId('wb-textarea').scrollLeft; });
       byId('wb-textarea').addEventListener('keydown', e => {
         const cmd = e.metaKey || e.ctrlKey;
-        if (e.key === 'Escape') { byId('sql-completions').hidden = true; return; }
+        const pop = byId('sql-completions');
+        if (!pop.hidden && state.compHits.length) {
+          if (e.key === 'ArrowDown') { e.preventDefault(); state.compIdx = (state.compIdx + 1) % state.compHits.length; renderCompPop(); return; }
+          if (e.key === 'ArrowUp') { e.preventDefault(); state.compIdx = (state.compIdx - 1 + state.compHits.length) % state.compHits.length; renderCompPop(); return; }
+          if ((e.key === 'Tab' || (e.key === 'Enter' && !cmd)) && state.compIdx >= 0) {
+            e.preventDefault();
+            const [, rep, tokLen, end] = state.compHits[state.compIdx];
+            const ta = byId('wb-textarea');
+            ta.setRangeText(rep, end - tokLen, end, 'end');
+            state.wbTabs[state.wbTabIdx].sql = ta.value; saveWbTabs(); syncHighlight();
+            pop.hidden = true; state.compHits = []; state.compIdx = -1; return;
+          }
+        }
+        if (e.key === 'Escape') { pop.hidden = true; state.compHits = []; state.compIdx = -1; return; }
         if (cmd && e.key === 'Enter') { e.preventDefault(); runWbSQL(); }
         else if (cmd && e.shiftKey && e.key.toLowerCase() === 'f') { e.preventDefault(); runWbFormat(true); }
         else if (cmd && e.key === '/') {
@@ -1144,7 +1254,14 @@ enum EmbeddedUIScript {
       byId('wb-explain').addEventListener('click', () => runWbExplain(false, 'tree'));
       byId('wb-analyze').addEventListener('click', () => runWbExplain(true, 'tree'));
       byId('wb-fit-flow').addEventListener('click', () => { state.wbFlowFit = !state.wbFlowFit; byId('wb-fit-flow').classList.toggle('active', state.wbFlowFit); renderWbLower(); });
-      byId('wb-lower-tabs').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { state.wbOut = b.dataset.out; renderWbLower(); }));
+      byId('wb-lower-tabs').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+        const out = b.dataset.out;
+        if ((out === 'tree' || out === 'flow' || out === 'raw') && !state.wbExplainResult) {
+          runWbExplain(false, out);
+          return;
+        }
+        state.wbOut = out; renderWbLower();
+      }));
       byId('wb-copy-tsv').addEventListener('click', async () => {
         const r = state.wbQueryResult; if (!r) return;
         await navigator.clipboard.writeText([r.columns.map(c => c.name).join('\t'), ...r.rows.map(row => row.map(v => v == null ? '' : String(v)).join('\t'))].join('\n'));
@@ -1205,19 +1322,22 @@ enum EmbeddedUIScript {
           const trig = el('button', 'Trigger', 'btn capsule sm'); trig.type = 'button'; trig.disabled = j.enabled === false;
           trig.addEventListener('click', async e => {
             e.stopPropagation(); trig.disabled = true;
-            try { const run = await api('jobs/' + encodeURIComponent(j.id) + '/trigger', { method: 'POST' }); toast(j.id + ': ' + run.status); loaders.pipelines(); }
-            catch (err) { toast(err.message, true); } finally { trig.disabled = j.enabled === false; }
+            try {
+              const run = await api('jobs/' + encodeURIComponent(j.id) + '/trigger', { method: 'POST' });
+              state.pipeSelJobId = j.id; state.pipeSelRun = run;
+              toast(j.id + ': ' + run.status); loaders.pipelines();
+            } catch (err) { toast(err.message, true); } finally { trig.disabled = j.enabled === false; }
           });
           const tdA = tr.insertCell(); tdA.append(trig);
           tr.replaceChildren(el('td', j.id, 'mono'), el('td', j.pool || '-', 'muted'), el('td', j.schedule || 'manual', 'mono dim'), tdS, tdSw, tdA);
-          tr.addEventListener('click', () => { state.pipeSelJobId = j.id; state.pipeSelRun = hist[hist.length - 1] || null; renderPipelines(); });
+          tr.addEventListener('click', () => { state.pipeSelJobId = j.id; state.pipeSelRun = hist.length ? hist[hist.length - 1] : null; renderPipelines(); });
         });
         byId('pipe-matrix').replaceChildren(list.length ? tbl : el('div', 'No pipelines match.', 'empty-state'));
 
         const insp = byId('pipe-inspector');
         const job = state.jobs.find(j => j.id === state.pipeSelJobId);
         if (!job) { emptyBox(insp, 'Run Inspector', 'Click any pipeline row or matrix cell to inspect logs.'); return; }
-        const run = state.pipeSelRun || (byJob.get(job.id) || [])[0] || null;
+        const run = (state.pipeSelRun && state.pipeSelRun.jobID === job.id) ? state.pipeSelRun : ((byJob.get(job.id) || [])[0] || null);
         const parts = [el('div', job.id, 'insp-name')];
         if (run) parts.push(stInline(run.status));
         const kv = el('div', null, 'kv-rows');
@@ -1265,102 +1385,608 @@ enum EmbeddedUIScript {
         const trigNow = el('button', run?.status === 'failed' ? 'Retry Run' : 'Trigger Now', 'btn prominent sm'); trigNow.type = 'button';
         trigNow.addEventListener('click', async () => {
           trigNow.disabled = true;
-          try { const r = await api('jobs/' + encodeURIComponent(job.id) + '/trigger', { method: 'POST' }); toast(job.id + ': ' + r.status); loaders.pipelines(); }
-          catch (e) { toast(e.message, true); } finally { trigNow.disabled = false; }
+          try {
+            const r = await api('jobs/' + encodeURIComponent(job.id) + '/trigger', { method: 'POST' });
+            state.pipeSelJobId = job.id; state.pipeSelRun = r;
+            toast(job.id + ': ' + r.status); loaders.pipelines();
+          } catch (e) { toast(e.message, true); } finally { trigNow.disabled = false; }
         });
         foot.append(trigNow); parts.push(foot);
         insp.replaceChildren(...parts);
       }
       byId('pipe-mode').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { state.pipeMode = b.dataset.mode; byId('pipe-mode').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b)); renderPipelines(); }));
       byId('pipe-search').addEventListener('input', e => { state.pipeSearch = e.target.value; renderPipelines(); });
-      byId('pipe-run-all').addEventListener('click', async e => {
-        const b = e.currentTarget; b.disabled = true;
-        try { const res = await api('jobs/run-all', { method: 'POST' }); toast('Completed ' + res.length + ' jobs'); loaders.pipelines(); }
-        catch (err) { toast(err.message, true); } finally { b.disabled = false; }
+      byId('pipe-run-all').addEventListener('click', () => {
+        const box = el('div'); box.style.display = 'flex'; box.style.flexDirection = 'column'; box.style.gap = '12px';
+        box.append(el('p', `Trigger all ${state.jobs.filter(j => j.enabled !== false).length} enabled pipelines right now?`, 'muted'));
+        const row = el('div', null, 'toolbar');
+        const go = el('button', 'Confirm Run All', 'btn prominent sm'); go.type = 'button';
+        go.addEventListener('click', async () => {
+          go.disabled = true;
+          try { const res = await api('jobs/run-all', { method: 'POST' }); closeDrawer(); toast('Completed ' + res.length + ' jobs'); loaders.pipelines(); }
+          catch (err) { toast(err.message, true); go.disabled = false; }
+        });
+        const no = el('button', 'Cancel', 'btn sm'); no.type = 'button'; no.addEventListener('click', closeDrawer);
+        row.append(go, no); box.append(row);
+        openDrawer('Run All Pipelines', box);
       });
 
-      // 5. MEMORY (Live Qdrant/Artesian via /api/memory)
+      // 5. MEMORY (Faceted Qdrant/File Store + Interactive Relationship Graph + DOM-Safe Markdown Reader)
       let memTimer;
-      async function renderMemory() {
-        const seq = ++state.memoryRenderSeq;
-        const list = byId('mem-list');
-        emptyBox(list, 'Loading memory...', 'Fetching context entries.');
-        const params = new URLSearchParams({ q: state.memSearch, archived: String(state.memArchived) });
-        let records = [];
-        try { records = await api('memory?' + params); }
-        catch (e) {
-          if (seq !== state.memoryRenderSeq) return;
-          if (e.status === 404 || e.status === 400) emptyBox(list, 'Memory store not configured', 'Attach a MemoryStoreProvider in your daemon config to browse context entries.');
-          else emptyBox(list, 'Memory unavailable', e.message);
+      const memNsLabel = ns => {
+        const parts = String(ns).split('/').filter(Boolean);
+        if (parts.length <= 2 || ns.length <= 24) return ns;
+        return '.../' + parts.slice(-2).join('/');
+      };
+
+      function appendInlineMd(parent, text) {
+        const re = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g;
+        let last = 0, m;
+        while ((m = re.exec(text)) !== null) {
+          if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+          const tok = m[0];
+          if (tok.startsWith('**')) parent.append(el('strong', tok.slice(2, -2)));
+          else if (tok.startsWith('`')) parent.append(el('code', tok.slice(1, -1)));
+          else if (tok.startsWith('*')) parent.append(el('em', tok.slice(1, -1)));
+          else {
+            const lm = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+            if (lm) {
+              const a = el('a', lm[1]); a.href = lm[2]; a.target = '_blank'; a.rel = 'noopener noreferrer';
+              parent.append(a);
+            } else parent.append(document.createTextNode(tok));
+          }
+          last = m.index + tok.length;
+        }
+        if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+      }
+
+      function renderMarkdownSafe(text) {
+        const root = el('div', null, 'mem-md');
+        const lines = String(text || '').split('\n');
+        let i = 0;
+        while (i < lines.length) {
+          const line = lines[i];
+          if (/^```/.test(line.trim())) {
+            const buf = []; i++;
+            while (i < lines.length && !/^```/.test(lines[i].trim())) { buf.push(lines[i]); i++; }
+            i++;
+            const pre = el('pre'); pre.append(el('code', buf.join('\n'))); root.append(pre);
+            continue;
+          }
+          const hm = line.match(/^(#{1,4})\s+(.*)$/);
+          if (hm) {
+            const h = el('h' + hm[1].length); appendInlineMd(h, hm[2]); root.append(h); i++; continue;
+          }
+          if (/^>\s?/.test(line)) {
+            const bq = el('blockquote'); appendInlineMd(bq, line.replace(/^>\s?/, '')); root.append(bq); i++; continue;
+          }
+          if (/^[-*]\s+/.test(line)) {
+            const ul = el('ul');
+            while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
+              const li = el('li'); appendInlineMd(li, lines[i].replace(/^[-*]\s+/, '')); ul.append(li); i++;
+            }
+            root.append(ul); continue;
+          }
+          if (/^\d+\.\s+/.test(line)) {
+            const ol = el('ol');
+            while (i < lines.length && /^\d+\.\s+/.test(lines[i])) {
+              const li = el('li'); appendInlineMd(li, lines[i].replace(/^\d+\.\s+/, '')); ol.append(li); i++;
+            }
+            root.append(ol); continue;
+          }
+          if (!line.trim()) { i++; continue; }
+          const p = el('p'); appendInlineMd(p, line); root.append(p); i++;
+        }
+        return root;
+      }
+
+      function applyMemGraphTransform() {
+        const svg = byId('mem-graph-mount').querySelector('svg');
+        if (!svg) return;
+        svg.style.transform = `translate(${state.memGraphPan.x}px, ${state.memGraphPan.y}px) scale(${state.memGraphZoom})`;
+        byId('mg-pct').textContent = Math.round(state.memGraphZoom * 100) + '%';
+      }
+      function fitMemGraph() {
+        const wrap = byId('mem-graph-wrap');
+        const svg = byId('mem-graph-mount').querySelector('svg');
+        if (!svg) return;
+        const vw = wrap.clientWidth || 720, vh = wrap.clientHeight || 560;
+        const sw = Number(svg.getAttribute('width')) || 720, sh = Number(svg.getAttribute('height')) || 520;
+        state.memGraphZoom = Math.min(1.15, Math.max(0.32, Math.min((vw * 0.92) / sw, (vh * 0.88) / sh)));
+        state.memGraphPan = { x: (vw - sw * state.memGraphZoom) / 2, y: (vh - sh * state.memGraphZoom) / 2 + 8 };
+        applyMemGraphTransform();
+      }
+
+      function renderMemoryGraph() {
+        const mount = byId('mem-graph-mount');
+        const g = state.memGraph || { nodes: [], edges: [] };
+        const activeEdges = g.edges.filter(e => state.memEdgeTypes[e.kind] !== false);
+        if (!g.nodes.length) {
+          emptyBox(mount, 'No memory graph nodes', 'Adjust filters or add a memory entry.');
+          byId('mem-graph-note').textContent = '';
           return;
         }
-        if (seq !== state.memoryRenderSeq) return;
-        const nsCounts = new Map();
-        records.forEach(r => { if (r.namespace) nsCounts.set(r.namespace, (nsCounts.get(r.namespace) || 0) + 1); });
-        const nsLabel = ns => {
-          const parts = String(ns).split('/').filter(Boolean);
-          if (parts.length <= 2 || ns.length <= 24) return ns;
-          return '.../' + parts.slice(-2).join('/');
+        const W = 980, H = 640, cx = W / 2, cy = H / 2;
+        const pos = new Map();
+        const mems = g.nodes.filter(n => n.kind === 'memory');
+        const extras = g.nodes.filter(n => n.kind !== 'memory');
+        const placeRing = (arr, rx, ry, startIdx) => {
+          arr.forEach((n, i) => {
+            const ang = (i / Math.max(1, arr.length)) * Math.PI * 2 - Math.PI / 2 + startIdx;
+            pos.set(n.id, { x: cx + Math.cos(ang) * rx, y: cy + Math.sin(ang) * ry, n });
+          });
         };
-        const nsItems = [['', 'All namespaces', records.length], ...[...nsCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([ns, cnt]) => [ns, nsLabel(ns), cnt])];
-        byId('mem-ns-list').replaceChildren(...nsItems.map(([ns, lbl, cnt]) => {
-          const b = el('button', null, 'side-item' + (state.memNs === ns ? ' active' : '')); b.type = 'button';
-          if (ns) b.title = ns;
-          b.append(el('span', lbl, ns ? 'mono' : ''), el('span', String(cnt), 'side-count'));
-          b.addEventListener('click', () => { state.memNs = ns; renderMemory(); });
+        if (state.memGraphFocus && mems.some(m => m.id === state.memGraphFocus)) {
+          const center = mems.find(m => m.id === state.memGraphFocus);
+          pos.set(center.id, { x: cx, y: cy, n: center });
+          placeRing(mems.filter(m => m.id !== center.id), 270, 195, 0);
+        } else {
+          const hubs = mems.slice(0, Math.min(8, mems.length));
+          const rest = mems.slice(hubs.length);
+          placeRing(hubs, hubs.length <= 1 ? 0 : 140, hubs.length <= 1 ? 0 : 105, 0);
+          placeRing(rest, 350, 235, 0.25);
+        }
+        if (extras.length) placeRing(extras, 430, 285, 0.5);
+
+        const sel = state.memSelectedId;
+        const neigh = new Set();
+        if (sel) {
+          neigh.add(sel);
+          activeEdges.forEach(e => {
+            if (e.from === sel) neigh.add(e.to);
+            if (e.to === sel) neigh.add(e.from);
+          });
+        }
+
+        const svg = svgEl('svg', { width: W, height: H, class: 'mem-graph-svg', role: 'img', 'aria-label': 'Memory relationship graph' });
+        activeEdges.forEach(e => {
+          const p1 = pos.get(e.from), p2 = pos.get(e.to);
+          if (!p1 || !p2) return;
+          const isHot = sel && (e.from === sel || e.to === sel);
+          const isDim = sel && !isHot;
+          const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2 - 14;
+          const path = svgEl('path', {
+            d: `M ${p1.x} ${p1.y} Q ${mx} ${my} ${p2.x} ${p2.y}`,
+            class: `mem-edge ${e.kind}` + (isHot ? ' hot' : (isDim ? ' dim' : ''))
+          });
+          path.addEventListener('mouseenter', ev => showTip(ev, `${e.kind}: ${e.label}`));
+          path.addEventListener('mouseleave', hideTip);
+          svg.append(path);
+        });
+
+        const nw = 132, nh = 34;
+        pos.forEach(({ x, y, n }) => {
+          const isSel = sel === n.id;
+          const isDim = sel && !neigh.has(n.id);
+          const grp = svgEl('g', {
+            class: `mem-node kind-${n.kind}` + (isSel ? ' selected' : '') + (isDim ? ' dim' : ''),
+            transform: `translate(${x - nw / 2} ${y - nh / 2})`,
+            tabindex: 0, role: 'button'
+          });
+          grp.append(svgEl('rect', { class: 'm-box', width: nw, height: nh, rx: n.kind === 'memory' ? 10 : 17 }));
+          const t = svgEl('text', { class: 'r-title r-halo', x: 10, y: 21, 'font-size': 11 });
+          t.textContent = String(n.label || n.id).slice(0, 17) + (String(n.label || n.id).length > 17 ? '...' : '');
+          grp.append(t);
+          grp.addEventListener('mouseenter', ev => showTip(ev, `${n.kind}: ${n.label}${n.namespace ? ' · ' + n.namespace : ''}`));
+          grp.addEventListener('mouseleave', hideTip);
+          grp.addEventListener('click', () => {
+            if (n.kind === 'memory') { state.memSelectedId = n.id; loadMemoryDetail(n.id, n.collection); renderMemoryGraph(); }
+            else if (n.kind === 'evidence') {
+              const id = String(n.label).replace(/^doc:/, '').replaceAll("'", "''");
+              openInWorkbench(`SELECT document_id, digest, kind FROM raw.docs__evidence WHERE document_id = '${id}';`, 'evidence.sql');
+            }
+          });
+          svg.append(grp);
+        });
+        mount.replaceChildren(svg);
+        byId('mem-graph-note').textContent = `${g.nodes.length} nodes · ${activeEdges.length} edges. Click a node to inspect.`;
+        fitMemGraph();
+      }
+
+      function renderMemoryFacets() {
+        const f = state.memFacets;
+        const hasFilter = Boolean(state.memCol || state.memNs || state.memTag || state.memKind || state.memSearch);
+        byId('mem-clear-filters').hidden = !hasFilter;
+        byId('mem-search-clear').hidden = !state.memSearch;
+
+        const colWrap = byId('mem-col-pills');
+        const cols = f?.collections || [];
+        const colButtons = [];
+        const allC = el('button', 'All', 'mem-pill' + (!state.memCol ? ' active' : '')); allC.type = 'button';
+        allC.addEventListener('click', () => { state.memCol = ''; state.memOffset = 0; renderMemory(); });
+        colButtons.push(allC);
+        cols.forEach(b => {
+          const btn = el('button', `${b.value} (${b.count})`, 'mem-pill' + (state.memCol === b.value ? ' active' : '')); btn.type = 'button';
+          btn.addEventListener('click', () => { state.memCol = state.memCol === b.value ? '' : b.value; state.memOffset = 0; renderMemory(); });
+          colButtons.push(btn);
+        });
+        if (!state.memUnlocked && state.memLockedCols.length) {
+          const ub = el('button', `Unlock (${state.memLockedCols.length})`, 'mem-pill lock'); ub.type = 'button';
+          ub.addEventListener('click', openUnlockDrawer);
+          colButtons.push(ub);
+        } else if (state.memLockedCols.length === 0 && state.memUnlocked) {
+          // Loopback or unlocked session
+        }
+        colWrap.replaceChildren(...colButtons);
+
+        const kindWrap = byId('mem-kind-pills');
+        const kinds = ['state', 'history', 'record'];
+        kindWrap.replaceChildren(...[['', 'All'], ...kinds.map(k => [k, k])].map(([k, lbl]) => {
+          const btn = el('button', lbl, 'mem-pill' + (state.memKind === k ? ' active' : '')); btn.type = 'button';
+          btn.addEventListener('click', () => { state.memKind = k; state.memOffset = 0; renderMemory(); });
+          return btn;
+        }));
+
+        const nsList = f?.namespaces || [];
+        const total = f?.total ?? state.memTotal;
+        const nsItems = [{ value: '', label: 'All namespaces', count: total }, ...nsList.map(x => ({ value: x.value, label: memNsLabel(x.value), count: x.count }))];
+        byId('mem-ns-list').replaceChildren(...nsItems.map(it => {
+          const b = el('button', null, 'side-item' + (state.memNs === it.value ? ' active' : '')); b.type = 'button';
+          if (it.value) b.title = it.value;
+          b.append(el('span', it.label, it.value ? 'mono' : ''), el('span', String(it.count), 'side-count'));
+          b.addEventListener('click', () => { state.memNs = it.value; state.memOffset = 0; renderMemory(); });
           return b;
         }));
-        const shown = records.filter(r => !state.memNs || r.namespace === state.memNs || String(r.namespace).startsWith(state.memNs + '/'));
-        byId('mem-count').textContent = `${shown.length} entr${shown.length === 1 ? 'y' : 'ies'}`;
-        if (!shown.length) { emptyBox(list, 'No matching entries', 'Try a different namespace or search term.'); return; }
-        list.replaceChildren(...shown.map(m => {
-          const card = el('article', null, 'mem-card');
-          const head = el('div', null, 'mem-head');
-          head.append(el('span', m.title, 'mem-title'), el('span', m.namespace, 'dim mono'));
-          card.append(head, el('p', m.content, 'mem-body'));
-          const foot = el('div'); foot.style.display = 'flex'; foot.style.gap = '14px'; foot.style.alignItems = 'center';
-          if (m.evidence_ref) {
-            const ev = el('button', 'Evidence: ' + m.evidence_ref, 'mem-link'); ev.type = 'button';
-            ev.addEventListener('click', () => {
-              const id = String(m.evidence_ref).replace(/^doc:/, '').replaceAll("'", "''");
-              openInWorkbench(`SELECT document_id, digest, kind FROM raw.docs__evidence WHERE document_id = '${id}';`, 'evidence.sql');
-            });
-            foot.append(ev);
-          }
-          if (!m.archived) {
-            const save = async (archive, content) => {
-              try {
-                await api('memory/revise', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: m.id, revision: m.revision, archive, content }) });
-                state.memConfirmId = null; toast(archive ? 'Archived' : 'Saved revision'); renderMemory();
-              } catch (err) { toast(err.message, true); }
-            };
-            const rev = el('button', 'Revise', 'btn ghost sm flush'); rev.type = 'button';
-            rev.addEventListener('click', () => {
-              const f = el('form'); f.style.marginTop = '8px'; f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '8px';
-              const ed = el('textarea', null, 'input'); ed.rows = 3; ed.value = m.content; ed.required = true;
-              const btns = el('div', null, 'toolbar');
-              const sub = el('button', 'Save', 'btn prominent sm'); sub.type = 'submit';
-              const can = el('button', 'Cancel', 'btn sm'); can.type = 'button'; can.addEventListener('click', () => renderMemory());
-              btns.append(sub, can); f.append(ed, btns); f.addEventListener('submit', e => { e.preventDefault(); save(false, ed.value); });
-              rev.disabled = true; card.append(f); ed.focus();
-            });
-            const arch = el('button', 'Archive', 'btn ghost sm flush'); arch.type = 'button';
-            arch.addEventListener('click', () => { state.memConfirmId = m.id; renderMemory(); });
-            foot.append(rev, arch);
-            card.append(foot);
-            if (state.memConfirmId === m.id) {
-              const cb = el('div', null, 'confirm-bar');
-              cb.append(el('span', 'Archive this entry?'));
-              const yes = el('button', 'Confirm', 'btn danger sm'); yes.type = 'button'; yes.addEventListener('click', () => save(true));
-              const no = el('button', 'Cancel', 'btn sm'); no.type = 'button'; no.addEventListener('click', () => { state.memConfirmId = null; renderMemory(); });
-              cb.append(yes, no); card.append(cb);
-            }
-          } else card.append(foot);
-          return card;
-        }));
+
+        const tagWrap = byId('mem-tag-chips');
+        const tags = (f?.tags || []).slice(0, 28);
+        tagWrap.replaceChildren(...(tags.length ? tags.map(t => {
+          const btn = el('button', '#' + t.value, 'mem-pill' + (state.memTag === t.value ? ' active' : '')); btn.type = 'button';
+          btn.title = `${t.count} memories`;
+          btn.addEventListener('click', () => { state.memTag = state.memTag === t.value ? '' : t.value; state.memOffset = 0; renderMemory(); });
+          return btn;
+        }) : [el('span', 'No tags', 'dim')]));
       }
-      byId('mem-search').addEventListener('input', e => { state.memSearch = e.target.value; clearTimeout(memTimer); memTimer = setTimeout(renderMemory, 160); });
-      byId('mem-filter').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { state.memArchived = b.dataset.arch === 'true'; byId('mem-filter').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b)); renderMemory(); }));
+
+      async function loadMemoryDetail(id, collection) {
+        const insp = byId('mem-inspector');
+        if (!id) { emptyBox(insp, 'Memory Reader', 'Select any memory card or graph node to read, edit, link, or archive.'); return; }
+        const fallback = state.memItems.find(x => x.id === id);
+        if (fallback) renderMemoryInspector({ entry: fallback, neighbors: [] });
+        try {
+          const qs = new URLSearchParams({ id });
+          if (collection) qs.set('collection', collection);
+          const detail = await api('memory/item?' + qs);
+          if (state.memSelectedId === id) {
+            state.memSelectedDetail = detail;
+            renderMemoryInspector(detail);
+          }
+        } catch (_) {}
+      }
+
+      function renderMemoryInspector(detail) {
+        const insp = byId('mem-inspector');
+        const m = detail?.entry;
+        if (!m) { emptyBox(insp, 'Memory Reader', 'Select any memory card or graph node to inspect.'); return; }
+        const parts = [el('div', m.title, 'insp-name')];
+        const statusRow = el('div'); statusRow.style.display = 'flex'; statusRow.style.gap = '6px'; statusRow.style.flexWrap = 'wrap'; statusRow.style.alignItems = 'center';
+        statusRow.append(stInline(m.archived ? 'archived' : 'active'));
+        if (m.collection) statusRow.append(el('span', m.collection, 'mem-pill'));
+        if (m.record_kind) statusRow.append(el('span', m.record_kind, 'mem-pill'));
+        parts.push(statusRow);
+
+        const kvs = el('div', null, 'kv-rows');
+        [['Namespace', m.namespace], ['Tier', m.tier || '-'], ['Created', m.created_at ? String(m.created_at).slice(0, 19).replace('T', ' ') : '-'], ['Accesses', m.access_count != null ? String(m.access_count) : '-']].forEach(([k, v]) => {
+          const r = el('div', null, 'kv-row'); r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono')); kvs.append(r);
+        });
+        parts.push(kvs);
+
+        if (m.tags?.length) {
+          const tw = el('div', null, 'mem-pills');
+          m.tags.forEach(t => {
+            const tb = el('button', '#' + t, 'mem-pill'); tb.type = 'button';
+            tb.addEventListener('click', () => { state.memTag = t; state.memOffset = 0; renderMemory(); });
+            tw.append(tb);
+          });
+          parts.push(tw);
+        }
+
+        parts.push(renderMarkdownSafe(m.content));
+
+        if (m.evidence_ref) {
+          const ev = el('button', 'Evidence: ' + m.evidence_ref, 'mem-link'); ev.type = 'button';
+          ev.addEventListener('click', () => {
+            const id = String(m.evidence_ref).replace(/^doc:/, '').replaceAll("'", "''");
+            openInWorkbench(`SELECT document_id, digest, kind FROM raw.docs__evidence WHERE document_id = '${id}';`, 'evidence.sql');
+          });
+          parts.push(ev);
+        }
+
+        const neigh = detail?.neighbors || [];
+        if (neigh.length) {
+          const nh = el('div', 'Connected', 'mem-facet-lbl');
+          const nlist = el('div', null, 'hop-list');
+          neigh.forEach(n => {
+            const chip = el('button', `${n.relation}: ${String(n.label).slice(0, 32)}`, 'hop-chip'); chip.type = 'button';
+            chip.addEventListener('click', () => {
+              if (n.kind === 'memory') { state.memSelectedId = n.id; loadMemoryDetail(n.id, m.collection); }
+              else if (n.kind === 'evidence') {
+                const id = String(n.id).replace(/^doc:/, '').replaceAll("'", "''");
+                openInWorkbench(`SELECT document_id, digest, kind FROM raw.docs__evidence WHERE document_id = '${id}';`, 'evidence.sql');
+              }
+            });
+            nlist.append(chip);
+          });
+          parts.push(nh, nlist);
+        }
+
+        const foot = el('div', null, 'insp-foot'); foot.style.flexWrap = 'wrap';
+        const editBtn = el('button', 'Edit', 'btn sm'); editBtn.type = 'button'; editBtn.addEventListener('click', () => openMemoryEditDrawer(m));
+        const linkBtn = el('button', 'Link', 'btn sm'); linkBtn.type = 'button'; linkBtn.addEventListener('click', () => openMemoryLinkDrawer(m));
+        const graphBtn = el('button', 'Show in Graph', 'btn sm'); graphBtn.type = 'button';
+        graphBtn.addEventListener('click', () => { state.memView = 'graph'; state.memGraphFocus = m.id; state.memSelectedId = m.id; renderMemory(); });
+        const archBtn = el('button', m.archived ? 'Restore' : 'Archive', m.archived ? 'btn prominent sm' : 'btn danger sm'); archBtn.type = 'button';
+        archBtn.addEventListener('click', () => { state.memConfirmId = m.id; renderMemoryInspector(detail); });
+        foot.append(editBtn, linkBtn, graphBtn, archBtn);
+        parts.push(foot);
+
+        if (state.memConfirmId === m.id) {
+          const cb = el('div', null, 'confirm-bar');
+          cb.append(el('span', m.archived ? 'Restore this memory?' : 'Archive this memory?'));
+          const yes = el('button', 'Confirm', m.archived ? 'btn prominent sm' : 'btn danger sm'); yes.type = 'button';
+          yes.addEventListener('click', async () => {
+            try {
+              await api('memory/revise', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: m.id, revision: m.revision, collection: m.collection, archive: !m.archived }) });
+              state.memConfirmId = null; toast(m.archived ? 'Restored' : 'Archived'); renderMemory();
+            } catch (e) { toast(e.message, true); }
+          });
+          const no = el('button', 'Cancel', 'btn sm'); no.type = 'button'; no.addEventListener('click', () => { state.memConfirmId = null; renderMemoryInspector(detail); });
+          cb.append(yes, no); parts.push(cb);
+        }
+        insp.replaceChildren(...parts);
+      }
+
+      function openMemoryCreateDrawer() {
+        const f = el('form'); f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '11px';
+        const cols = (state.memFacets?.collections || []).map(c => c.value);
+        const colL = el('div', null, 'field'); colL.append(el('span', 'Collection'));
+        const colH = el('div'); const colLB = mountListbox(colH, (cols.length ? cols : ['default']).map(c => ({ value: c, label: c })), state.memCol || cols[0] || 'default', () => {});
+        colL.append(colH);
+        const nsL = el('label', 'Namespace', 'field'); const ns = el('input', null, 'input mono'); ns.required = true; ns.value = state.memNs || ''; ns.placeholder = 'scope/team/topic'; nsL.append(ns);
+        const tiL = el('label', 'Title (optional)', 'field'); const ti = el('input', null, 'input'); tiL.append(ti);
+        const cL = el('label', 'Content (Markdown)', 'field'); const cnt = el('textarea', null, 'input mono'); cnt.rows = 6; cnt.required = true; cL.append(cnt);
+        const tgL = el('label', 'Tags (comma-separated)', 'field'); const tg = el('input', null, 'input'); tg.placeholder = 'ops, architecture'; tgL.append(tg);
+        const rkL = el('div', null, 'field'); rkL.append(el('span', 'Kind')); const rkH = el('div'); const rkLB = mountListbox(rkH, ['record', 'state', 'history'].map(k => ({ value: k, label: k })), 'record', () => {}); rkL.append(rkH);
+        const evL = el('label', 'Evidence Ref (optional)', 'field'); const ev = el('input', null, 'input mono'); ev.placeholder = 'doc:...'; evL.append(ev);
+        const sub = el('button', 'Create Memory', 'btn prominent sm'); sub.type = 'submit';
+        f.append(colL, nsL, tiL, cL, tgL, rkL, evL, sub);
+        f.addEventListener('submit', async e => {
+          e.preventDefault(); sub.disabled = true;
+          try {
+            const created = await api('memory/store', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                collection: cols.length ? colLB.getValue() : null,
+                namespace: ns.value.trim(),
+                title: ti.value.trim() || null,
+                content: cnt.value,
+                tags: tg.value.split(',').map(x => x.trim()).filter(Boolean),
+                record_kind: rkLB.getValue(),
+                evidence_ref: ev.value.trim() || null,
+              })
+            });
+            closeDrawer(); state.memSelectedId = created.id; toast('Memory created'); renderMemory();
+          } catch (err) { toast(err.message, true); } finally { sub.disabled = false; }
+        });
+        openDrawer('New Memory', f);
+      }
+
+      function openMemoryEditDrawer(m) {
+        const f = el('form'); f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '11px';
+        const tiL = el('label', 'Title', 'field'); const ti = el('input', null, 'input'); ti.value = m.title || ''; tiL.append(ti);
+        const nsL = el('label', 'Namespace', 'field'); const ns = el('input', null, 'input mono'); ns.value = m.namespace || ''; nsL.append(ns);
+        const cL = el('label', 'Content (Markdown)', 'field'); const cnt = el('textarea', null, 'input mono'); cnt.rows = 7; cnt.required = true; cnt.value = m.content || ''; cL.append(cnt);
+        const tgL = el('label', 'Tags (comma-separated)', 'field'); const tg = el('input', null, 'input'); tg.value = (m.tags || []).join(', '); tgL.append(tg);
+        const evL = el('label', 'Evidence Ref', 'field'); const ev = el('input', null, 'input mono'); ev.value = m.evidence_ref || ''; evL.append(ev);
+        const sub = el('button', 'Save Changes', 'btn prominent sm'); sub.type = 'submit';
+        f.append(tiL, nsL, cL, tgL, evL, sub);
+        f.addEventListener('submit', async e => {
+          e.preventDefault(); sub.disabled = true;
+          try {
+            await api('memory/revise', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                id: m.id, revision: m.revision, collection: m.collection,
+                title: ti.value.trim() || null, namespace: ns.value.trim() || null,
+                content: cnt.value, tags: tg.value.split(',').map(x => x.trim()).filter(Boolean),
+                evidence_ref: ev.value.trim()
+              })
+            });
+            closeDrawer(); toast('Saved memory revision'); renderMemory();
+          } catch (err) { toast(err.message, true); } finally { sub.disabled = false; }
+        });
+        openDrawer('Edit Memory', f);
+      }
+
+      function openMemoryLinkDrawer(m) {
+        const f = el('form'); f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '11px';
+        const pL = el('div', null, 'field'); pL.append(el('span', 'Predicate'));
+        const pH = el('div'); const pLB = mountListbox(pH, ['related_to', 'depends_on', 'supersedes', 'evidence_for', 'part_of'].map(p => ({ value: p, label: p })), 'related_to', () => {}); pL.append(pH);
+        const oL = el('label', 'Target label or entity', 'field'); const obj = el('input', null, 'input'); obj.required = true; oL.append(obj);
+        const tL = el('label', 'Target memory UUID (optional)', 'field'); const tid = el('input', null, 'input mono'); tL.append(tid);
+        const sub = el('button', 'Add Link', 'btn prominent sm'); sub.type = 'submit';
+        f.append(pL, oL, tL, sub);
+        f.addEventListener('submit', async e => {
+          e.preventDefault(); sub.disabled = true;
+          try {
+            await api('memory/link', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: m.id, collection: m.collection, predicate: pLB.getValue(), object: obj.value.trim(), target_id: tid.value.trim() || null })
+            });
+            closeDrawer(); toast('Link added'); loadMemoryDetail(m.id, m.collection);
+            if (state.memView === 'graph') renderMemory();
+          } catch (err) { toast(err.message, true); } finally { sub.disabled = false; }
+        });
+        openDrawer('Link Memory', f);
+      }
+
+      function openUnlockDrawer() {
+        const f = el('form'); f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '12px';
+        f.append(el('p', 'Enter your unlock token to view private memory collections in this browser session.', 'muted'));
+        const tL = el('label', 'Unlock token', 'field'); const tok = el('input', null, 'input'); tok.type = 'password'; tok.required = true; tL.append(tok);
+        const sub = el('button', 'Unlock Private Memory', 'btn prominent sm'); sub.type = 'submit';
+        f.append(tL, sub);
+        f.addEventListener('submit', async e => {
+          e.preventDefault(); sub.disabled = true;
+          try {
+            await api('memory/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: tok.value }) });
+            closeDrawer(); toast('Private collections unlocked'); renderMemory();
+          } catch (err) { toast(err.message, true); } finally { sub.disabled = false; }
+        });
+        openDrawer('Unlock Private Memory', f);
+      }
+
+      async function renderMemory() {
+        const seq = ++state.memoryRenderSeq;
+        mountListbox(byId('mem-sort-lb'), [
+          { value: 'recent', label: 'Recent' },
+          { value: 'used', label: 'Most Used' },
+          { value: 'namespace', label: 'Namespace' },
+        ], state.memSort, v => { state.memSort = v; state.memOffset = 0; renderMemory(); }, 'Sort');
+
+        byId('mem-view-mode').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.view === state.memView));
+        byId('mem-filter').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.state === state.memState));
+        byId('mem-list-wrap').hidden = state.memView !== 'list';
+        byId('mem-graph-wrap').hidden = state.memView !== 'graph';
+
+        const list = byId('mem-list');
+        if (state.memView === 'list') emptyBox(list, 'Loading memory...', 'Fetching context entries.');
+
+        const fQs = new URLSearchParams();
+        if (state.memCol) fQs.set('collection', state.memCol);
+        const qQs = new URLSearchParams({
+          q: state.memSearch, state: state.memState, sort: state.memSort,
+          limit: String(state.memLimit), offset: String(state.memOffset),
+        });
+        if (state.memCol) qQs.set('collection', state.memCol);
+        if (state.memNs) qQs.set('namespace', state.memNs);
+        if (state.memTag) qQs.set('tag', state.memTag);
+        if (state.memKind) qQs.set('record_kind', state.memKind);
+
+        try {
+          const [fRes, pRes] = await Promise.allSettled([api('memory/facets?' + fQs), api('memory?' + qQs)]);
+          if (seq !== state.memoryRenderSeq) return;
+          if (pRes.status === 'rejected') {
+            const e = pRes.reason;
+            if (e?.status === 404 || e?.status === 400) emptyBox(list, 'Memory store not configured', 'Attach a MemoryStoreProvider in your daemon config to browse context entries.');
+            else emptyBox(list, 'Memory unavailable', e?.message || 'Error');
+            return;
+          }
+          const raw = pRes.value;
+          const items = Array.isArray(raw) ? raw : (raw.items || []);
+          state.memItems = items;
+          state.memTotal = Array.isArray(raw) ? items.length : (raw.total ?? items.length);
+          state.memHasMore = Array.isArray(raw) ? false : Boolean(raw.hasMore);
+          state.memUnlocked = Array.isArray(raw) ? true : (raw.unlocked !== false);
+          state.memLockedCols = Array.isArray(raw) ? [] : (raw.lockedCollections || []);
+          if (fRes.status === 'fulfilled') state.memFacets = fRes.value;
+          renderMemoryFacets();
+
+          const lockBar = byId('mem-lock-bar');
+          if (!state.memUnlocked && state.memLockedCols.length) {
+            const ub = el('button', 'Unlock', 'btn capsule prominent sm'); ub.type = 'button'; ub.addEventListener('click', openUnlockDrawer);
+            lockBar.replaceChildren(el('span', `Locked private collections: ${state.memLockedCols.join(', ')}`), ub);
+            lockBar.hidden = false;
+          } else lockBar.hidden = true;
+
+          byId('mem-count').textContent = `${fmtNum(state.memTotal)} entr${state.memTotal === 1 ? 'y' : 'ies'}`;
+
+          if (state.memView === 'graph') {
+            const gQs = new URLSearchParams({ q: state.memSearch, limit: '80', shared_tags: state.memEdgeTypes.shared_tag ? '1' : '0' });
+            if (state.memCol) gQs.set('collection', state.memCol);
+            if (state.memNs) gQs.set('namespace', state.memNs);
+            if (state.memGraphFocus) gQs.set('focus', state.memGraphFocus);
+            const gData = await api('memory/graph?' + gQs);
+            if (seq !== state.memoryRenderSeq) return;
+            state.memGraph = gData;
+            renderMemoryGraph();
+            loadMemoryDetail(state.memSelectedId || items[0]?.id, items[0]?.collection);
+            return;
+          }
+
+          if (!items.length) { emptyBox(list, 'No matching entries', 'Try clearing filters or adding a new memory.'); byId('mem-pager').hidden = true; loadMemoryDetail(null); return; }
+          list.replaceChildren(...items.map(m => {
+            const card = el('article', null, 'mem-card' + (state.memSelectedId === m.id ? ' sel' : ''));
+            const head = el('div', null, 'mem-head');
+            head.append(el('span', m.title, 'mem-title'), el('span', memNsLabel(m.namespace), 'dim mono'));
+            card.append(head, el('p', m.content, 'mem-snippet'));
+            const meta = el('div', null, 'mem-meta-row');
+            if (m.collection) meta.append(el('span', m.collection, 'mem-pill'));
+            if (m.record_kind) meta.append(el('span', m.record_kind));
+            (m.tags || []).slice(0, 3).forEach(t => meta.append(el('span', '#' + t, 'mono')));
+            if (m.evidence_ref) meta.append(el('span', 'evidence'));
+            if (m.archived) meta.append(stInline('archived'));
+            card.append(meta);
+            card.addEventListener('click', () => {
+              state.memSelectedId = m.id;
+              list.querySelectorAll('.mem-card').forEach(c => c.classList.toggle('sel', c === card));
+              loadMemoryDetail(m.id, m.collection);
+            });
+            return card;
+          }));
+
+          const pager = byId('mem-pager');
+          const showPager = state.memOffset > 0 || state.memHasMore;
+          pager.hidden = !showPager;
+          if (showPager) {
+            const start = state.memOffset + 1;
+            const end = state.memOffset + items.length;
+            byId('mem-page-info').textContent = `${start}-${end} of ${fmtNum(state.memTotal)}`;
+            byId('mem-prev').disabled = state.memOffset === 0;
+            byId('mem-next').disabled = !state.memHasMore;
+          }
+          if (!state.memSelectedId || !items.some(x => x.id === state.memSelectedId)) {
+            state.memSelectedId = items[0].id;
+            list.querySelector('.mem-card')?.classList.add('sel');
+          }
+          loadMemoryDetail(state.memSelectedId, items.find(x => x.id === state.memSelectedId)?.collection);
+        } catch (err) {
+          if (seq === state.memoryRenderSeq) emptyBox(list, 'Memory unavailable', err.message);
+        }
+      }
+
+      byId('mem-search').addEventListener('input', e => {
+        state.memSearch = e.target.value; state.memOffset = 0;
+        byId('mem-search-clear').hidden = !state.memSearch;
+        clearTimeout(memTimer); memTimer = setTimeout(renderMemory, 180);
+      });
+      byId('mem-search-clear').addEventListener('click', () => { state.memSearch = ''; byId('mem-search').value = ''; state.memOffset = 0; renderMemory(); });
+      byId('mem-clear-filters').addEventListener('click', () => {
+        state.memCol = ''; state.memNs = ''; state.memTag = ''; state.memKind = ''; state.memSearch = ''; state.memGraphFocus = null; state.memOffset = 0;
+        byId('mem-search').value = ''; renderMemory();
+      });
+      byId('mem-view-mode').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { state.memView = b.dataset.view; state.memGraphFocus = null; renderMemory(); }));
+      byId('mem-filter').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { state.memState = b.dataset.state; state.memOffset = 0; renderMemory(); }));
+      byId('mem-new-btn').addEventListener('click', openMemoryCreateDrawer);
+      byId('mem-prev').addEventListener('click', () => { state.memOffset = Math.max(0, state.memOffset - state.memLimit); renderMemory(); });
+      byId('mem-next').addEventListener('click', () => { if (state.memHasMore) { state.memOffset += state.memLimit; renderMemory(); } });
+      byId('mem-edge-filters').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+        const k = b.dataset.edge;
+        state.memEdgeTypes[k] = !state.memEdgeTypes[k];
+        b.classList.toggle('active', state.memEdgeTypes[k]);
+        if (k === 'shared_tag') renderMemory(); else renderMemoryGraph();
+      }));
+      byId('mg-in').addEventListener('click', () => { state.memGraphZoom = Math.min(2.4, state.memGraphZoom * 1.18); applyMemGraphTransform(); });
+      byId('mg-out').addEventListener('click', () => { state.memGraphZoom = Math.max(0.25, state.memGraphZoom / 1.18); applyMemGraphTransform(); });
+      byId('mg-fit').addEventListener('click', fitMemGraph);
+      let memPan = null;
+      byId('mem-graph-wrap').addEventListener('pointerdown', e => {
+        if (e.target.closest('.mem-node') || e.target.closest('.graph-hud') || e.target.closest('.mem-edge-filters')) return;
+        memPan = { x: e.clientX - state.memGraphPan.x, y: e.clientY - state.memGraphPan.y };
+        byId('mem-graph-wrap').classList.add('panning');
+      });
+      window.addEventListener('pointermove', e => {
+        if (!memPan) return;
+        state.memGraphPan.x = e.clientX - memPan.x; state.memGraphPan.y = e.clientY - memPan.y;
+        applyMemGraphTransform();
+      });
+      window.addEventListener('pointerup', () => { memPan = null; byId('mem-graph-wrap').classList.remove('panning'); });
+      byId('mem-graph-wrap').addEventListener('wheel', e => {
+        if (!(e.metaKey || e.ctrlKey)) return;
+        e.preventDefault();
+        state.memGraphZoom = Math.min(2.4, Math.max(0.25, state.memGraphZoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+        applyMemGraphTransform();
+      }, { passive: false });
 
       // 6. SETTINGS (monotonic opsRenderSeq guard + Promise.allSettled)
       async function renderSettings() {
@@ -1446,6 +2072,7 @@ enum EmbeddedUIScript {
           } catch (e) { if (seq === state.opsRenderSeq) emptyBox(body, 'Variables unavailable', e.message); }
         } else if (state.setSec === 'xcom') {
           byId('set-heading').textContent = 'XCom Browser';
+          const pushBtn = el('button', '+ Push XCom', 'btn capsule prominent sm'); pushBtn.type = 'button'; pushBtn.addEventListener('click', openXComDrawer); acts.append(pushBtn);
           try {
             const xcom = await api('xcom?limit=200');
             if (seq !== state.opsRenderSeq) return;
@@ -1480,6 +2107,17 @@ enum EmbeddedUIScript {
           if (seq !== state.opsRenderSeq) return;
           if (iR.status === 'rejected') { emptyBox(body, 'System unavailable', iR.reason?.message || 'Error'); return; }
           const info = iR.value, runs = rR.status === 'fulfilled' ? rR.value : [];
+          const grid = el('div', null, 'stat-grid');
+          [
+            ['Version', info.version || '-'],
+            ['Models', String(info.models_count ?? state.models.length ?? '-')],
+            ['Jobs', String(info.jobs_count ?? state.jobs.length ?? '-')],
+            ['Memory Free', info.available_memory_mb != null ? (Number(info.available_memory_mb) / 1024).toFixed(1) + ' GB' : '-'],
+          ].forEach(([lbl, val]) => {
+            const c = el('div', null, 'stat-card');
+            c.append(el('div', val, 'stat-val'), el('div', lbl, 'stat-lbl'));
+            grid.append(c);
+          });
           const tbl = el('table', null, 'dt');
           const hr = tbl.createTHead().insertRow(); ['Pool', 'Active', 'Utilization'].forEach(h => hr.append(el('th', h)));
           const tb = tbl.createTBody();
@@ -1489,8 +2127,29 @@ enum EmbeddedUIScript {
             const tr = tb.insertRow(); const m = el('div', null, 'meter'); const f = el('div', null, 'meter-fill'); f.style.width = Math.min(100, Math.round((act / cap) * 100)) + '%'; m.append(f);
             const tdM = tr.insertCell(); tdM.append(m); tr.replaceChildren(el('td', p, 'mono'), el('td', `${act} / ${cap}`, 'num muted'), tdM);
           });
-          body.replaceChildren(tbl);
+          body.replaceChildren(grid, tbl);
         }
+      }
+
+      function openXComDrawer() {
+        const f = el('form'); f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '12px';
+        const dL = el('label', 'DAG ID', 'field'); const d = el('input', null, 'input mono'); d.required = true; dL.append(d);
+        const rL = el('label', 'Run ID', 'field'); const r = el('input', null, 'input mono'); r.value = 'manual'; rL.append(r);
+        const tL = el('label', 'Task ID', 'field'); const t = el('input', null, 'input mono'); t.required = true; tL.append(t);
+        const kL = el('label', 'Key', 'field'); const k = el('input', null, 'input mono'); k.required = true; kL.append(k);
+        const vL = el('label', 'Value (JSON or text)', 'field'); const v = el('textarea', null, 'input mono'); v.rows = 3; v.required = true; vL.append(v);
+        const sub = el('button', 'Push XCom', 'btn prominent sm'); sub.type = 'submit';
+        f.append(dL, rL, tL, kL, vL, sub);
+        f.addEventListener('submit', async e => {
+          e.preventDefault();
+          let parsed = v.value;
+          try { parsed = JSON.parse(v.value); } catch (_) {}
+          try {
+            await api('xcom', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dagID: d.value.trim(), runID: r.value.trim() || 'manual', taskID: t.value.trim(), key: k.value.trim(), value: parsed }) });
+            closeDrawer(); toast('Pushed XCom ' + k.value.trim()); renderSettings();
+          } catch (err) { toast(err.message, true); }
+        });
+        openDrawer('Push XCom Payload', f);
       }
 
       function openSecretDrawer(presetName, presetNS) {

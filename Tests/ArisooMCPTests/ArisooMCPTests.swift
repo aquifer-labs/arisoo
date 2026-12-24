@@ -285,7 +285,7 @@ struct ArisooMCPTests {
       "arisoo_catalog", "arisoo_query", "arisoo_freshness", "arisoo_lineage", "arisoo_runs",
       "arisoo_sources",
     ]
-    let author = ["arisoo_propose_model", "arisoo_apply_model", "arisoo_trigger"]
+    let author = ["arisoo_propose_model", "arisoo_apply_model", "arisoo_execute_write", "arisoo_trigger"]
     let semantic = ["arisoo_semantic_search", "arisoo_semantic_get", "arisoo_metric_query",
       "arisoo_rag_search"]
     #expect(names == (mode == .readOnly
