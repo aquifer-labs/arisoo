@@ -24,306 +24,287 @@ enum EmbeddedUI {
     </style>
     </head>
     <body>
-    <div class="shell">
-      <header class="topbar">
-        <div class="brand-group">
-          <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M12 2.5C9.2 6.3 5 10.1 5 14.3a7 7 0 0 0 14 0c0-4.2-4.2-8-7-11.8z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
-            <path d="M7.8 14.6c1.6-1.2 2.7 1.2 4.2 0s2.6-1.2 4.2 0" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round"/>
-            <path d="M8.8 17.5c1.2-.8 2.1.8 3.2 0s2-.8 3.2 0" fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.3" stroke-linecap="round"/>
+    <div class="app">
+      <!-- Slim Discord-style Floating Liquid Glass Left Icon Rail -->
+      <aside class="rail glass" aria-label="Primary navigation">
+        <div class="rail-brand" title="Arisoo · %PROJECT_NAME%">
+          <svg viewBox="0 0 28 28" aria-hidden="true">
+            <path d="M14 2.8C10.5 7.4 5.5 11.9 5.5 16.9a8.5 8.5 0 0 0 17 0c0-5-5-9.5-8.5-14.1z" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.7" stroke-linejoin="round"/>
+            <path d="M8.8 17.2c1.9-1.4 3.3 1.4 5.2 0s3.3-1.4 5.2 0" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M10.2 20.6c1.4-.9 2.4.9 3.8 0s2.4-.9 3.8 0" fill="none" stroke="var(--accent)" stroke-opacity="0.55" stroke-width="1.4" stroke-linecap="round"/>
           </svg>
-          <span class="brand-word">Arisoo</span>
-          <span class="brand-sep">/</span>
-          <h1 class="brand-project">%PROJECT_NAME%</h1>
-          <span class="brand-sep">/</span>
-          <span id="crumb" class="crumb-text">Overview &amp; Runs</span>
         </div>
-        <div class="topbar-actions">
-          <button type="button" id="cmd-open" class="btn subtle sm" title="Jump to any view, pipeline, or model">Search <span class="kbd">Cmd+K</span></button>
-          <div id="refresh-listbox"></div>
-          <span id="tenant-count" class="meta-inline" aria-live="polite"></span>
-          <span id="health" class="status-inline" role="status"><span class="status-dot"></span><span id="engine-pill">checking</span></span>
-          <button type="button" id="theme-toggle" class="btn sm" aria-label="Toggle color theme">Dark</button>
-        </div>
-      </header>
 
-      <div id="body-frame" class="body-frame">
-        <aside class="rail" aria-label="Primary navigation">
-          <nav class="rail-nav" role="tablist" aria-label="Workspace views">
-            <button type="button" role="tab" class="rail-tab" id="tab-overview" aria-controls="overview" aria-selected="true" title="Overview and Run Matrix">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg>
-              <span class="rail-label">Overview &amp; Runs</span>
-              <span class="rail-count" id="badge-overview"></span>
-            </button>
-            <button type="button" role="tab" class="rail-tab" id="tab-lineage" aria-controls="lineage-view" aria-selected="false" tabindex="-1" title="Hydrologic Lineage Graph">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="2.2"/><circle cx="19" cy="6" r="2.2"/><circle cx="19" cy="18" r="2.2"/><path d="M7.2 11.4c4 0 4.5-5.4 9.6-5.4M7.2 12.6c4 0 4.5 5.4 9.6 5.4"/></svg>
-              <span class="rail-label">Lineage</span>
-              <span class="rail-count" id="badge-lineage"></span>
-            </button>
-            <button type="button" role="tab" class="rail-tab" id="tab-explain" aria-controls="explain-view" aria-selected="false" tabindex="-1" title="Readable EXPLAIN Visualizer">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h7"/><path d="M18 4v4M16 6h4"/></svg>
-              <span class="rail-label">EXPLAIN</span>
-            </button>
-            <button type="button" role="tab" class="rail-tab" id="tab-sql" aria-controls="sql" aria-selected="false" tabindex="-1" title="ArisooSQL IDE Workbench">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l5 5-5 5M12 17h7"/></svg>
-              <span class="rail-label">ArisooSQL</span>
-            </button>
-            <button type="button" role="tab" class="rail-tab" id="tab-catalog" aria-controls="catalog-view" aria-selected="false" tabindex="-1" title="Catalog, Models, and Audits">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.66 3.58 3 8 3s8-1.34 8-3V6M4 12v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
-              <span class="rail-label">Catalog</span>
-              <span class="rail-count" id="badge-catalog"></span>
-            </button>
-            <button type="button" role="tab" class="rail-tab" id="tab-memory" aria-controls="memory" aria-selected="false" tabindex="-1" title="Memory, Context, and Operations">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h14"/><circle cx="19" cy="12" r="2"/></svg>
-              <span class="rail-label">Memory &amp; Ops</span>
-            </button>
-          </nav>
-          <div class="rail-foot">
-            <button type="button" id="rail-collapse" class="rail-tab rail-collapse-btn" title="Toggle sidebar ([)">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
-              <span class="rail-collapse-text">Collapse</span>
-            </button>
+        <nav class="rail-nav" role="tablist" aria-label="Spaces">
+          <button type="button" role="tab" class="rail-btn" id="tab-home" aria-controls="space-home" aria-selected="true" title="Home" data-tip="Home">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+          </button>
+          <button type="button" role="tab" class="rail-btn" id="tab-assets" aria-controls="space-assets" aria-selected="false" tabindex="-1" title="Assets" data-tip="Assets">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          </button>
+          <button type="button" role="tab" class="rail-btn" id="tab-workbench" aria-controls="space-workbench" aria-selected="false" tabindex="-1" title="Workbench" data-tip="Workbench">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l5 5-5 5M12 17h7"/></svg>
+          </button>
+          <button type="button" role="tab" class="rail-btn" id="tab-pipelines" aria-controls="space-pipelines" aria-selected="false" tabindex="-1" title="Pipelines" data-tip="Pipelines">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.2"/><circle cx="18" cy="6" r="2.2"/><circle cx="18" cy="18" r="2.2"/><path d="M8.2 6h7.6M6 8.2v6.3a3.5 3.5 0 0 0 3.5 3.5h6.3"/></svg>
+          </button>
+          <button type="button" role="tab" class="rail-btn" id="tab-memory" aria-controls="space-memory" aria-selected="false" tabindex="-1" title="Memory" data-tip="Memory">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M8 12h8M12 8v8"/></svg>
+          </button>
+        </nav>
+
+        <div class="rail-util">
+          <button type="button" class="rail-btn" id="cmd-open" title="Quick jump (Cmd+K)" data-tip="Search Cmd+K">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
+          </button>
+          <button type="button" class="rail-btn" id="theme-toggle" title="Switch theme" data-tip="Theme">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+          </button>
+          <button type="button" role="tab" class="rail-btn" id="tab-settings" aria-controls="space-settings" aria-selected="false" tabindex="-1" title="Settings" data-tip="Settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1-1.9 1.9-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V20h-2.6v-.2a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1-1.9-1.9.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H4v-2.6h.2a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1 1.9-1.9.1.1a1.6 1.6 0 0 0 1.8.3 1.6 1.6 0 0 0 1-1.5V4h2.6v.2a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1 1.9 1.9-.1.1a1.6 1.6 0 0 0-.3 1.8 1.6 1.6 0 0 0 1.5 1H20v2.6h-.2a1.6 1.6 0 0 0-1.5 1z"/></svg>
+          </button>
+        </div>
+      </aside>
+
+      <main class="stage">
+        <!-- 1. HOME -->
+        <section id="space-home" class="space col scroll" role="tabpanel" aria-labelledby="tab-home">
+          <div class="home-wrap">
+            <div class="home-hero">
+              <div class="home-ring-group">
+                <svg id="home-ring" class="health-ring" viewBox="0 0 88 88" role="img" aria-label="Cluster health">
+                  <circle cx="44" cy="44" r="36" fill="none" stroke="var(--line)" stroke-width="6"/>
+                  <circle id="home-ring-arc" cx="44" cy="44" r="36" fill="none" stroke="var(--accent)" stroke-width="6" stroke-linecap="round" stroke-dasharray="226 226" transform="rotate(-90 44 44)"/>
+                  <text id="home-ring-text" x="44" y="48" text-anchor="middle" fill="var(--ink)" font-size="16" font-weight="700" font-family="var(--font-sans)">-</text>
+                </svg>
+                <div>
+                  <h1 class="home-title">%PROJECT_NAME%</h1>
+                  <p id="home-sub" class="home-sub">Loading cluster pulse and model freshness status.</p>
+                </div>
+              </div>
+              <div class="home-stats">
+                <div class="h-stat"><span id="hs-assets" class="h-stat-v num">-</span><span class="h-stat-l">Assets</span></div>
+                <div class="h-stat"><span id="hs-stale" class="h-stat-v num">-</span><span class="h-stat-l">Stale SLAs</span></div>
+                <div class="h-stat"><span id="hs-dur" class="h-stat-v num">-</span><span class="h-stat-l">Median run</span></div>
+                <div class="h-stat"><span id="hs-mem" class="h-stat-v num">-</span><span class="h-stat-l">Memory free</span></div>
+              </div>
+            </div>
+
+            <div>
+              <div class="sec-row">
+                <h2>Needs Attention</h2>
+                <button type="button" class="btn capsule sm" id="home-open-pipelines">Open Pipelines</button>
+              </div>
+              <div class="attn-grid" id="home-attn"></div>
+            </div>
+
+            <div>
+              <div class="sec-row">
+                <h2>Domains</h2>
+                <button type="button" class="btn ghost sm" id="home-open-assets">Browse Assets</button>
+              </div>
+              <div class="domain-cards" id="home-domains"></div>
+            </div>
+
+            <div>
+              <div class="sec-row">
+                <h2>Top Active Pipelines</h2>
+                <span class="muted num">Last 14 runs per job</span>
+              </div>
+              <div class="table-scroll hug" id="home-mini-grid"></div>
+            </div>
           </div>
-        </aside>
+        </section>
 
-        <main class="workspace">
-          <!-- 1. OVERVIEW & RUNS -->
-          <section id="overview" class="panel panel-pad" role="tabpanel" aria-labelledby="tab-overview">
-            <div class="hero-stat-band">
-              <div class="lead-metric">
-                <span id="ov-rate" class="lead-num">-</span>
-                <p id="ov-summary" class="lead-summary">Loading pipeline execution metrics and model freshness status.</p>
-              </div>
-              <div class="inline-metrics">
-                <div class="inline-stat">
-                  <span class="inline-stat-val num" id="ov-failed">-</span>
-                  <span class="inline-stat-lbl">Failed runs</span>
-                </div>
-                <div class="inline-stat">
-                  <span class="inline-stat-val num" id="ov-stale">-</span>
-                  <span class="inline-stat-lbl">Stale SLAs</span>
-                </div>
-                <div class="inline-stat">
-                  <span class="inline-stat-val num" id="ov-dur">-</span>
-                  <span class="inline-stat-lbl">Median duration</span>
-                </div>
-                <div class="inline-stat">
-                  <span class="inline-stat-val num" id="ov-mem">-</span>
-                  <span class="inline-stat-lbl">Memory free</span>
-                </div>
-              </div>
-            </div>
+        <!-- 2. ASSETS (Domains + River Graph + Assets + Semantic + Audits + Floating Glass Inspector) -->
+        <section id="space-assets" class="space" role="tabpanel" aria-labelledby="tab-assets" hidden>
+          <aside class="side-sheet glass" aria-label="Domains">
+            <h2 class="side-title">Domains</h2>
+            <input type="search" id="asset-dom-search" class="side-search" placeholder="Search domains...">
+            <div class="side-list" id="asset-dom-list"></div>
+          </aside>
 
-            <div class="fresh-strip" aria-label="Live freshness strip">
-              <div class="fresh-items" id="fresh-strip-items"></div>
-              <div class="fresh-actions">
-                <div class="seg" id="ov-window" role="group" aria-label="Time window">
-                  <button type="button" data-win="6h">6h</button>
-                  <button type="button" data-win="24h" class="active">24h</button>
-                  <button type="button" data-win="7d">7d</button>
-                  <button type="button" data-win="all">All</button>
-                </div>
-                <button type="button" id="ov-primary-cta" class="btn primary sm">Refresh</button>
+          <div class="assets-center">
+            <div class="capsule-bar">
+              <div class="capsule-group glass" id="asset-sub-nav" role="group" aria-label="Asset subview">
+                <button type="button" class="cap-btn active" data-sub="graph">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 11.4c4 0 4.5-5.4 10-5.4M7 12.6c4 0 4.5 5.4 10 5.4"/></svg>
+                  <span>River Graph</span>
+                </button>
+                <button type="button" class="cap-btn" data-sub="list">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 10h16M10 4v16"/></svg>
+                  <span>Assets</span>
+                </button>
+                <button type="button" class="cap-btn" data-sub="semantic">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19h16M7 15l4-5 4 3 4-6"/></svg>
+                  <span>Semantic</span>
+                </button>
+                <button type="button" class="cap-btn" data-sub="audits">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 12l2 2 4-4"/><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+                  <span>Audits</span>
+                </button>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button type="button" class="btn capsule sm" id="asset-run-audits" hidden>Run Audits</button>
+                <button type="button" class="btn capsule sm" id="asset-plan-btn">Plan</button>
+                <button type="button" class="btn capsule sm" id="asset-cmd-btn"><span class="kbd" style="border:0;background:transparent;padding:0;">Cmd+K</span></button>
+                <button type="button" class="btn capsule prominent sm" id="asset-materialize">Materialize</button>
               </div>
             </div>
 
-            <div class="sec-head">
-              <h2>Run Matrix</h2>
-              <div class="toolbar">
-                <div class="seg" id="matrix-mode" role="group" aria-label="Matrix display mode">
-                  <button type="button" data-mode="status" class="active">Status cells</button>
-                  <button type="button" data-mode="duration">Duration bars</button>
-                </div>
-                <div id="matrix-pool-lb"></div>
+            <div id="asset-graph-wrap" class="graph-canvas">
+              <div id="asset-graph-mount"></div>
+              <span id="asset-graph-note" class="graph-note"></span>
+              <div class="graph-hud glass">
+                <button type="button" class="cap-btn" id="g-out" style="padding:0 10px;" aria-label="Zoom out">-</button>
+                <span id="g-pct" class="num muted" style="min-width:40px;text-align:center;font-size:12.5px;">100%</span>
+                <button type="button" class="cap-btn" id="g-in" style="padding:0 10px;" aria-label="Zoom in">+</button>
+                <button type="button" class="cap-btn" id="g-fit" style="padding:0 10px;">Fit</button>
               </div>
             </div>
-            <div class="matrix-wrap" id="run-matrix"></div>
 
-            <div class="sec-head">
-              <h2>Recent Runs</h2>
-              <div class="seg" id="runs-filter" role="group" aria-label="Filter recent runs">
-                <button type="button" data-st="all" class="active">All</button>
-                <button type="button" data-st="failed">Failed</button>
-                <button type="button" data-st="running">Running</button>
-                <button type="button" data-st="succeeded">Succeeded</button>
-              </div>
-            </div>
-            <div class="data-table-wrap" id="recent-runs"></div>
-          </section>
+            <div id="asset-table-wrap" class="table-scroll" hidden></div>
+          </div>
 
-          <!-- 2. HYDROLOGIC LINEAGE GRAPH -->
-          <section id="lineage-view" class="panel" role="tabpanel" aria-labelledby="tab-lineage" hidden>
-            <div class="lineage-bar">
-              <div class="toolbar">
-                <div class="seg" id="dag-mode" role="group" aria-label="Lineage layout mode">
-                  <button type="button" data-mode="river" class="active">River flow</button>
-                  <button type="button" data-mode="domain">Domain map</button>
-                  <button type="button" data-mode="focus">Focused asset</button>
-                </div>
-                <div class="seg" id="dag-dir" role="group" aria-label="Trace direction">
-                  <button type="button" data-dir="both" class="active">Both</button>
-                  <button type="button" data-dir="up">Upstream</button>
-                  <button type="button" data-dir="down">Downstream</button>
-                  <button type="button" data-dir="hop1">1-Hop</button>
-                </div>
-                <input type="search" id="dag-search" class="input" placeholder="Find asset..." style="width: 190px;">
-              </div>
-              <div class="toolbar">
-                <button type="button" id="dag-zoom-out" class="btn sm" aria-label="Zoom out">-</button>
-                <span id="dag-zoom-readout" class="muted num" style="min-width: 44px; text-align: center;">100%</span>
-                <button type="button" id="dag-zoom-in" class="btn sm" aria-label="Zoom in">+</button>
-                <button type="button" id="dag-fit" class="btn sm">Fit</button>
-              </div>
-            </div>
-            <div id="lineage-stage" class="lineage-stage">
-              <div id="lineage-canvas" class="lineage-canvas-wrap">
-                <div id="lineage"></div>
-                <div id="lineage-hint" class="lineage-status-bar">Loading lineage graph...</div>
-              </div>
-              <aside id="dag-inspector" class="inspector" aria-label="Asset inspector" hidden></aside>
-            </div>
-          </section>
+          <aside id="asset-inspector" class="inspector-sheet glass" aria-label="Asset inspector"></aside>
+        </section>
 
-          <!-- 3. READABLE EXPLAIN VISUALIZER -->
-          <section id="explain-view" class="panel panel-pad" role="tabpanel" aria-labelledby="tab-explain" hidden>
-            <div class="sec-head">
-              <h2>Execution Plan</h2>
-              <div class="toolbar">
-                <div class="seg" id="explain-mode" role="group" aria-label="Explain mode">
-                  <button type="button" data-view="tree" class="active">Operator tree</button>
-                  <button type="button" data-view="flow">Cost flow graph</button>
-                  <button type="button" data-view="raw">Raw JSON</button>
-                </div>
-                <button type="button" id="explain-fit" class="btn sm" hidden>Fit</button>
-                <button type="button" id="explain-run-analyze" class="btn sm">Run Analyze</button>
-                <button type="button" id="explain-open-sql" class="btn sm">Edit in ArisooSQL</button>
-              </div>
+        <!-- 3. WORKBENCH (Schema Sidebar + Syntax Highlighted ArisooSQL + Unified Results / Explain / Flow / Raw / Diff) -->
+        <section id="space-workbench" class="space" role="tabpanel" aria-labelledby="tab-workbench" hidden>
+          <aside id="wb-schema-sheet" class="side-sheet glass" aria-label="Schemas">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <h2 class="side-title">Schemas</h2>
+              <button type="button" id="wb-cat-reload" class="btn ghost sm">Reload</button>
             </div>
-            <div id="explain-summary" class="explain-summary"></div>
-            <div id="explain-body"></div>
-          </section>
+            <input type="search" id="wb-cat-search" class="side-search" placeholder="Search schemas...">
+            <div class="side-list" id="wb-cat-tree"></div>
+          </aside>
 
-          <!-- 4. ARISOOSQL IDE WORKBENCH -->
-          <section id="sql" class="panel" role="tabpanel" aria-labelledby="tab-sql" hidden>
-            <div id="ide-shell" class="ide-shell">
-              <aside class="ide-sidebar" aria-label="Catalog schema browser">
-                <div class="sec-head" style="margin-bottom: 4px;">
-                  <strong style="font-size: var(--text-sub);">Catalog</strong>
-                  <button type="button" id="ide-cat-refresh" class="btn ghost sm">Reload</button>
-                </div>
-                <input type="search" id="ide-cat-search" class="input" placeholder="Filter tables...">
-                <div id="catalog-tree"></div>
-              </aside>
-              <div class="ide-main">
-                <div class="ide-tabs" id="ide-tabs"></div>
-                <div class="ide-editor-wrap">
-                  <textarea id="query" class="ide-textarea" spellcheck="false" aria-label="ArisooSQL editor" placeholder="SELECT * FROM ... or ArisooSQL: $a = SELECT 1 AS x, 2 AS y; SELECT * WITHOUT (y) FROM $a;"></textarea>
-                  <div id="sql-completions" class="ide-completions" hidden></div>
-                </div>
-                <div class="ide-action-bar">
-                  <div class="toolbar">
-                    <button type="button" id="ide-toggle-cat" class="btn ghost sm">Catalog</button>
-                    <button type="button" id="ide-run" class="btn primary sm" title="Execute read-only query (Cmd+Enter)">Run query</button>
-                    <button type="button" id="ide-format" class="btn sm" title="Format and compile diff (Cmd+Shift+F)">Format diff</button>
-                    <button type="button" id="ide-explain-btn" class="btn sm">Explain</button>
-                    <button type="button" id="ide-analyze-btn" class="btn ghost sm">Analyze</button>
-                    <button type="button" id="ide-comment-btn" class="btn ghost sm" title="Toggle SQL line comment (Cmd+/)">Comment</button>
-                    <div id="ide-limit-lb"></div>
-                  </div>
-                  <div class="toolbar">
-                    <input type="search" id="ide-result-filter" class="input" placeholder="Filter rows..." style="width: 150px;" hidden>
-                    <output id="ide-receipt" class="ide-receipt">Ready. Press Cmd+Enter to execute.</output>
-                    <button type="button" id="ide-copy-tsv" class="btn ghost sm" hidden>Copy TSV</button>
-                    <button type="button" id="ide-export-csv" class="btn ghost sm" hidden>CSV</button>
-                  </div>
-                </div>
-                <div id="ide-diff" class="ide-diff" hidden></div>
-                <div class="ide-results" id="query-result"></div>
-                <div id="ide-history" class="ide-history" hidden>
-                  <div class="insp-k" style="margin-bottom: 6px;">Recent queries</div>
-                  <div id="ide-history-list" class="toolbar"></div>
+          <div class="wb-main">
+            <div class="wb-editor-card">
+              <div class="wb-top">
+                <div class="wb-tabs" id="wb-tabs"></div>
+                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                  <button type="button" class="btn capsule prominent sm" id="wb-run" title="Execute query (Cmd+Enter)">Run Query</button>
+                  <button type="button" class="btn capsule sm" id="wb-format" title="Format &amp; compile diff (Cmd+Shift+F)">Format</button>
+                  <button type="button" class="btn capsule sm" id="wb-explain">Explain</button>
+                  <button type="button" class="btn capsule sm" id="wb-analyze">Analyze</button>
                 </div>
               </div>
+              <div class="wb-code-wrap">
+                <pre id="wb-pre" class="wb-pre" aria-hidden="true"></pre>
+                <textarea id="wb-textarea" class="wb-textarea" spellcheck="false" aria-label="ArisooSQL editor"></textarea>
+                <div id="sql-completions" class="wb-comp glass-strong" hidden></div>
+              </div>
             </div>
-          </section>
 
-          <!-- 5. CATALOG & MODELS -->
-          <section id="catalog-view" class="panel" role="tabpanel" aria-labelledby="tab-catalog" hidden>
-            <div id="cat-split" class="split-catalog">
-              <div class="panel-pad">
-                <div class="sec-head">
-                  <h2>Catalog</h2>
-                  <div class="toolbar">
-                    <div class="seg" id="cat-sub" role="group" aria-label="Catalog view">
-                      <button type="button" data-sub="objects" class="active">Objects</button>
-                      <button type="button" data-sub="models">Models</button>
-                      <button type="button" data-sub="metrics">Semantic metrics</button>
-                      <button type="button" data-sub="audits">Audits</button>
-                      <button type="button" data-sub="plan">Plan</button>
-                    </div>
-                    <input type="search" id="cat-search" class="input" placeholder="Search catalog..." style="width: 190px;">
-                    <div id="cat-layer-lb"></div>
-                    <div id="cat-type-lb"></div>
-                  </div>
+            <div class="wb-lower">
+              <div class="capsule-bar">
+                <div class="capsule-group glass" id="wb-lower-tabs" role="group" aria-label="Output view">
+                  <button type="button" class="cap-btn" data-out="results">Results</button>
+                  <button type="button" class="cap-btn active" data-out="tree">Explain Tree</button>
+                  <button type="button" class="cap-btn" data-out="flow">Cost Flow</button>
+                  <button type="button" class="cap-btn" data-out="raw">Raw JSON</button>
+                  <button type="button" class="cap-btn" data-out="diff">Format Diff</button>
                 </div>
-                <div class="toolbar" style="margin-bottom: 12px;">
-                  <button type="button" id="cat-plan-btn" class="btn sm">Plan All</button>
-                  <button type="button" id="cat-audit-btn" class="btn sm">Run Audits</button>
-                  <button type="button" id="cat-apply-btn" class="btn primary sm">Apply All</button>
-                  <button type="button" id="cat-propose-btn" class="btn ghost sm">Propose Model</button>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span id="wb-receipt" class="muted num" style="font-size:var(--text-sub);">Ready. Press Cmd+Enter to execute.</span>
+                  <div id="wb-limit-lb"></div>
+                  <button type="button" class="btn capsule sm" id="wb-fit-flow" hidden>Fit</button>
+                  <button type="button" class="btn capsule sm" id="wb-copy-tsv" hidden>TSV</button>
+                  <button type="button" class="btn capsule sm" id="wb-export-csv" hidden>CSV</button>
                 </div>
-                <div id="cat-output" style="margin-bottom: 12px;" hidden></div>
-                <div id="cat-content"></div>
               </div>
-              <aside id="cat-inspector" class="inspector" aria-label="Object detail inspector" hidden></aside>
+              <div class="wb-lower-body" id="wb-lower-body"></div>
             </div>
-          </section>
+          </div>
+        </section>
 
-          <!-- 6. MEMORY & OPERATIONS -->
-          <section id="memory" class="panel panel-pad" role="tabpanel" aria-labelledby="tab-memory" hidden>
-            <div class="sec-head">
-              <h2>Memory &amp; Operations</h2>
-              <div class="seg" id="ops-sub" role="group" aria-label="Operations section">
-                <button type="button" data-sub="memory" class="active">Memory &amp; context</button>
-                <button type="button" data-sub="jobs">Jobs &amp; schedules</button>
-                <button type="button" data-sub="vars">Variables</button>
-                <button type="button" data-sub="secrets">Secrets</button>
-                <button type="button" data-sub="xcom">XCom</button>
-                <button type="button" data-sub="tenants">Tenants</button>
-                <button type="button" data-sub="maint">Maintenance</button>
+        <!-- 4. PIPELINES -->
+        <section id="space-pipelines" class="space" role="tabpanel" aria-labelledby="tab-pipelines" hidden>
+          <div class="assets-center">
+            <div class="capsule-bar">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div class="capsule-group glass" id="pipe-mode" role="group" aria-label="Display mode">
+                  <button type="button" class="cap-btn active" data-mode="cells">Status Cells</button>
+                  <button type="button" class="cap-btn" data-mode="bars">Duration Bars</button>
+                </div>
+                <div id="pipe-pool-lb"></div>
+                <input type="search" id="pipe-search" class="side-search" style="width:200px;border-radius:999px;" placeholder="Filter pipelines...">
               </div>
+              <button type="button" class="btn capsule prominent sm" id="pipe-run-all">Run All</button>
             </div>
-            <div id="ops-toolbar" class="toolbar" style="margin-bottom: 12px;" hidden></div>
-            <div id="ops-content"></div>
-          </section>
-        </main>
-      </div>
+            <div class="table-scroll" id="pipe-matrix"></div>
+          </div>
+          <aside id="pipe-inspector" class="inspector-sheet glass" aria-label="Run inspector"></aside>
+        </section>
+
+        <!-- 5. MEMORY -->
+        <section id="space-memory" class="space" role="tabpanel" aria-labelledby="tab-memory" hidden>
+          <aside class="side-sheet glass" aria-label="Memory namespaces">
+            <h2 class="side-title">Memory</h2>
+            <input type="search" id="mem-search" class="side-search" placeholder="Search context...">
+            <div class="side-list" id="mem-ns-list"></div>
+          </aside>
+          <div class="assets-center">
+            <div class="capsule-bar">
+              <div class="capsule-group glass" id="mem-filter" role="group" aria-label="Memory state">
+                <button type="button" class="cap-btn active" data-arch="false">Active</button>
+                <button type="button" class="cap-btn" data-arch="true">Archived</button>
+              </div>
+              <span id="mem-count" class="muted num" style="font-size:var(--text-sub);"></span>
+            </div>
+            <div class="mem-cards" id="mem-list"></div>
+          </div>
+        </section>
+
+        <!-- 6. SETTINGS -->
+        <section id="space-settings" class="space" role="tabpanel" aria-labelledby="tab-settings" hidden>
+          <aside class="side-sheet glass" aria-label="Settings sections">
+            <h2 class="side-title">Settings</h2>
+            <div class="side-list" id="set-nav">
+              <button type="button" class="side-item active" data-sec="tenants">Tenants &amp; Sources</button>
+              <button type="button" class="side-item" data-sec="secrets">Secrets (Keychain)</button>
+              <button type="button" class="side-item" data-sec="vars">Variables</button>
+              <button type="button" class="side-item" data-sec="xcom">XCom Browser</button>
+              <button type="button" class="side-item" data-sec="maint">Maintenance &amp; Health</button>
+            </div>
+          </aside>
+          <div class="assets-center">
+            <div class="capsule-bar">
+              <h2 id="set-heading" class="side-title" style="margin:0;">Tenants &amp; Sources</h2>
+              <div id="set-actions" style="display:flex;gap:8px;align-items:center;"></div>
+            </div>
+            <div class="table-scroll hug" id="set-body"></div>
+          </div>
+        </section>
+      </main>
     </div>
 
     <!-- Drawer -->
-    <div id="drawer-bg" class="backdrop" hidden>
-      <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
-        <div class="insp-head">
-          <div id="drawer-title" class="insp-title">Details</div>
-          <button type="button" id="drawer-close" class="btn sm">Close</button>
+    <div id="drawer-bg" class="backdrop end" hidden>
+      <div class="drawer-sheet glass-strong" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+        <div class="insp-top">
+          <div id="drawer-title" class="insp-name">Details</div>
+          <button type="button" id="drawer-close" class="btn capsule sm">Close</button>
         </div>
         <div id="drawer-body"></div>
       </div>
     </div>
 
-    <!-- Command Palette -->
-    <div id="cmd-bg" class="backdrop center" hidden>
-      <div class="cmd-dialog" role="dialog" aria-modal="true" aria-label="Quick jump">
-        <div class="cmd-head">
-          <input type="text" id="cmd-input" class="cmd-input" placeholder="Jump to view, pipeline, model, or action..." autocomplete="off">
+    <!-- Floating Liquid Glass Command Palette -->
+    <div id="cmd-bg" class="backdrop" hidden>
+      <div class="cmd-sheet glass-strong" role="dialog" aria-modal="true" aria-label="Quick jump">
+        <div class="cmd-top">
+          <input type="text" id="cmd-input" class="cmd-input" placeholder="Jump to domain, asset, metric, pipeline, or action..." autocomplete="off">
           <span class="kbd">ESC</span>
         </div>
         <div id="cmd-list" class="cmd-list"></div>
       </div>
     </div>
 
-    <div id="tooltip" class="tooltip" hidden></div>
-    <div id="toast" class="toast" hidden role="status"></div>
+    <div id="tooltip" class="tooltip glass-strong" hidden></div>
+    <div id="toast" class="toast glass-strong" hidden role="status"></div>
 
     <script>
     %SCRIPT%
