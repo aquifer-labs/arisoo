@@ -169,9 +169,17 @@ struct ArisooCLI {
     args.contains(name)
   }
 
+  static func defaultConfigPath(
+    from args: [String],
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> String {
+    flag("--config", in: args)
+      ?? environment["ARISOO_CONFIG"].flatMap { $0.isEmpty ? nil : $0 }
+      ?? "arisoo.toml"
+  }
+
   private static func loadConfig(from args: [String]) throws -> ArisooConfig {
-    let path = flag("--config", in: args) ?? "arisoo.toml"
-    return try ArisooConfig.load(from: path)
+    try ArisooConfig.load(from: defaultConfigPath(from: args))
   }
 
   static func makeReadWriteEngine(
@@ -1012,7 +1020,7 @@ struct ArisooCLI {
         }
       }
     case "generate":
-      let configPath = flag("--config", in: args) ?? "arisoo.toml"
+      let configPath = defaultConfigPath(from: args)
       let config = try ArisooConfig.load(from: configPath)
       let rawRuntime = flag("--runtime", in: args) ?? DeployRuntime.native.rawValue
       guard let runtime = DeployRuntime(rawValue: rawRuntime) else {
