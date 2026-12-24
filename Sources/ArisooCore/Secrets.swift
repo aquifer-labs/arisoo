@@ -123,21 +123,40 @@ public struct MacOSKeychainProvider: SecretProvider {
     self.unlockPasswordSystemItem = unlockPasswordSystemItem
   }
 
-  public func secret(named key: String) throws -> String? {
-    let keychain = try openKeychain()
-    for spec in namespaces {
-      if let value = try readSecret(named: key, spec: spec, keychain: keychain) { return value }
+  private static let interactionLock = NSLock()
+
+  /// Runs a Keychain operation with macOS GUI authentication dialogs suppressed.
+  private static func withoutUserInteraction<T>(_ body: () throws -> T) rethrows -> T {
+    interactionLock.lock()
+    defer { interactionLock.unlock() }
+    var wasAllowed: DarwinBoolean = true
+    let gotState = SecKeychainGetUserInteractionAllowed(&wasAllowed) == errSecSuccess
+    _ = SecKeychainSetUserInteractionAllowed(false)
+    defer {
+      if gotState { _ = SecKeychainSetUserInteractionAllowed(wasAllowed.boolValue) }
     }
-    let raw = try Self.read(Self.query(account: account, service: key, keychain: keychain))
-    return try Self.decode(raw, base64: false)
+    return try body()
+  }
+
+  public func secret(named key: String) throws -> String? {
+    try Self.withoutUserInteraction {
+      let keychain = try openKeychain()
+      for spec in namespaces {
+        if let value = try readSecret(named: key, spec: spec, keychain: keychain) { return value }
+      }
+      let raw = try Self.read(Self.query(account: account, service: key, keychain: keychain))
+      return try Self.decode(raw, base64: false)
+    }
   }
 
   /// Reads only the exact account and service in the selected namespace.
   public func secret(named key: String, namespace: String) throws -> String? {
     try Self.validateKey(key)
     let spec = try resolveNamespace(namespace)
-    return try readSecret(
-      named: key, spec: spec, keychain: openKeychain() ?? Self.defaultKeychain())
+    return try Self.withoutUserInteraction {
+      try readSecret(
+        named: key, spec: spec, keychain: openKeychain() ?? Self.defaultKeychain())
+    }
   }
 
   /// Lists secret metadata from the configured namespaces without retrieving any values.
@@ -146,34 +165,42 @@ public struct MacOSKeychainProvider: SecretProvider {
     return descriptors
   }
 
+  /// Lists secret metadata, throwing when the Keychain cannot be accessed non-interactively.
+  public func listSecretDescriptorsThrowing() throws -> [SecretDescriptor] {
+    try readDescriptors()
+  }
+
   private func readDescriptors() throws -> [SecretDescriptor] {
-    let keychain = try openKeychain()
-    var seen: [String: SecretDescriptor] = [:]
-    for spec in namespaces {
-      let prefix = spec.normalizedServicePrefix()
-      guard !prefix.isEmpty else { continue }
-      var query = Self.query(account: spec.account, keychain: keychain)
-      query[kSecMatchLimit as String] = kSecMatchLimitAll
-      query[kSecReturnAttributes as String] = true
-      var result: CFTypeRef?
-      let status = SecItemCopyMatching(query as CFDictionary, &result)
-      if status == errSecItemNotFound { continue }
-      try Self.check(status, operation: "list")
-      guard let items = result as? [[String: Any]] else {
-        throw ArisooError.invalidData("Invalid Keychain attributes.")
+    try Self.withoutUserInteraction {
+      let keychain = try openKeychain()
+      var seen: [String: SecretDescriptor] = [:]
+      for spec in namespaces {
+        let prefix = spec.normalizedServicePrefix()
+        guard !prefix.isEmpty else { continue }
+        var query = Self.query(account: spec.account, keychain: keychain)
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        query[kSecReturnAttributes as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { continue }
+        try Self.check(status, operation: "list")
+        guard let items = result as? [[String: Any]] else {
+          throw ArisooError.invalidData("Invalid Keychain attributes.")
+        }
+        for item in items {
+          guard let service = item[kSecAttrService as String] as? String,
+            service.hasPrefix(prefix)
+          else { continue }
+          let name = String(service.dropFirst(prefix.count))
+          let dedupeKey = "\(spec.id)::\(name)"
+          guard !name.isEmpty, seen[dedupeKey] == nil else { continue }
+          seen[dedupeKey] = SecretDescriptor(
+            name: name, namespace: spec.id, source: "keychain:\(spec.account)", present: true
+          )
+        }
       }
-      for item in items {
-        guard let service = item[kSecAttrService as String] as? String,
-          service.hasPrefix(prefix)
-        else { continue }
-        let name = String(service.dropFirst(prefix.count))
-        guard !name.isEmpty, !name.contains("/"), seen[name] == nil else { continue }
-        seen[name] = SecretDescriptor(
-          name: name, namespace: spec.id, source: "keychain:\(spec.account)", present: true
-        )
-      }
+      return seen.values.sorted { ($0.namespace, $0.name) < ($1.namespace, $1.name) }
     }
-    return seen.values.sorted { ($0.namespace, $0.name) < ($1.namespace, $1.name) }
   }
 
   /// Stores a secret and checks that the exact bytes can be read back.
@@ -278,14 +305,23 @@ public struct MacOSKeychainProvider: SecretProvider {
     return trimmed
   }
 
-  private static func query(
+  static func baseQuery(
     account: String? = nil, service: String? = nil, keychain: SecKeychain? = nil
   ) -> [String: Any] {
-    var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword]
+    var query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
+    ]
     if let account { query[kSecAttrAccount as String] = account }
     if let service { query[kSecAttrService as String] = service }
     if let keychain { query[kSecMatchSearchList as String] = [keychain] }
     return query
+  }
+
+  private static func query(
+    account: String? = nil, service: String? = nil, keychain: SecKeychain? = nil
+  ) -> [String: Any] {
+    baseQuery(account: account, service: service, keychain: keychain)
   }
 
   private static func read(_ identity: [String: Any]) throws -> Data? {

@@ -1018,7 +1018,13 @@ enum EmbeddedUIStyles {
       font-variant-numeric: tabular-nums;
       color: var(--ink);
     }
-    .explain-flow-svg { display: block; width: 100%; }
+    .explain-flow-wrap {
+      position: relative;
+      overflow: auto;
+      min-height: 460px;
+      height: calc(100vh - var(--head-h) - 210px);
+    }
+    .explain-flow-svg { display: block; transform-origin: 0 0; }
 
     /* ArisooSQL IDE */
     .ide-shell {
@@ -1233,6 +1239,8 @@ enum EmbeddedUIStyles {
     .mem-tree {
       padding: 14px 12px 14px 0;
       border-right: 1px solid var(--line);
+      max-height: calc(100vh - var(--head-h) - 180px);
+      overflow-y: auto;
     }
     .ns-btn {
       display: block;

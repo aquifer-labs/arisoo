@@ -299,9 +299,20 @@ struct LiveWebBackend: ArisooWebBackend {
     self.executor = executor
     self.scheduler = scheduler
     // The local control plane owns the store. A remote UI requires an explicit scoped provider.
-    memoryStore = config.webAllowNonLoopback ? nil : FileMemoryStore(file: URL(
-      fileURLWithPath: config.resolvedPath(config.lake.stateDirectory)
-    ).appending(path: "memory.json"))
+    if config.webAllowNonLoopback {
+      memoryStore = nil
+    } else if let mem = config.memory, let url = URL(string: mem.qdrantURL), !mem.collections.isEmpty {
+      memoryStore = QdrantMemoryStore(
+        baseURL: url,
+        collections: mem.collections,
+        apiKeyEnv: mem.apiKeyEnv,
+        apiKeyFile: mem.apiKeyFile
+      )
+    } else {
+      memoryStore = FileMemoryStore(file: URL(
+        fileURLWithPath: config.resolvedPath(config.lake.stateDirectory)
+      ).appending(path: "memory.json"))
+    }
   }
 
   var projectName: String { config.projectName }
@@ -376,6 +387,30 @@ struct LiveWebBackend: ArisooWebBackend {
 
   func listAudits() async -> [AuditSpec] {
     (try? loadAudits()) ?? []
+  }
+
+  func listSemanticEntries() async -> [JSONValue] {
+    let dir = URL(fileURLWithPath: config.resolvedPath("semantic"))
+    guard let catalog = try? SemanticCatalog(directory: dir) else { return [] }
+    return catalog.entries.map { entry in
+      var obj: [String: JSONValue] = [
+        "id": .string(entry.id),
+        "name": .string(entry.id),
+        "title": .string(entry.title),
+        "domain": .string(entry.domain),
+        "tenant": .string(entry.tenant),
+        "classification": .string(entry.classification.rawValue),
+        "description": .string(entry.description),
+        "tags": .array([.string(entry.domain), .string(entry.classification.rawValue)]),
+        "caveats": .array([]),
+      ]
+      if let sqlFile = entry.sqlFile { obj["sql_file"] = .string(sqlFile) }
+      if let sha = entry.sqlSHA256 { obj["sql_sha256"] = .string(sha) }
+      if let params = entry.parameters {
+        obj["parameters"] = .array(params.map(JSONValue.string))
+      }
+      return .object(obj)
+    }
   }
 
   func runAudits() async throws -> [AuditOutcome] {
@@ -515,8 +550,15 @@ struct LiveWebBackend: ArisooWebBackend {
 
   func lineageGraph() async -> JSONValue {
     let models = loadModelsSafe()
-    guard let graph = try? LineageGraph(models: models) else {
-      return .object(["nodes": .array([]), "edges": .array([])])
+    let graph: LineageGraph
+    do {
+      graph = try LineageGraph(models: models)
+    } catch {
+      return .object([
+        "nodes": .array([]),
+        "edges": .array([]),
+        "error": .string(error.localizedDescription),
+      ])
     }
     let stats = await loadDuckLakeStorageStats()
     let freshnessMap: [String: FreshnessStatus]
@@ -537,7 +579,7 @@ struct LiveWebBackend: ArisooWebBackend {
     var nodeIDs = Set(models.map(\.name))
     var edges: [JSONValue] = []
     for model in models {
-      for up in graph.upstream(of: model.name) {
+      for up in graph.upstream(of: LineageGraph.modelKey(model)) {
         edges.append(.object(["from": .string(up), "to": .string(model.name)]))
         nodeIDs.insert(up)
       }

@@ -32,6 +32,7 @@ public protocol ArisooWebBackend: Sendable {
   func triggerAllJobs() async throws -> [JobRunRecord]
   func recentRuns(jobID: String?, status: String?, limit: Int) async throws -> [JobRunRecord]
   func listAudits() async -> [AuditSpec]
+  func listSemanticEntries() async -> [JSONValue]
   func runAudits() async throws -> [AuditOutcome]
   func planModels() async throws -> [String]
   func applyModels(only: [String]?, startDS: String?, endDS: String?) async throws -> [ModelRunOutcome]
@@ -85,6 +86,8 @@ public extension ArisooWebBackend {
   }
 
   func listAudits() async -> [AuditSpec] { [] }
+
+  func listSemanticEntries() async -> [JSONValue] { [] }
 
   func runAudits() async throws -> [AuditOutcome] { [] }
 

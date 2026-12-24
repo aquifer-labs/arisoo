@@ -109,6 +109,26 @@ public struct LakeConfig: Sendable, Codable, Equatable {
   }
 }
 
+/// Optional Qdrant-backed memory store configuration under `[memory]`.
+public struct MemoryConfig: Sendable, Codable, Equatable {
+  public var qdrantURL: String
+  public var collections: [String]
+  public var apiKeyEnv: String?
+  public var apiKeyFile: String?
+
+  public init(
+    qdrantURL: String,
+    collections: [String] = [],
+    apiKeyEnv: String? = nil,
+    apiKeyFile: String? = nil
+  ) {
+    self.qdrantURL = qdrantURL
+    self.collections = collections
+    self.apiKeyEnv = apiKeyEnv
+    self.apiKeyFile = apiKeyFile
+  }
+}
+
 /// Top-level Arisoo project configuration loaded from `arisoo.toml`.
 public struct ArisooConfig: Sendable, Codable, Equatable {
   public var projectName: String
@@ -131,6 +151,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public var keychainUnlockItem: String?
   public var tfvarsPath: String?
   public var evidenceProjectionPath: String?
+  public var memory: MemoryConfig?
   public var baseDirectory: String
 
   public init(
@@ -154,6 +175,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     keychainUnlockItem: String? = nil,
     tfvarsPath: String? = nil,
     evidenceProjectionPath: String? = nil,
+    memory: MemoryConfig? = nil,
     baseDirectory: String = "."
   ) {
     self.projectName = projectName
@@ -176,6 +198,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     self.keychainUnlockItem = keychainUnlockItem
     self.tfvarsPath = tfvarsPath
     self.evidenceProjectionPath = evidenceProjectionPath
+    self.memory = memory
     self.baseDirectory = baseDirectory
   }
 
@@ -270,6 +293,17 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     }
 
     config.evidenceProjectionPath = doc.tables["rag"]?["projection_path"]?.stringValue
+
+    if let memory = doc.tables["memory"],
+      let qdrantURL = memory["qdrant_url"]?.stringValue, !qdrantURL.isEmpty
+    {
+      config.memory = MemoryConfig(
+        qdrantURL: qdrantURL,
+        collections: memory["collections"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+        apiKeyEnv: memory["api_key_env"]?.stringValue,
+        apiKeyFile: memory["api_key_file"]?.stringValue
+      )
+    }
 
     if let web = doc.tables["web"] {
       config.webHost = web["host"]?.stringValue ?? config.webHost

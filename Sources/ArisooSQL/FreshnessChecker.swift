@@ -29,10 +29,16 @@ public enum FreshnessChecker {
     }
 
     var specs: [String: ModelSpec] = [:]
+    var scopeKeyByName: [String: String] = [:]
     for model in models {
       let name = model.name.lowercased()
-      guard specs.updateValue(model, forKey: name) == nil else {
-        throw ArisooError.invalidConfig("Duplicate freshness model '\(model.name)'.")
+      let scopeKey = LineageGraph.modelKey(model)
+      guard specs.updateValue(model, forKey: scopeKey) == nil else {
+        throw ArisooError.invalidConfig(
+          "Duplicate freshness model '\(model.name)' in scope '\(model.scope.label)'.")
+      }
+      if scopeKeyByName[name] == nil || model.scope == .shared {
+        scopeKeyByName[name] = scopeKey
       }
       if let limit = model.freshnessMaxAgeMinutes {
         guard limit >= 0 else {
@@ -56,7 +62,8 @@ public enum FreshnessChecker {
       } else {
         let target = try SQLSyntax.modelParts(entry.name, catalogPrefix: catalogPrefix)
         let catalog = target.count == 3 ? target[0] : nil
-        if let column = specs[key]?.timeColumn {
+        let matchedSpec = scopeKeyByName[key].flatMap { specs[$0] }
+        if let column = matchedSpec?.timeColumn {
           let relation = try target.map(SQLSyntax.identifier).joined(separator: ".")
           observation = try await latest(
             from: relation, expression: SQLSyntax.identifier(column), executor: executor)

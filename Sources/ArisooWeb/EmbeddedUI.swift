@@ -194,6 +194,7 @@ enum EmbeddedUI {
                   <button type="button" data-view="flow">Cost flow graph</button>
                   <button type="button" data-view="raw">Raw JSON</button>
                 </div>
+                <button type="button" id="explain-fit" class="btn sm" hidden>Fit</button>
                 <button type="button" id="explain-run-analyze" class="btn sm">Run Analyze</button>
                 <button type="button" id="explain-open-sql" class="btn sm">Edit in ArisooSQL</button>
               </div>
@@ -256,6 +257,7 @@ enum EmbeddedUI {
                     <div class="seg" id="cat-sub" role="group" aria-label="Catalog view">
                       <button type="button" data-sub="objects" class="active">Objects</button>
                       <button type="button" data-sub="models">Models</button>
+                      <button type="button" data-sub="metrics">Semantic metrics</button>
                       <button type="button" data-sub="audits">Audits</button>
                       <button type="button" data-sub="plan">Plan</button>
                     </div>

@@ -188,4 +188,30 @@ struct WaveOneSQLTests {
     #expect(discovery.objectValue?["hits"]?.arrayValue?.first?.objectValue?["text"] == nil)
     await engine.close()
   }
+
+  @Test
+  func multiTenantModelsShareNameAcrossScopesButRejectSameScopeDuplicates() async throws {
+    let alpha = ModelSpec(
+      name: "marts.clue_cycles", kind: .view, scope: .tenant("alpha"),
+      sqlBody: "SELECT 1 AS id", freshnessMaxAgeMinutes: 60)
+    let beta = ModelSpec(
+      name: "marts.clue_cycles", kind: .view, scope: .tenant("beta"),
+      sqlBody: "SELECT 2 AS id", freshnessMaxAgeMinutes: 60)
+    let graph = try LineageGraph(models: [alpha, beta])
+    #expect(try graph.topologicalOrder().count == 2)
+
+    #expect(throws: ArisooError.self) {
+      _ = try LineageGraph(models: [alpha, alpha])
+    }
+
+    let engine = try ArisooEngine(config: .init(attachStatements: ["ATTACH ':memory:' AS lake"]))
+    let statuses = try await FreshnessChecker.check(
+      models: [alpha, beta], executor: engine, catalogPrefix: "lake")
+    #expect(statuses.count == 1)
+    await #expect(throws: ArisooError.self) {
+      _ = try await FreshnessChecker.check(
+        models: [alpha, alpha], executor: engine, catalogPrefix: "lake")
+    }
+    await engine.close()
+  }
 }

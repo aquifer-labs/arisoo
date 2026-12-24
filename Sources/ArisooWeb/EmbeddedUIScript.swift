@@ -14,6 +14,7 @@ enum EmbeddedUIScript {
         runs: [],
         jobs: [],
         models: [],
+        semanticEntries: [],
         audits: [],
         auditResults: null,
         planLines: null,
@@ -46,6 +47,7 @@ enum EmbeddedUIScript {
         explainResult: null,
         explainView: 'tree',
         explainSelectedIdx: 0,
+        explainFlowFit: false,
         sqlTabs: [],
         activeSqlTab: 0,
         sqlLimit: '100',
@@ -61,6 +63,7 @@ enum EmbeddedUIScript {
         catSearch: '',
         catSelectedKey: null,
         opsSub: 'memory',
+        opsRenderSeq: 0,
         memNs: '',
         memArchived: false,
         memQuery: '',
@@ -886,7 +889,7 @@ enum EmbeddedUIScript {
         if (['serve', 'tenant', 'serving'].includes(l)) return 5;
         return 3;
       }
-      const rankTitles = ['Sources', 'Reference', 'Staging', 'Core', 'Marts', 'Serving'];
+      const rankTitles = ['Sources', 'Reference', 'Staging', 'Core', 'Marts', 'Serving', 'Derived', 'Outputs'];
 
       function buildLineageModel() {
         const freshMap = new Map(state.freshness.map(f => [String(f.model || '').toLowerCase(), f]));
@@ -1072,7 +1075,7 @@ enum EmbeddedUIScript {
             if (!td.prev.includes(fd)) td.prev.push(fd);
           }
           const columns = assignTopologicalCols([...domMap.values()]);
-          const colW = 186, colGap = 64, rowH = 74, rowGap = 32, padX = 32, padTop = 58;
+          const colW = 186, colGap = 104, rowH = 74, rowGap = 32, padX = 32, padTop = 58;
           const pos = new Map();
           let maxRows = 1;
           columns.forEach((col, ci) => {
@@ -1426,6 +1429,8 @@ enum EmbeddedUIScript {
           return s;
         }));
 
+        const fitBtn = byId('explain-fit');
+        if (fitBtn) fitBtn.hidden = state.explainView !== 'flow';
         if (state.explainView === 'raw') {
           body.replaceChildren(el('pre', JSON.stringify(res.plan || res, null, 2), 'code-block'));
           return;
@@ -1483,6 +1488,7 @@ enum EmbeddedUIScript {
             main.append(row);
           });
         } else {
+          const wrap = el('div', null, 'explain-flow-wrap');
           const colW = 224, rowH = 52, gapY = 30, padX = 24, padY = 20, stepX = 116;
           const svgW = Math.max(780, ...flat.map(r => padX + r.depth * stepX + colW + 40));
           const svgH = padY * 2 + flat.length * (rowH + gapY);
@@ -1521,7 +1527,16 @@ enum EmbeddedUIScript {
             g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); state.explainSelectedIdx = i; renderExplain(); } });
             svg.append(g);
           });
-          main.append(svg);
+          wrap.append(svg);
+          main.append(wrap);
+          if (state.explainFlowFit) {
+            requestAnimationFrame(() => {
+              const vw = wrap.clientWidth || 760;
+              const vh = wrap.clientHeight || 520;
+              const scale = Math.min(1.0, Math.max(0.28, Math.min((vw - 24) / svgW, (vh - 24) / svgH)));
+              svg.style.transform = `scale(${scale.toFixed(3)})`;
+            });
+          }
         }
 
         drawInsp(state.explainSelectedIdx);
@@ -1548,6 +1563,11 @@ enum EmbeddedUIScript {
       }
 
       byId('explain-open-sql').addEventListener('click', () => switchTab('sql'));
+      byId('explain-fit').addEventListener('click', () => {
+        state.explainFlowFit = !state.explainFlowFit;
+        byId('explain-fit').classList.toggle('active', state.explainFlowFit);
+        renderExplain();
+      });
       byId('explain-run-analyze').addEventListener('click', () => {
         const q = (state.sqlTabs[state.activeSqlTab]?.sql || '').trim() || 'SELECT table_schema, count(*) AS obj_count FROM information_schema.tables GROUP BY 1 ORDER BY 2 DESC';
         runExplainFor(q, true);
@@ -1968,6 +1988,32 @@ enum EmbeddedUIScript {
           renderCatInspector(null);
           return;
         }
+        if (state.catSub === 'metrics') {
+          const list = state.semanticEntries.filter(m => {
+            if (state.catLayer && String(m.domain || '').toLowerCase() !== state.catLayer.toLowerCase()) return false;
+            return !q || [m.id, m.title, m.domain, m.tenant, m.description].some(v => String(v || '').toLowerCase().includes(q));
+          });
+          if (!state.catSelectedKey && list[0]) state.catSelectedKey = list[0].id;
+          const selIdx = list.findIndex(m => m.id === state.catSelectedKey);
+          content.replaceChildren(makeTable(
+            ['Metric', 'Title', 'Domain', 'Tenant', 'Class'],
+            list.map(m => [
+              el('span', m.id, 'mono'),
+              el('span', m.title || m.id),
+              el('span', m.domain || '-', 'muted'),
+              el('span', m.tenant || 'shared', 'muted'),
+              el('span', m.classification || 'internal', 'muted'),
+            ]),
+            {
+              selectedIdx: selIdx,
+              emptyTitle: 'No semantic metrics',
+              emptyText: 'No semantic catalog entries match the active filters.',
+              onRowClick: i => { state.catSelectedKey = list[i].id; renderCatalog(); },
+            }
+          ));
+          renderCatInspector(list[selIdx] || null, 'metric');
+          return;
+        }
         if (state.catSub === 'models') {
           const list = state.models.filter(m => {
             const schema = m.name.split('.')[0];
@@ -2042,16 +2088,29 @@ enum EmbeddedUIScript {
         }
         insp.hidden = false;
         split.classList.add('has-inspector');
-        const full = kind === 'model' ? item.name : item.full;
-        const doc = kind === 'model' ? item.doc : item.tbl.doc;
+        const full = kind === 'metric' ? item.id : (kind === 'model' ? item.name : item.full);
+        const doc = kind === 'metric' ? item.description : (kind === 'model' ? item.doc : item.tbl.doc);
         const sql = kind === 'model' ? item.sqlBody : null;
-        let cols = kind === 'model' ? [] : (item.tbl.columns || []);
+        let cols = (kind === 'model' || kind === 'metric') ? [] : (item.tbl.columns || []);
 
         const head = el('div', null, 'insp-head');
         head.append(el('div', full, 'insp-title'));
         const desc = el('p', doc || 'No documentation.', 'muted');
         desc.style.margin = '0';
         desc.style.fontSize = 'var(--text-sub)';
+
+        if (kind === 'metric') {
+          const kv = el('div', null, 'insp-kv');
+          const add = (k, v) => { kv.append(el('div', k, 'insp-k'), el('div', v, 'insp-v mono')); };
+          add('Title', item.title || item.id);
+          add('Domain', item.domain || '-');
+          add('Tenant', item.tenant || 'shared');
+          add('Class', item.classification || 'internal');
+          if (item.sql_file) add('SQL file', item.sql_file);
+          if (item.parameters?.length) add('Params', item.parameters.join(', '));
+          insp.replaceChildren(head, kv, desc);
+          return;
+        }
 
         const acts = el('div', null, 'toolbar');
         const linBtn = el('button', 'View lineage', 'btn primary sm');
@@ -2154,8 +2213,8 @@ enum EmbeddedUIScript {
       });
 
       // 6. MEMORY & OPERATIONS
-      let memReq = 0, memTimer;
-      async function renderMemoryOps() {
+      let memTimer;
+      async function renderMemoryOps(seq = state.opsRenderSeq) {
         const out = byId('ops-content');
         const bar = byId('ops-toolbar');
         bar.hidden = false;
@@ -2164,25 +2223,25 @@ enum EmbeddedUIScript {
         search.addEventListener('input', () => {
           state.memQuery = search.value;
           clearTimeout(memTimer);
-          memTimer = setTimeout(renderMemoryOps, 160);
+          memTimer = setTimeout(() => renderMemoryOps(state.opsRenderSeq), 160);
         });
         const seg = el('div', null, 'seg');
         ['Active', 'Archived'].forEach(lbl => {
           const isArch = lbl === 'Archived';
           const b = el('button', lbl, state.memArchived === isArch ? 'active' : '');
           b.type = 'button';
-          b.addEventListener('click', () => { state.memArchived = isArch; renderMemoryOps(); });
+          b.addEventListener('click', () => { state.memArchived = isArch; renderMemoryOps(state.opsRenderSeq); });
           seg.append(b);
         });
         bar.replaceChildren(seg, search);
+        emptyState(out, 'Loading memory...', 'Fetching context entries from the configured store.');
 
-        const req = ++memReq;
         const params = new URLSearchParams({ q: state.memQuery, archived: String(state.memArchived) });
         let records = [];
         try {
           records = await api('memory?' + params);
         } catch (e) {
-          if (req !== memReq) return;
+          if (seq !== state.opsRenderSeq) return;
           if (e.status === 404 || e.status === 400) {
             emptyState(out, 'Memory store not configured', 'Memory store is not configured for this control plane. Attach a MemoryStoreProvider in your daemon configuration to enable durable context entries.');
             return;
@@ -2190,7 +2249,7 @@ enum EmbeddedUIScript {
           emptyState(out, 'Unable to load memory', e.message);
           return;
         }
-        if (req !== memReq) return;
+        if (seq !== state.opsRenderSeq) return;
         const nsSet = [...new Set(records.map(r => r.namespace).filter(Boolean))].sort();
         const grid = el('div', null, 'mem-grid');
         const tree = el('nav', null, 'mem-tree');
@@ -2347,15 +2406,18 @@ enum EmbeddedUIScript {
         ));
       }
 
-      async function renderVarsOps() {
+      async function renderVarsOps(seq = state.opsRenderSeq) {
         const bar = byId('ops-toolbar');
         bar.hidden = false;
         const addBtn = el('button', '+ Add variable', 'btn primary sm');
         addBtn.type = 'button';
         addBtn.addEventListener('click', () => openVariableDrawer(null));
         bar.replaceChildren(addBtn);
+        emptyState(byId('ops-content'), 'Loading variables...', 'Fetching runtime variables.');
         try {
-          state.variables = await api('variables');
+          const vars = await api('variables');
+          if (seq !== state.opsRenderSeq) return;
+          state.variables = vars;
           const out = byId('ops-content');
           out.replaceChildren(makeTable(
             ['Key', 'Value', 'Description', 'Updated', 'Action'],
@@ -2382,7 +2444,10 @@ enum EmbeddedUIScript {
             }),
             { emptyTitle: 'No variables', emptyText: 'Add non-secret runtime variables for jobs and DAGs.' }
           ));
-        } catch (e) { emptyState(byId('ops-content'), 'Variables error', e.message); }
+        } catch (e) {
+          if (seq !== state.opsRenderSeq) return;
+          emptyState(byId('ops-content'), 'Variables error', e.message);
+        }
       }
 
       function openVariableDrawer(existing) {
@@ -2403,7 +2468,7 @@ enum EmbeddedUIScript {
         openDrawer(existing ? 'Edit variable' : 'Add variable', form);
       }
 
-      async function renderSecretsOps() {
+      async function renderSecretsOps(seq = state.opsRenderSeq) {
         const bar = byId('ops-toolbar');
         bar.hidden = false;
         const note = el('span', 'Values are stored write-only in macOS Keychain and never returned to the browser.', 'muted');
@@ -2411,37 +2476,43 @@ enum EmbeddedUIScript {
         const addBtn = el('button', '+ Add / Rotate secret', 'btn primary sm'); addBtn.type = 'button';
         addBtn.addEventListener('click', () => openSecretDrawer('', ''));
         bar.replaceChildren(note, addBtn);
-        try {
-          const [secrets, nsList] = await Promise.all([api('secrets'), api('secrets/namespaces').catch(() => ['arisoo'])]);
-          state.secrets = secrets;
-          state.secretNamespaces = Array.isArray(nsList) && nsList.length ? nsList : ['arisoo'];
-          byId('ops-content').replaceChildren(makeTable(
-            ['Secret name', 'Namespace', 'Store', 'Action'],
-            state.secrets.map(s => {
-              const sk = s.namespace + ':' + s.name;
-              const acts = el('div', null, 'toolbar');
-              const rot = el('button', 'Rotate', 'btn sm'); rot.type = 'button';
-              rot.addEventListener('click', () => openSecretDrawer(s.name, s.namespace));
-              acts.append(rot);
-              if (state.secretConfirmKey === sk) {
-                const yes = el('button', 'Confirm delete', 'btn danger sm'); yes.type = 'button';
-                yes.addEventListener('click', async () => {
-                  try { await api('secrets/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: s.name, namespace: s.namespace }) }); state.secretConfirmKey = null; toast('Deleted ' + s.name); renderSecretsOps(); }
-                  catch (e) { toast(e.message, true); }
-                });
-                const no = el('button', 'Cancel', 'btn sm'); no.type = 'button';
-                no.addEventListener('click', () => { state.secretConfirmKey = null; renderSecretsOps(); });
-                acts.append(yes, no);
-              } else {
-                const del = el('button', 'Delete', 'btn danger sm'); del.type = 'button';
-                del.addEventListener('click', () => { state.secretConfirmKey = sk; renderSecretsOps(); });
-                acts.append(del);
-              }
-              return [el('span', s.name, 'mono'), el('span', s.namespace, 'muted'), el('span', s.source || 'Keychain', 'muted'), acts];
-            }),
-            { emptyTitle: 'No secrets found', emptyText: 'Store credentials securely in macOS Keychain.' }
-          ));
-        } catch (e) { emptyState(byId('ops-content'), 'Secrets error', e.message); }
+        emptyState(byId('ops-content'), 'Loading secrets...', 'Reading metadata names from macOS Keychain.');
+        const [secRes, nsRes] = await Promise.allSettled([api('secrets'), api('secrets/namespaces')]);
+        if (seq !== state.opsRenderSeq) return;
+        if (nsRes.status === 'fulfilled' && Array.isArray(nsRes.value) && nsRes.value.length) {
+          state.secretNamespaces = nsRes.value;
+        }
+        if (secRes.status === 'rejected') {
+          emptyState(byId('ops-content'), 'Secrets unavailable', secRes.reason?.message || 'Unable to read Keychain metadata.');
+          return;
+        }
+        state.secrets = secRes.value || [];
+        byId('ops-content').replaceChildren(makeTable(
+          ['Secret name', 'Namespace', 'Store', 'Action'],
+          state.secrets.map(s => {
+            const sk = s.namespace + ':' + s.name;
+            const acts = el('div', null, 'toolbar');
+            const rot = el('button', 'Rotate', 'btn sm'); rot.type = 'button';
+            rot.addEventListener('click', () => openSecretDrawer(s.name, s.namespace));
+            acts.append(rot);
+            if (state.secretConfirmKey === sk) {
+              const yes = el('button', 'Confirm delete', 'btn danger sm'); yes.type = 'button';
+              yes.addEventListener('click', async () => {
+                try { await api('secrets/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: s.name, namespace: s.namespace }) }); state.secretConfirmKey = null; toast('Deleted ' + s.name); renderSecretsOps(); }
+                catch (e) { toast(e.message, true); }
+              });
+              const no = el('button', 'Cancel', 'btn sm'); no.type = 'button';
+              no.addEventListener('click', () => { state.secretConfirmKey = null; renderSecretsOps(); });
+              acts.append(yes, no);
+            } else {
+              const del = el('button', 'Delete', 'btn danger sm'); del.type = 'button';
+              del.addEventListener('click', () => { state.secretConfirmKey = sk; renderSecretsOps(); });
+              acts.append(del);
+            }
+            return [el('span', s.name, 'mono'), el('span', s.namespace, 'muted'), el('span', s.source || 'Keychain', 'muted'), acts];
+          }),
+          { emptyTitle: 'No secrets found', emptyText: 'Store credentials securely in macOS Keychain.' }
+        ));
       }
 
       function openSecretDrawer(presetName, presetNS) {
@@ -2467,7 +2538,7 @@ enum EmbeddedUIScript {
         openDrawer(presetName ? 'Rotate secret: ' + presetName : 'Add secret', form);
       }
 
-      async function renderXComOps() {
+      async function renderXComOps(seq = state.opsRenderSeq) {
         const bar = byId('ops-toolbar');
         bar.hidden = false;
         const filter = el('input', null, 'input'); filter.type = 'search'; filter.placeholder = 'Filter DAG or key...'; filter.value = state.xcomFilter; filter.style.width = '200px';
@@ -2492,8 +2563,16 @@ enum EmbeddedUIScript {
           openDrawer('Push XCom payload', form);
         });
         bar.replaceChildren(filter, pushBtn);
-        try { state.xcom = await api('xcom?limit=200'); paintXComTable(); }
-        catch (e) { emptyState(byId('ops-content'), 'XCom error', e.message); }
+        emptyState(byId('ops-content'), 'Loading XCom...', 'Fetching cross-task payloads.');
+        try {
+          const rows = await api('xcom?limit=200');
+          if (seq !== state.opsRenderSeq) return;
+          state.xcom = rows;
+          paintXComTable();
+        } catch (e) {
+          if (seq !== state.opsRenderSeq) return;
+          emptyState(byId('ops-content'), 'XCom error', e.message);
+        }
       }
 
       function paintXComTable() {
@@ -2524,29 +2603,38 @@ enum EmbeddedUIScript {
         ));
       }
 
-      async function renderTenantsOps() {
+      async function renderTenantsOps(seq = state.opsRenderSeq) {
         byId('ops-toolbar').hidden = true;
-        try {
-          const [t, s] = await Promise.all([api('tenants'), api('sources')]);
-          state.tenants = t;
-          state.sources = s;
-          byId('tenant-count').textContent = t.length + (t.length === 1 ? ' tenant' : ' tenants');
-          const out = byId('ops-content');
-          out.replaceChildren(
-            el('h3', 'Tenant catalogs', 'sec-subhead'),
-            makeTable(['Tenant', 'Scope', 'Status'], t.map(id => [el('span', id, 'mono'), el('span', id === 'shared' ? 'Read-only shared lake catalog' : 'Isolated catalog (lake_' + id + ')', 'muted'), statusBadge(id === 'shared' ? 'ok' : 'active')])),
-            el('h3', 'External federation sources', 'sec-subhead'),
-            makeTable(['Source', 'Kind', 'Access'], s.map(src => [el('span', src.name, 'mono'), el('span', src.kind, 'muted'), el('span', src.readOnly ? 'Read-only' : 'Read/write', 'muted')]), { emptyTitle: 'Primary storage only', emptyText: 'Primary engine: ' + (state.health?.storage_engine || 'ducklake') })
-          );
-        } catch (e) { emptyState(byId('ops-content'), 'Tenants error', e.message); }
+        emptyState(byId('ops-content'), 'Loading tenants...', 'Fetching isolated tenant scopes and federation sources.');
+        const [tRes, sRes] = await Promise.allSettled([api('tenants'), api('sources')]);
+        if (seq !== state.opsRenderSeq) return;
+        const t = tRes.status === 'fulfilled' ? tRes.value : [];
+        const s = sRes.status === 'fulfilled' ? sRes.value : [];
+        state.tenants = t;
+        state.sources = s;
+        if (t.length) byId('tenant-count').textContent = t.length + (t.length === 1 ? ' tenant' : ' tenants');
+        const out = byId('ops-content');
+        out.replaceChildren(
+          el('h3', 'Tenant catalogs', 'sec-subhead'),
+          makeTable(['Tenant', 'Scope', 'Status'], t.map(id => [el('span', id, 'mono'), el('span', id === 'shared' ? 'Read-only shared lake catalog' : 'Isolated catalog (lake_' + id + ')', 'muted'), statusBadge(id === 'shared' ? 'ok' : 'active')]), { emptyTitle: 'No tenants', emptyText: tRes.status === 'rejected' ? tRes.reason?.message : 'No tenants configured.' }),
+          el('h3', 'External federation sources', 'sec-subhead'),
+          makeTable(['Source', 'Kind', 'Access'], s.map(src => [el('span', src.name, 'mono'), el('span', src.kind, 'muted'), el('span', src.readOnly ? 'Read-only' : 'Read/write', 'muted')]), { emptyTitle: 'Primary storage only', emptyText: 'Primary engine: ' + (state.health?.storage_engine || 'ducklake') })
+        );
       }
 
-      async function renderMaintOps() {
+      async function renderMaintOps(seq = state.opsRenderSeq) {
         byId('ops-toolbar').hidden = true;
-        try {
-          const [info, runs] = await Promise.all([api('system'), api('runs?limit=60')]);
-          state.system = info;
-          state.runs = runs;
+        emptyState(byId('ops-content'), 'Loading system status...', 'Checking worker pools and runtimes.');
+        const [infoRes, runsRes] = await Promise.allSettled([api('system'), api('runs?limit=60')]);
+        if (seq !== state.opsRenderSeq) return;
+        if (infoRes.status === 'rejected') {
+          emptyState(byId('ops-content'), 'System error', infoRes.reason?.message || 'Unable to load system info.');
+          return;
+        }
+        const info = infoRes.value;
+        const runs = runsRes.status === 'fulfilled' ? runsRes.value : [];
+        state.system = info;
+        state.runs = runs;
           const summary = el('div', null, 'explain-summary');
           summary.replaceChildren(...[
             ['Version', 'v' + info.version],
@@ -2596,18 +2684,19 @@ enum EmbeddedUIScript {
           actRow.append(maintBtn, vacBtn);
 
           byId('ops-content').replaceChildren(summary, poolTbl, el('h3', 'Runtimes', 'sec-subhead'), rtTbl, actRow, receipt);
-        } catch (e) { emptyState(byId('ops-content'), 'System error', e.message); }
       }
 
       function renderOps() {
+        const seq = ++state.opsRenderSeq;
         byId('ops-sub').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.sub === state.opsSub));
-        if (state.opsSub === 'memory') renderMemoryOps();
+        byId('ops-content').replaceChildren();
+        if (state.opsSub === 'memory') renderMemoryOps(seq);
         else if (state.opsSub === 'jobs') renderJobsOps();
-        else if (state.opsSub === 'vars') renderVarsOps();
-        else if (state.opsSub === 'secrets') renderSecretsOps();
-        else if (state.opsSub === 'xcom') renderXComOps();
-        else if (state.opsSub === 'tenants') renderTenantsOps();
-        else renderMaintOps();
+        else if (state.opsSub === 'vars') renderVarsOps(seq);
+        else if (state.opsSub === 'secrets') renderSecretsOps(seq);
+        else if (state.opsSub === 'xcom') renderXComOps(seq);
+        else if (state.opsSub === 'tenants') renderTenantsOps(seq);
+        else renderMaintOps(seq);
       }
       byId('ops-sub').querySelectorAll('button').forEach(b => {
         b.addEventListener('click', () => { state.opsSub = b.dataset.sub; renderOps(); });
@@ -2683,23 +2772,28 @@ enum EmbeddedUIScript {
         }
       });
 
-      // Loaders
+      // Loaders (Promise.allSettled so one failing API never blanks a view)
       const loaders = {
         async overview() {
-          try {
-            const [h, f, r, j] = await Promise.all([api('health'), api('freshness'), api('runs?limit=400'), api('jobs')]);
-            state.health = h; state.freshness = f; state.runs = r; state.jobs = j;
-            renderHealth(h); renderOverview(); updateNavBadges();
-          } catch (e) { emptyState(byId('recent-runs'), 'Overview unavailable', e.message); }
+          const [hRes, fRes, rRes, jRes] = await Promise.allSettled([api('health'), api('freshness'), api('runs?limit=400'), api('jobs')]);
+          if (hRes.status === 'fulfilled') { state.health = hRes.value; renderHealth(hRes.value); }
+          if (fRes.status === 'fulfilled') state.freshness = fRes.value;
+          if (rRes.status === 'fulfilled') state.runs = rRes.value;
+          if (jRes.status === 'fulfilled') state.jobs = jRes.value;
+          renderOverview();
+          updateNavBadges();
         },
         async lineage() {
-          try {
-            const [g, f] = await Promise.all([api('lineage'), state.freshness.length ? Promise.resolve(state.freshness) : api('freshness').catch(() => [])]);
-            state.graph = g || { nodes: [], edges: [] };
-            if (f.length) state.freshness = f;
-            renderLineage();
-            updateNavBadges();
-          } catch (e) { emptyState(byId('lineage'), 'Lineage unavailable', e.message); }
+          const [gRes, fRes] = await Promise.allSettled([api('lineage'), state.freshness.length ? Promise.resolve(state.freshness) : api('freshness')]);
+          if (gRes.status === 'fulfilled') {
+            state.graph = gRes.value || { nodes: [], edges: [] };
+          } else {
+            emptyState(byId('lineage'), 'Lineage unavailable', gRes.reason?.message || 'Unable to load lineage graph.');
+            return;
+          }
+          if (fRes.status === 'fulfilled' && Array.isArray(fRes.value)) state.freshness = fRes.value;
+          renderLineage();
+          updateNavBadges();
         },
         async explain() {
           if (!state.explainResult) {
@@ -2711,16 +2805,20 @@ enum EmbeddedUIScript {
         },
         sql() { loadCatalogTree(); renderSqlTabs(); },
         async catalog() {
-          try {
-            const [cat, m, f, a] = await Promise.all([api('catalog'), api('models'), api('freshness'), api('audits')]);
-            state.catalog = cat; state.models = m; state.freshness = f; state.audits = a;
-            renderCatalog();
-            updateNavBadges();
-          } catch (e) { emptyState(byId('cat-content'), 'Catalog unavailable', e.message); }
+          const [catRes, mRes, fRes, aRes, sRes] = await Promise.allSettled([api('catalog'), api('models'), api('freshness'), api('audits'), api('semantic')]);
+          if (catRes.status === 'fulfilled') state.catalog = catRes.value;
+          if (mRes.status === 'fulfilled') state.models = mRes.value;
+          if (fRes.status === 'fulfilled') state.freshness = fRes.value;
+          if (aRes.status === 'fulfilled') state.audits = aRes.value;
+          if (sRes.status === 'fulfilled' && Array.isArray(sRes.value)) state.semanticEntries = sRes.value;
+          renderCatalog();
+          updateNavBadges();
         },
         async memory() {
           if (!state.jobs.length) {
-            try { const [j, r] = await Promise.all([api('jobs'), api('runs?limit=120')]); state.jobs = j; state.runs = r; } catch (_) {}
+            const [jRes, rRes] = await Promise.allSettled([api('jobs'), api('runs?limit=120')]);
+            if (jRes.status === 'fulfilled') state.jobs = jRes.value;
+            if (rRes.status === 'fulfilled') state.runs = rRes.value;
           }
           renderOps();
         },

@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 
 @testable import ArisooCore
@@ -173,6 +174,26 @@ struct ArisooCoreTests {
     #expect(throws: ArisooError.self) {
       try provider.resolveNamespace("unconfigured")
     }
+    let query = MacOSKeychainProvider.baseQuery(account: "svc", service: "acme/primary/db_pass")
+    #expect((query[kSecUseAuthenticationUI as String] as? String) == (kSecUseAuthenticationUIFail as String))
+  }
+
+  @Test("Parses [memory] Qdrant config cleanly")
+  func parseMemoryConfig() throws {
+    let toml = """
+      [memory]
+      qdrant_url = "http://127.0.0.1:6333"
+      api_key_env = "QDRANT_KEY"
+      api_key_file = "~/.config/qdrant.env"
+      collections = ["shared", "personal"]
+      """
+    let config = try ArisooConfig.parse(toml: toml)
+    #expect(config.memory == MemoryConfig(
+      qdrantURL: "http://127.0.0.1:6333",
+      collections: ["shared", "personal"],
+      apiKeyEnv: "QDRANT_KEY",
+      apiKeyFile: "~/.config/qdrant.env"
+    ))
   }
 
   @Test func iCloudSyncCopiesSkipsAndExcludesAdditively() throws {

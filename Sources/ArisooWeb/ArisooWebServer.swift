@@ -346,11 +346,17 @@ private struct HTTPRequest {
 
       switch path {
       case "/":
-        try require("GET")
+        try require("GET", "HEAD")
         return .html(EmbeddedUI.page(projectName: backend.projectName))
+      case "/favicon.ico":
+        try require("GET", "HEAD")
+        return .svg(Self.faviconSVG)
       case "/api/health":
-        try require("GET")
+        try require("GET", "HEAD")
         return try await .json(backend.health())
+      case "/api/semantic":
+        try require("GET")
+        return try await .json(backend.listSemanticEntries())
       case "/api/system":
         try require("GET")
         return try await .json(backend.systemInfo())
@@ -608,9 +614,18 @@ private struct HTTPRequest {
     }
   }
 
-  private func require(_ allowed: String) throws {
-    guard method == allowed else { throw HTTPFailure(405, "Method not allowed.", allow: allowed) }
+  private func require(_ allowed: String...) throws {
+    guard allowed.contains(method) else {
+      throw HTTPFailure(405, "Method not allowed.", allow: allowed.joined(separator: ", "))
+    }
   }
+
+  private static let faviconSVG = #"""
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+      <path d="M12 2.5C9.2 6.3 5 10.1 5 14.3a7 7 0 0 0 14 0c0-4.2-4.2-8-7-11.8z" fill="#FFFFFF" stroke="#111111" stroke-width="1.8" stroke-linejoin="round"/>
+      <path d="M7.8 14.6c1.6-1.2 2.7 1.2 4.2 0s2.6-1.2 4.2 0" fill="none" stroke="#5B42D6" stroke-width="1.8" stroke-linecap="round"/>
+    </svg>
+    """#
 }
 
 private struct MemoryUpdate: Decodable {
@@ -755,6 +770,10 @@ private struct HTTPResponse {
 
   static func html(_ value: String) -> HTTPResponse {
     HTTPResponse(contentType: "text/html; charset=utf-8", body: Data(value.utf8))
+  }
+
+  static func svg(_ value: String) -> HTTPResponse {
+    HTTPResponse(contentType: "image/svg+xml", body: Data(value.utf8))
   }
 
   func write(to descriptor: Int32, headOnly: Bool = false) {

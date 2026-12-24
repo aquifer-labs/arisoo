@@ -124,6 +124,18 @@ struct ArisooWebTests {
     #expect(try vars.json().arrayValue?.isEmpty == true)
     let secrets = try await request("/api/secrets")
     #expect(try secrets.json().arrayValue?.isEmpty == true)
+    let semantic = try await request("/api/semantic")
+    #expect(try semantic.json().arrayValue?.isEmpty == true)
+    let favicon = try await request("/favicon.ico")
+    #expect(favicon.status == 200)
+    #expect(favicon.headers["content-type"] == "image/svg+xml")
+    #expect(String(decoding: favicon.body, as: UTF8.self).contains("<svg"))
+    let headRoot = try await request("/", method: "HEAD")
+    #expect(headRoot.status == 200)
+    #expect(headRoot.body.isEmpty)
+    let headHealth = try await request("/api/health", method: "HEAD")
+    #expect(headHealth.status == 200)
+    #expect(headHealth.body.isEmpty)
   }
 
   struct ReadEndpoint: Sendable {
@@ -376,7 +388,9 @@ private struct Reply: Sendable {
     }
     self.headers = headers
     body = response[separator.upperBound...]
-    #expect(headers["content-length"] == String(body.count))
+    if !body.isEmpty {
+      #expect(headers["content-length"] == String(body.count))
+    }
   }
 
   func json(status expectedStatus: Int = 200) throws -> JSONValue {

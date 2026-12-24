@@ -10,33 +10,61 @@ public enum LineageDirection: String, Sendable, Codable {
 /// Dependency graph of managed models and the external relations they reference.
 public struct LineageGraph: Sendable {
   private let models: [String: ModelSpec]
+  private let nameIndex: [String: [String]]
+  private let ambiguousNames: Set<String>
   private let inputs: [String: Set<String>]
   private let consumers: [String: Set<String>]
 
-  /// Builds case-insensitive model edges from declared dependencies and SQL relation references.
+  /// Returns a unique scope-qualified key for a model so distinct tenants may share a mart name.
+  public static func modelKey(_ model: ModelSpec) -> String {
+    "\(model.scope.label.lowercased())::\(model.name.lowercased())"
+  }
+
+  /// Builds scope-aware model edges from declared dependencies and SQL relation references.
+  /// Duplicate names within the same scope throw `invalidConfig`.
   public init(models: [ModelSpec]) throws {
     var definitions: [String: ModelSpec] = [:]
+    var byName: [String: [String]] = [:]
     for model in models {
       _ = try SQLSyntax.qualifiedName(model.name)
-      guard definitions.updateValue(model, forKey: model.name.lowercased()) == nil else {
-        throw ArisooError.invalidConfig("Duplicate model '\(model.name)'.")
+      let key = Self.modelKey(model)
+      guard definitions.updateValue(model, forKey: key) == nil else {
+        throw ArisooError.invalidConfig("Duplicate model '\(model.name)' in scope '\(model.scope.label)'.")
       }
+      byName[model.name.lowercased(), default: []].append(key)
+    }
+    let ambiguous = Set(byName.compactMap { name, keys in keys.count > 1 ? name : nil })
+
+    func resolve(_ reference: String, for model: ModelSpec) -> String {
+      let lower = reference.lowercased()
+      let suffix = lower.split(separator: ".").suffix(2).joined(separator: ".")
+      let sameScope = "\(model.scope.label.lowercased())::\(lower)"
+      if definitions[sameScope] != nil { return sameScope }
+      let sameScopeSuffix = "\(model.scope.label.lowercased())::\(suffix)"
+      if definitions[sameScopeSuffix] != nil { return sameScopeSuffix }
+      if let matches = byName[lower], matches.count == 1 { return matches[0] }
+      if let matches = byName[suffix], matches.count == 1 { return matches[0] }
+      let sharedKey = "shared::\(lower)"
+      if definitions[sharedKey] != nil { return sharedKey }
+      let sharedSuffix = "shared::\(suffix)"
+      if definitions[sharedSuffix] != nil { return sharedSuffix }
+      return lower
     }
 
     var upstream: [String: Set<String>] = [:]
     var downstream: [String: Set<String>] = [:]
     for model in models {
-      let name = model.name.lowercased()
+      let key = Self.modelKey(model)
       let references = Self.extractReferences(from: model.sqlBody) + model.dependencies
       for reference in references {
-        let key = reference.lowercased()
-        let suffix = key.split(separator: ".").suffix(2).joined(separator: ".")
-        let resolved = definitions[key] != nil || definitions[suffix] == nil ? key : suffix
-        upstream[name, default: []].insert(resolved)
-        downstream[resolved, default: []].insert(name)
+        let resolved = resolve(reference, for: model)
+        upstream[key, default: []].insert(resolved)
+        downstream[resolved, default: []].insert(key)
       }
     }
     self.models = definitions
+    self.nameIndex = byName
+    self.ambiguousNames = ambiguous
     inputs = upstream
     consumers = downstream
   }
@@ -117,7 +145,7 @@ public struct LineageGraph: Sendable {
       }
     }
     guard order.count == models.count else {
-      let blocked = pending.keys.filter { pending[$0, default: 0] > 0 }.sorted()
+      let blocked = pending.keys.filter { pending[$0, default: 0] > 0 }.map(displayName).sorted()
       throw ArisooError.invalidConfig(
         "Model dependency cycle blocks: \(blocked.joined(separator: ", ")).")
     }
@@ -126,12 +154,14 @@ public struct LineageGraph: Sendable {
 
   /// Returns the immediate dependencies of a model in name order.
   public func upstream(of model: String) -> [String] {
-    inputs[model.lowercased(), default: []].sorted().map(displayName)
+    let key = lookupKey(model)
+    return inputs[key, default: []].map(displayName).sorted()
   }
 
   /// Returns the immediate consumers of a model or external relation in name order.
   public func downstream(of model: String) -> [String] {
-    consumers[model.lowercased(), default: []].sorted().map(displayName)
+    let key = lookupKey(model)
+    return consumers[key, default: []].map(displayName).sorted()
   }
 
   /// Returns the selected subgraph as dependency-to-consumer adjacency lists.
@@ -139,7 +169,7 @@ public struct LineageGraph: Sendable {
     for model: String,
     direction: LineageDirection = .both
   ) -> [String: [String]] {
-    let name = model.lowercased()
+    let name = lookupKey(model)
     guard models[name] != nil || consumers[name] != nil else { return [:] }
     var nodes: Set<String> = [name]
     if direction != .downstream { nodes.formUnion(reachable(from: name, through: inputs)) }
@@ -150,8 +180,19 @@ public struct LineageGraph: Sendable {
     })
   }
 
-  private func displayName(_ name: String) -> String {
-    models[name]?.name ?? name
+  private func lookupKey(_ identifier: String) -> String {
+    let lower = identifier.lowercased()
+    if models[lower] != nil { return lower }
+    if let matches = nameIndex[lower], let first = matches.first { return first }
+    return lower
+  }
+
+  private func displayName(_ key: String) -> String {
+    guard let model = models[key] else { return key }
+    if ambiguousNames.contains(model.name.lowercased()) {
+      return "\(model.scope.label)::\(model.name)"
+    }
+    return model.name
   }
 
   private func reachable(from root: String, through edges: [String: Set<String>]) -> Set<String> {
