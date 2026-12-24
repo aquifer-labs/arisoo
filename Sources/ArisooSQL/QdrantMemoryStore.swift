@@ -244,8 +244,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
 
     if let cli = cliCommand, !cli.isEmpty {
       let id = try runCLIStore(
-        cli: cli, collection: collection, namespace: ns, content: content,
-        tags: req.tags, recordKind: req.recordKind, tier: req.tier, evidenceRef: req.evidenceRef
+        cli: cli, namespace: ns, title: title, content: content,
+        tags: req.tags, recordKind: req.recordKind, evidenceRef: req.evidenceRef
       )
       let entry = MemoryEntry(
         id: id ?? UUID(),
@@ -706,26 +706,30 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
 
   private func runCLIStore(
     cli: String,
-    collection: String,
     namespace: String,
+    title: String,
     content: String,
     tags: [String],
     recordKind: String?,
-    tier: String?,
     evidenceRef: String?
   ) throws -> UUID? {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: cli)
-    var args = [
-      "memory", "store",
-      "--collection", collection,
-      "--project", namespace,
-      "--content", content,
-    ]
-    if !tags.isEmpty { args += ["--tags", tags.joined(separator: ",")] }
-    if let recordKind, !recordKind.isEmpty { args += ["--record-kind", recordKind] }
-    if let tier, !tier.isEmpty { args += ["--tier", tier] }
-    if let evidenceRef, !evidenceRef.isEmpty { args += ["--evidence-ref", evidenceRef] }
+    var args = ["memory", "store", "--project", namespace, "--title", title]
+    for tag in tags where !tag.isEmpty {
+      args += ["--tag", tag]
+    }
+    if let recordKind, !recordKind.isEmpty {
+      args += ["--concept-type", recordKind]
+    }
+    if let evidenceRef, !evidenceRef.isEmpty {
+      args += ["--source", evidenceRef]
+    }
+    let defaultCfg = ("~/.config/artesian/artesian.toml" as NSString).expandingTildeInPath
+    if FileManager.default.fileExists(atPath: defaultCfg) {
+      args += ["--config", defaultCfg]
+    }
+    args.append(content)
     proc.arguments = args
     let outPipe = Pipe()
     let errPipe = Pipe()

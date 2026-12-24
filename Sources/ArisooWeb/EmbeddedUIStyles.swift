@@ -588,7 +588,16 @@ enum EmbeddedUIStyles {
     }
     .kv-row:last-child { border-bottom: 0; }
     .kv-k { color: var(--ink-2); font-size: var(--text-sub); }
-    .kv-v { color: var(--ink); font-weight: 500; font-variant-numeric: tabular-nums; text-align: right; }
+    .kv-v {
+      color: var(--ink);
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .hop-list { display: flex; flex-direction: column; gap: 6px; font-size: var(--text-sub); }
     .hop-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
     .hop-chip {

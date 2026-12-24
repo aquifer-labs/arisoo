@@ -1506,40 +1506,55 @@ enum EmbeddedUIScript {
           byId('mem-graph-note').textContent = '';
           return;
         }
-        const W = 980, H = 640, cx = W / 2, cy = H / 2;
+        // Keep graph crisp & readable by spacing concentric rings based on node circumference.
+        const allMems = g.nodes.filter(n => n.kind === 'memory');
+        const mems = state.memGraphFocus ? allMems : allMems.slice(0, 24);
+        const keptIds = new Set(mems.map(m => m.id));
+        const allExtras = g.nodes.filter(n => n.kind !== 'memory');
+        const extras = allExtras.filter(ex => activeEdges.some(e => (e.from === ex.id && keptIds.has(e.to)) || (e.to === ex.id && keptIds.has(e.from)))).slice(0, 14);
+        extras.forEach(ex => keptIds.add(ex.id));
+        const visEdges = activeEdges.filter(e => keptIds.has(e.from) && keptIds.has(e.to));
+
+        const nw = 138, nh = 34;
+        const inner = state.memGraphFocus ? mems.filter(m => m.id !== state.memGraphFocus).slice(0, 8) : mems.slice(0, Math.min(6, mems.length));
+        const mid = state.memGraphFocus ? mems.filter(m => m.id !== state.memGraphFocus).slice(8) : mems.slice(inner.length);
+        const rInner = Math.max(150, (inner.length * (nw + 24)) / (2 * Math.PI));
+        const rMid = Math.max(rInner + 125, (mid.length * (nw + 22)) / (2 * Math.PI));
+        const rExt = extras.length ? Math.max(rMid + 115, (extras.length * (nw + 20)) / (2 * Math.PI)) : rMid;
+        const pad = nw / 2 + 56;
+        const rxMax = rExt, ryMax = rExt * 0.72;
+        const W = Math.round(rxMax * 2 + pad * 2), H = Math.round(ryMax * 2 + pad * 2);
+        const cx = W / 2, cy = H / 2;
         const pos = new Map();
-        const mems = g.nodes.filter(n => n.kind === 'memory');
-        const extras = g.nodes.filter(n => n.kind !== 'memory');
-        const placeRing = (arr, rx, ry, startIdx) => {
+        const placeRing = (arr, rx, ry, offsetAng) => {
           arr.forEach((n, i) => {
-            const ang = (i / Math.max(1, arr.length)) * Math.PI * 2 - Math.PI / 2 + startIdx;
+            const ang = (i / Math.max(1, arr.length)) * Math.PI * 2 - Math.PI / 2 + offsetAng;
             pos.set(n.id, { x: cx + Math.cos(ang) * rx, y: cy + Math.sin(ang) * ry, n });
           });
         };
         if (state.memGraphFocus && mems.some(m => m.id === state.memGraphFocus)) {
           const center = mems.find(m => m.id === state.memGraphFocus);
           pos.set(center.id, { x: cx, y: cy, n: center });
-          placeRing(mems.filter(m => m.id !== center.id), 270, 195, 0);
+          placeRing(inner, rInner, rInner * 0.72, 0);
+          placeRing(mid, rMid, rMid * 0.72, 0.2);
         } else {
-          const hubs = mems.slice(0, Math.min(8, mems.length));
-          const rest = mems.slice(hubs.length);
-          placeRing(hubs, hubs.length <= 1 ? 0 : 140, hubs.length <= 1 ? 0 : 105, 0);
-          placeRing(rest, 350, 235, 0.25);
+          placeRing(inner, inner.length <= 1 ? 0 : rInner, inner.length <= 1 ? 0 : rInner * 0.72, 0);
+          placeRing(mid, rMid, rMid * 0.72, 0.22);
         }
-        if (extras.length) placeRing(extras, 430, 285, 0.5);
+        if (extras.length) placeRing(extras, rExt, rExt * 0.72, 0.45);
 
         const sel = state.memSelectedId;
         const neigh = new Set();
         if (sel) {
           neigh.add(sel);
-          activeEdges.forEach(e => {
+          visEdges.forEach(e => {
             if (e.from === sel) neigh.add(e.to);
             if (e.to === sel) neigh.add(e.from);
           });
         }
 
         const svg = svgEl('svg', { width: W, height: H, class: 'mem-graph-svg', role: 'img', 'aria-label': 'Memory relationship graph' });
-        activeEdges.forEach(e => {
+        visEdges.forEach(e => {
           const p1 = pos.get(e.from), p2 = pos.get(e.to);
           if (!p1 || !p2) return;
           const isHot = sel && (e.from === sel || e.to === sel);
@@ -1554,7 +1569,6 @@ enum EmbeddedUIScript {
           svg.append(path);
         });
 
-        const nw = 132, nh = 34;
         pos.forEach(({ x, y, n }) => {
           const isSel = sel === n.id;
           const isDim = sel && !neigh.has(n.id);
@@ -1579,7 +1593,7 @@ enum EmbeddedUIScript {
           svg.append(grp);
         });
         mount.replaceChildren(svg);
-        byId('mem-graph-note').textContent = `${g.nodes.length} nodes · ${activeEdges.length} edges. Click a node to inspect.`;
+        byId('mem-graph-note').textContent = `${pos.size} nodes · ${visEdges.length} edges${allMems.length > mems.length ? ` (top ${mems.length} of ${allMems.length})` : ''}. Click a node to inspect.`;
         fitMemGraph();
       }
 
@@ -1667,7 +1681,7 @@ enum EmbeddedUIScript {
 
         const kvs = el('div', null, 'kv-rows');
         [['Namespace', m.namespace], ['Tier', m.tier || '-'], ['Created', m.created_at ? String(m.created_at).slice(0, 19).replace('T', ' ') : '-'], ['Accesses', m.access_count != null ? String(m.access_count) : '-']].forEach(([k, v]) => {
-          const r = el('div', null, 'kv-row'); r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono')); kvs.append(r);
+          const r = el('div', null, 'kv-row'); const vv = el('span', v, 'kv-v mono'); vv.title = v; r.append(el('span', k, 'kv-k'), vv); kvs.append(r);
         });
         parts.push(kvs);
 

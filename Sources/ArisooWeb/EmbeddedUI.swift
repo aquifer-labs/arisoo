@@ -142,7 +142,7 @@ enum EmbeddedUI {
               </div>
               <div style="display:flex;align-items:center;gap:8px;">
                 <button type="button" class="btn capsule sm" id="asset-run-audits" hidden>Run Audits</button>
-                <button type="button" class="btn capsule sm" id="asset-propose-btn">+ Propose Model</button>
+                <button type="button" class="btn capsule sm" id="asset-propose-btn">+ Propose</button>
                 <button type="button" class="btn capsule sm" id="asset-plan-btn">Plan</button>
                 <button type="button" class="btn capsule sm" id="asset-cmd-btn"><span class="kbd" style="border:0;background:transparent;padding:0;">Cmd+K</span></button>
                 <button type="button" class="btn capsule prominent sm" id="asset-materialize">Materialize</button>
