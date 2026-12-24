@@ -180,7 +180,14 @@ enum EmbeddedUIStyles {
       justify-content: center;
       margin-bottom: 6px;
     }
-    .rail-brand svg { width: 26px; height: 26px; }
+    .rail-brand svg {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      box-shadow: 0 3px 10px rgba(124, 92, 255, 0.28);
+      transition: transform 160ms var(--ease);
+    }
+    .rail-brand:hover svg { transform: translateY(-1px) scale(1.03); }
     .rail-nav {
       display: flex;
       flex-direction: column;
@@ -603,6 +610,8 @@ enum EmbeddedUIStyles {
       font-family: var(--font-mono);
       font-size: 12px;
       line-height: 1.5;
+      white-space: pre;
+      overflow-x: auto;
       overflow-x: auto;
       white-space: pre-wrap;
       word-break: break-word;

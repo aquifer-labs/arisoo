@@ -1297,9 +1297,15 @@ enum EmbeddedUIScript {
         if (seq !== state.memoryRenderSeq) return;
         const nsCounts = new Map();
         records.forEach(r => { if (r.namespace) nsCounts.set(r.namespace, (nsCounts.get(r.namespace) || 0) + 1); });
-        const nsItems = [['', 'All namespaces', records.length], ...[...nsCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([ns, cnt]) => [ns, ns, cnt])];
+        const nsLabel = ns => {
+          const parts = String(ns).split('/').filter(Boolean);
+          if (parts.length <= 2 || ns.length <= 24) return ns;
+          return '.../' + parts.slice(-2).join('/');
+        };
+        const nsItems = [['', 'All namespaces', records.length], ...[...nsCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([ns, cnt]) => [ns, nsLabel(ns), cnt])];
         byId('mem-ns-list').replaceChildren(...nsItems.map(([ns, lbl, cnt]) => {
           const b = el('button', null, 'side-item' + (state.memNs === ns ? ' active' : '')); b.type = 'button';
+          if (ns) b.title = ns;
           b.append(el('span', lbl, ns ? 'mono' : ''), el('span', String(cnt), 'side-count'));
           b.addEventListener('click', () => { state.memNs = ns; renderMemory(); });
           return b;

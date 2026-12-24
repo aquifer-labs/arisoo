@@ -375,6 +375,17 @@ struct ArisooEngineTests {
     }
   }
 
+  @Test
+  func postgresSecretPropagatesNonSecretNotFoundErrors() {
+    let pg = LakeConfig(alias: "pg", catalogDSN: "postgres:dbname=mydb", passwordSecret: "LOCKED")
+    let expected = ArisooError.executionFailed(
+      "Keychain interaction not allowed (OSStatus -25308)."
+    )
+    #expect(throws: expected) {
+      try DuckLakeManager.attachStatements(for: pg, secretProvider: FailingSecrets(error: expected))
+    }
+  }
+
   private func makeTemporaryDirectory() throws -> URL {
     let base = ProcessInfo.processInfo.environment["ARISOO_ENGINE_TEST_ROOT"]
       .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.temporaryDirectory
@@ -399,5 +410,13 @@ private struct TestSecrets: SecretProvider {
     case "ICEBERG_TOKEN": "iceberg'token"
     default: nil
     }
+  }
+}
+
+private struct FailingSecrets: SecretProvider {
+  let error: ArisooError
+
+  func secret(named key: String) throws -> String? {
+    throw error
   }
 }

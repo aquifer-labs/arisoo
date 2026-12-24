@@ -4,7 +4,7 @@
 
 Arisoo replaces the heavyweight stack of **Airflow / Dagster** + **dbt / SQLMesh** + **ad-hoc MCP wrappers** with one fast, low-memory macOS-first engine built directly on **DuckDB 2.0** and **DuckLake 1.1**.
 
-The name comes from **Arisoo (아리수)** — the modern Korean apple cultivar famous for resisting browning (fresh data), and **Arisu**, the historic name of the Han River in Seoul (clean flowing water).
+The name comes from **Arisoo (아리수)** — the modern Korean apple cultivar bred by the Rural Development Administration (RDA), famous for resisting browning on the slice (fresh data), and the ancient name of the Han River in Seoul (clean flowing water). Arisoo is unrelated to **Arisu** (such as `Perlmint/ARISU`).
 
 ## Quick Start
 

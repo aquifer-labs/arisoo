@@ -621,9 +621,12 @@ private struct HTTPRequest {
   }
 
   private static let faviconSVG = #"""
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-      <path d="M12 2.5C9.2 6.3 5 10.1 5 14.3a7 7 0 0 0 14 0c0-4.2-4.2-8-7-11.8z" fill="#FFFFFF" stroke="#111111" stroke-width="1.8" stroke-linejoin="round"/>
-      <path d="M7.8 14.6c1.6-1.2 2.7 1.2 4.2 0s2.6-1.2 4.2 0" fill="none" stroke="#5B42D6" stroke-width="1.8" stroke-linecap="round"/>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Arisoo logo">
+      <rect x="2" y="2" width="44" height="44" rx="12" fill="#7c5cff"/>
+      <rect x="2.75" y="2.75" width="42.5" height="42.5" rx="11.25" fill="none" stroke="rgba(255,255,255,0.28)" stroke-width="1"/>
+      <path d="M25.5 11.5c1.8-2.6 4.7-3.6 7-3-.2 2.8-1.9 5.2-4.8 5.6-1 .1-1.9-.1-2.2-.6z" fill="#d9f99d"/>
+      <path d="M24 16.5c-2.6-2.1-6.5-1.7-8.7.9-2.8 3.2-2.7 10.6.8 15.8 2.1 3.1 4.2 5.4 6.5 4.8.9-.2 1.9-.2 2.8 0 2.3.6 4.4-1.7 6.5-4.8 3.5-5.2 3.6-12.6.8-15.8-2.2-2.6-6.1-3-8.7-.9z" fill="rgba(255,255,255,0.96)"/>
+      <path d="M13 30c4-2.2 7.2 2.2 11 0s7-2.2 11 0" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
     </svg>
     """#
 }

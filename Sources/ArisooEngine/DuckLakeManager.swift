@@ -404,12 +404,7 @@ public struct DuckLakeManager: Sendable {
     var options = ["TYPE postgres"]
     if let user { options.append("USER \(quote(user))") }
     let lookup = key ?? "PGPASSWORD"
-    let password: String?
-    do {
-      password = try (provider ?? EnvSecretProvider()).secret(named: lookup)
-    } catch {
-      throw ArisooError.secretNotFound(lookup)
-    }
+    let password: String? = try (provider ?? EnvSecretProvider()).secret(named: lookup)
     if let password, !password.isEmpty {
       options.append("PASSWORD \(quote(password))")
     } else if let key {
