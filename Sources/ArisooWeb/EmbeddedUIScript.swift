@@ -972,7 +972,7 @@ enum EmbeddedUIScript {
           n.ci = ci;
           columns[ci].nodes.push(n);
         }
-        columns.forEach(c => c.nodes.sort((a, b) => a.schema.localeCompare(b.schema) || a.label.localeCompare(b.label)));
+        columns.forEach(c => c.nodes.sort((a, b) => String(a.schema || '').localeCompare(String(b.schema || '')) || String(a.label || '').localeCompare(String(b.label || ''))));
         // 3-pass Sugiyama barycenter ordering
         const orderIndex = () => {
           const idx = new Map();
@@ -1051,7 +1051,7 @@ enum EmbeddedUIScript {
           const domMap = new Map();
           for (const n of nodes.values()) {
             if (!domMap.has(n.schema)) {
-              domMap.set(n.schema, { id: n.schema, label: n.schema, layer: n.layer, count: 0, stale: 0, prev: [], next: [] });
+              domMap.set(n.schema, { id: n.schema, label: n.schema, schema: n.schema, layer: n.layer, count: 0, stale: 0, prev: [], next: [] });
             }
             const d = domMap.get(n.schema);
             d.count++;
@@ -1369,7 +1369,7 @@ enum EmbeddedUIScript {
         // Unwrap empty top-level EXECUTE / EXPLAIN_ANALYZE shells
         while (roots.length === 1 && Array.isArray(roots[0]?.children) && roots[0].children.length >= 1) {
           const nm = opName(roots[0]).toUpperCase();
-          if (nm === 'EXECUTE' || nm === 'EXPLAIN_ANALYZE' || nm === 'QUERY' || (!roots[0].operator_name && !roots[0].type && roots[0].name === undefined)) {
+          if (nm === 'RESULT_COLLECTOR' || nm === 'EXECUTE' || nm === 'EXPLAIN_ANALYZE' || nm === 'QUERY' || (!roots[0].operator_name && !roots[0].type && roots[0].name === undefined)) {
             roots = roots[0].children;
           } else {
             break;
