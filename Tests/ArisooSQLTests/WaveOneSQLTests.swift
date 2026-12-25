@@ -130,23 +130,26 @@ struct WaveOneSQLTests {
     #expect(preview.objectValue?["phase"] == .string("dry_run"))
     let candidate = try await IngestUpsert.run(
       phase: .proposed, tenant: "alpha", domain: "reports", key: "sample", value: value,
-      proposal: nil, catalog: "lake", engine: engine)
+      proposal: nil, catalog: "lake", engine: engine, proposer: "agent-alpha")
     let proposal = try #require(candidate.objectValue?["proposal"]?.stringValue)
     await #expect(throws: ArisooError.self) {
       try await IngestUpsert.run(
         phase: .verified, tenant: "alpha", domain: "reports", key: "sample",
-        value: .object(["count": .integer(9)]), proposal: proposal, catalog: "lake", engine: engine)
+        value: .object(["count": .integer(9)]), proposal: proposal, catalog: "lake", engine: engine,
+        approver: "operator", isOperatorApproved: true)
     }
     let adopted = try await IngestUpsert.run(
       phase: .verified, tenant: "alpha", domain: "reports", key: "sample", value: value,
-      proposal: proposal, catalog: "lake", engine: engine)
+      proposal: proposal, catalog: "lake", engine: engine,
+      approver: "operator", isOperatorApproved: true)
     #expect(adopted.objectValue?["phase"] == .string("verified"))
     let audit = try await engine.query("SELECT phase FROM lake.ops.ingest__audit ORDER BY recorded_at")
     #expect(audit.rows == [[.string("proposed")], [.string("verified")]])
     await #expect(throws: ArisooError.self) {
       try await IngestUpsert.run(
         phase: .verified, tenant: "alpha", domain: "reports", key: "sample", value: value,
-        proposal: proposal, catalog: "lake", engine: engine)
+        proposal: proposal, catalog: "lake", engine: engine,
+        approver: "operator", isOperatorApproved: true)
     }
     await engine.close()
   }

@@ -1,29 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Arisoo">
   <defs>
-    <linearGradient id="as-tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="64">
+    <linearGradient id="as-tile" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FCFDFE"/>
       <stop offset="100%" stop-color="#EBF0F6"/>
     </linearGradient>
-    <linearGradient id="as-cobalt" gradientUnits="userSpaceOnUse" x1="0" y1="14" x2="0" y2="40">
-      <stop offset="0%" stop-color="#2260C4"/>
+    <linearGradient id="as-c1" x1="10" y1="10" x2="48" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2F6FD4"/>
       <stop offset="55%" stop-color="#1D56B8"/>
       <stop offset="100%" stop-color="#0047A0"/>
     </linearGradient>
-    <radialGradient id="as-crimson" cx="38%" cy="32%" r="68%">
-      <stop offset="0%" stop-color="#E24856"/>
-      <stop offset="65%" stop-color="#CD2E3A"/>
-      <stop offset="100%" stop-color="#A61F2A"/>
-    </radialGradient>
-    <radialGradient id="as-obsidian" cx="38%" cy="32%" r="68%">
-      <stop offset="0%" stop-color="#383E4A"/>
-      <stop offset="65%" stop-color="#1C1F26"/>
-      <stop offset="100%" stop-color="#101217"/>
-    </radialGradient>
+    <linearGradient id="as-c2" x1="12" y1="30" x2="54" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2463C7"/>
+      <stop offset="55%" stop-color="#1650B0"/>
+      <stop offset="100%" stop-color="#003E8F"/>
+    </linearGradient>
+    <linearGradient id="as-cr" x1="34" y1="10" x2="54" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E04352"/>
+      <stop offset="100%" stop-color="#CD2E3A"/>
+    </linearGradient>
+    <clipPath id="as-clip"><rect x="10" y="10" width="44" height="44" rx="12.5"/></clipPath>
   </defs>
   <rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="url(#as-tile)" stroke="#1C1F26" stroke-opacity="0.10" stroke-width="1"/>
-  <path d="M18.6 35.4 L27.0 21.0 C29.1 17.4 34.9 17.4 37.0 21.0 L45.4 35.4" fill="none" stroke="url(#as-cobalt)" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <line x1="22.4" y1="31.2" x2="41.6" y2="31.2" stroke="url(#as-cobalt)" stroke-width="5.8" stroke-linecap="round"/>
-  <circle cx="17.8" cy="45.2" r="3.9" fill="url(#as-obsidian)"/>
-  <circle cx="32" cy="45.2" r="3.9" fill="url(#as-crimson)"/>
-  <circle cx="46.2" cy="45.2" r="3.9" fill="url(#as-obsidian)"/>
+  <g clip-path="url(#as-clip)">
+    <path d="M9 9 L30.0 9 L30.0 16.4 C30.0 19.8 32.8 22.6 36.2 22.6 L55 22.6 L55 31.8 C46.2 31.2 41.8 24.2 32.4 24.2 C22.2 24.2 17.8 35.2 9 36.4 Z" fill="url(#as-c1)"/>
+    <path d="M9 45.0 C19.4 43.8 23.6 32.4 33.2 32.4 C42.2 32.4 46.8 38.6 55 39.2 L55 55 L9 55 Z" fill="url(#as-c2)"/>
+    <path d="M34.4 10 L54 10 L54 18.2 L36.6 18.2 C35.38 18.2 34.4 17.22 34.4 16.0 Z" fill="url(#as-cr)"/>
+  </g>
 </svg>

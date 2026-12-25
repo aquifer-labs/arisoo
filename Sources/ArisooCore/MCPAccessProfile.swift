@@ -27,6 +27,13 @@ public enum MCPAccessMode: String, Sendable, Codable, CaseIterable {
     case .readonly, .readwrite: false
     }
   }
+
+  public var allowsAdminTools: Bool {
+    switch self {
+    case .admin: true
+    case .readonly, .readwrite, .author: false
+    }
+  }
 }
 
 /// Declarative fine-grained RBAC profile loaded from `[mcp.profiles.<name>]` in `arisoo.toml`.
@@ -53,19 +60,44 @@ public struct MCPAccessProfile: Sendable, Codable, Equatable {
     "arisoo_sources",
   ]
 
+  public static let wikiReadTools: [String] = [
+    "arisoo_wiki_search",
+    "arisoo_wiki_read",
+    "arisoo_wiki_lint",
+    "arisoo_graphify_context",
+  ]
+
+  public static let ingestAuthorTools: [String] = [
+    "arisoo_ingest_document",
+    "arisoo_ingest_event",
+  ]
+
+  public static let adminOnlyTools: [String] = [
+    "arisoo_connector_list",
+    "arisoo_connector_inspect",
+    "arisoo_connector_routine_update",
+    "arisoo_ingest_approve",
+  ]
+
   public static let authorTools: [String] = Array(
-    Set(dataReadWriteTools + opsReadOnlyTools + [
+    Set(dataReadWriteTools + opsReadOnlyTools + wikiReadTools + ingestAuthorTools + [
       "arisoo_propose_model",
       "arisoo_apply_model",
       "arisoo_trigger",
     ])
   ).sorted()
 
-  public static let allCanonicalTools: [String] = authorTools
+  public static let allCanonicalTools: [String] = Array(
+    Set(authorTools + adminOnlyTools)
+  ).sorted()
 
-  public static let readOnlyCanonicalTools: Set<String> = Set(dataReadOnlyTools + opsReadOnlyTools)
+  public static let readOnlyCanonicalTools: Set<String> = Set(
+    dataReadOnlyTools + opsReadOnlyTools + wikiReadTools
+  )
 
-  public static let readWriteCanonicalTools: Set<String> = Set(dataReadWriteTools + opsReadOnlyTools)
+  public static let readWriteCanonicalTools: Set<String> = Set(
+    dataReadWriteTools + opsReadOnlyTools + wikiReadTools
+  )
 
   public static let legacyToolAliases: [String: String] = [
     "execute_query": "arisoo_query",
@@ -77,7 +109,9 @@ public struct MCPAccessProfile: Sendable, Codable, Equatable {
     "data_readonly": dataReadOnlyTools,
     "data_readwrite": dataReadWriteTools,
     "ops_readonly": opsReadOnlyTools,
+    "wiki_readonly": wikiReadTools,
     "author": authorTools,
+    "admin": adminOnlyTools,
     "full": allCanonicalTools,
   ]
 
@@ -148,7 +182,9 @@ public struct MCPAccessProfile: Sendable, Codable, Equatable {
       Self.readOnlyCanonicalTools
     case .readwrite:
       Self.readWriteCanonicalTools
-    case .author, .admin:
+    case .author:
+      Set(Self.authorTools)
+    case .admin:
       Set(Self.allCanonicalTools)
     }
   }

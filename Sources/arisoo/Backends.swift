@@ -466,6 +466,7 @@ struct LiveWebBackend: ArisooWebBackend {
   }
 
   var projectName: String { config.projectName }
+  var sharedCatalogAlias: String { config.lake.alias }
 
   func health() async -> JSONValue {
     let memMB = MemoryHeadroom.availableMemoryMB()
@@ -587,9 +588,16 @@ struct LiveWebBackend: ArisooWebBackend {
   }
 
   func listSemanticEntries() async -> [JSONValue] {
+    await listSemanticEntries(unlocked: false)
+  }
+
+  func listSemanticEntries(unlocked: Bool) async -> [JSONValue] {
     let dir = URL(fileURLWithPath: config.resolvedPath("semantic"))
     guard let catalog = try? SemanticCatalog(directory: dir) else { return [] }
-    return catalog.entries.map { entry in
+    return catalog.entries.compactMap { entry -> JSONValue? in
+      if !unlocked && !(entry.tenant == "shared" && entry.classification == .public) {
+        return nil
+      }
       let targetCatalog: String
       if entry.tenant == "shared" {
         targetCatalog = config.lake.alias
@@ -624,14 +632,23 @@ struct LiveWebBackend: ArisooWebBackend {
   }
 
   func runAudits() async throws -> [AuditOutcome] {
+    try await runAudits(allowTenantCatalogs: false)
+  }
+
+  func runAudits(allowTenantCatalogs: Bool) async throws -> [AuditOutcome] {
     let models = loadModelsSafe()
     let audits = try loadAudits()
     let sharedAudits = LakeDriftChecker.auditsForScope(audits, models: models, scope: .shared)
+    let tenantAliases = config.tenants.values
+      .map(\.catalogAlias)
+      .filter { $0.lowercased() != config.lake.alias.lowercased() }
     var outcomes = await evaluateAudits(
       sharedAudits,
       catalogPrefix: config.lake.alias,
-      executor: executor
+      executor: executor,
+      deniedCatalogPrefixes: tenantAliases
     )
+    guard allowTenantCatalogs else { return outcomes }
     for id in config.tenants.keys.sorted() {
       guard let tenantCfg = config.tenants[id] else { continue }
       let enabledDomains = tenantCfg.domains.isEmpty
@@ -679,7 +696,8 @@ struct LiveWebBackend: ArisooWebBackend {
     _ audits: [AuditSpec],
     catalogPrefix: String,
     executor: any QueryExecutor,
-    namePrefix: String? = nil
+    namePrefix: String? = nil,
+    deniedCatalogPrefixes: [String] = []
   ) async -> [AuditOutcome] {
     var outcomes: [AuditOutcome] = []
     for audit in audits {
@@ -687,7 +705,7 @@ struct LiveWebBackend: ArisooWebBackend {
       let sql = audit.sqlBody.replacingOccurrences(of: "{{this_model}}", with: audit.modelName ?? "")
       do {
         let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: catalogPrefix)
-        try SQLReadOnlyGuard.validate(compiled.sql)
+        try SQLReadOnlyGuard.validate(compiled.sql, deniedCatalogPrefixes: deniedCatalogPrefixes)
         let table = try await executor.query(
           compiled.sql, budget: QueryBudget(maxRows: 5, maxBytes: 16_384, timeoutSeconds: 30)
         )
@@ -853,6 +871,10 @@ struct LiveWebBackend: ArisooWebBackend {
   }
 
   func listCatalogs() async -> [JSONValue] {
+    await listCatalogs(allowTenantCatalogs: false)
+  }
+
+  func listCatalogs(allowTenantCatalogs: Bool) async -> [JSONValue] {
     var result: [JSONValue] = [
       .object([
         "alias": .string(config.lake.alias),
@@ -862,28 +884,34 @@ struct LiveWebBackend: ArisooWebBackend {
         "readOnly": .bool(true),
       ])
     ]
-    for id in config.tenants.keys.sorted() {
-      guard let t = config.tenants[id] else { continue }
-      result.append(.object([
-        "alias": .string(t.catalogAlias),
-        "tenant": .string(t.id),
-        "label": .string("\(t.catalogAlias) (\(t.id))"),
-        "default": .bool(false),
-        "readOnly": .bool(true),
-      ]))
+    if allowTenantCatalogs {
+      for id in config.tenants.keys.sorted() {
+        guard let t = config.tenants[id] else { continue }
+        result.append(.object([
+          "alias": .string(t.catalogAlias),
+          "tenant": .string(t.id),
+          "label": .string("\(t.catalogAlias) (\(t.id))"),
+          "default": .bool(false),
+          "readOnly": .bool(true),
+        ]))
+      }
     }
     return result
   }
 
   func catalogMetadata() async throws -> JSONValue {
-    try await catalogMetadata(catalog: nil, schema: nil, table: nil, search: nil, includeDetails: nil)
+    try await catalogMetadata(
+      catalog: nil, schema: nil, table: nil, search: nil, includeDetails: nil,
+      allowTenantCatalogs: false
+    )
   }
 
   func catalogMetadata(
     schema: String?, table: String?, search: String?, includeDetails: Bool?
   ) async throws -> JSONValue {
     try await catalogMetadata(
-      catalog: nil, schema: schema, table: table, search: search, includeDetails: includeDetails
+      catalog: nil, schema: schema, table: table, search: search, includeDetails: includeDetails,
+      allowTenantCatalogs: false
     )
   }
 
@@ -891,10 +919,21 @@ struct LiveWebBackend: ArisooWebBackend {
     catalog requestedCatalog: String?, schema: String?, table: String?, search: String?,
     includeDetails: Bool?
   ) async throws -> JSONValue {
-    let target = try resolveWebCatalog(requestedCatalog)
+    try await catalogMetadata(
+      catalog: requestedCatalog, schema: schema, table: table, search: search,
+      includeDetails: includeDetails, allowTenantCatalogs: false
+    )
+  }
+
+  func catalogMetadata(
+    catalog requestedCatalog: String?, schema: String?, table: String?, search: String?,
+    includeDetails: Bool?, allowTenantCatalogs: Bool
+  ) async throws -> JSONValue {
+    let target = try resolveWebCatalog(requestedCatalog, allowTenantCatalogs: allowTenantCatalogs)
     do {
       let value = try await queryCatalogMetadata(
-        target: target, schema: schema, table: table, search: search, includeDetails: includeDetails
+        target: target, schema: schema, table: table, search: search, includeDetails: includeDetails,
+        allowTenantCatalogs: allowTenantCatalogs
       )
       if let closeable = target.ownedEngine { await closeable.close() }
       return value
@@ -906,7 +945,7 @@ struct LiveWebBackend: ArisooWebBackend {
 
   private func queryCatalogMetadata(
     target: ResolvedWebCatalog, schema: String?, table: String?, search: String?,
-    includeDetails: Bool?
+    includeDetails: Bool?, allowTenantCatalogs: Bool
   ) async throws -> JSONValue {
     let alias = ArisooEngine.sqlSingleQuoted(target.alias.lowercased())
     let models = loadModelsSafe().filter { $0.scope == target.scope }
@@ -1045,21 +1084,28 @@ struct LiveWebBackend: ArisooWebBackend {
     ]
     return .object([
       "catalog": .string(target.alias),
-      "catalogs": .array(await listCatalogs()),
+      "catalogs": .array(await listCatalogs(allowTenantCatalogs: allowTenantCatalogs)),
       "summary": .object(summary),
       "schemas": .array(schemaList),
     ])
   }
 
   func explainSQL(_ sql: String, analyze: Bool) async throws -> JSONValue {
-    try await explainSQL(sql, analyze: analyze, catalog: nil)
+    try await explainSQL(sql, analyze: analyze, catalog: nil, allowTenantCatalogs: false)
   }
 
   func explainSQL(_ sql: String, analyze: Bool, catalog: String?) async throws -> JSONValue {
-    let target = try resolveWebCatalog(catalog)
+    try await explainSQL(sql, analyze: analyze, catalog: catalog, allowTenantCatalogs: false)
+  }
+
+  func explainSQL(
+    _ sql: String, analyze: Bool, catalog: String?, allowTenantCatalogs: Bool
+  ) async throws -> JSONValue {
+    let target = try resolveWebCatalog(catalog, allowTenantCatalogs: allowTenantCatalogs)
     do {
       let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: target.alias)
-      try SQLReadOnlyGuard.validate(compiled.sql)
+      let denied = allowTenantCatalogs ? [] : config.tenants.values.map(\.catalogAlias)
+      try SQLReadOnlyGuard.validate(compiled.sql, deniedCatalogPrefixes: denied)
       let prefix = analyze ? "EXPLAIN (ANALYZE, FORMAT JSON) " : "EXPLAIN (FORMAT JSON) "
       let budget = QueryBudget.clampedMCP(maxRows: 50, maxBytes: 512_000, timeoutSeconds: 20)
       let table = try await target.executor.query(prefix + compiled.sql, budget: budget)
@@ -1358,14 +1404,21 @@ struct LiveWebBackend: ArisooWebBackend {
   }
 
   func runReadOnlySQL(_ sql: String, maxRows: Int) async throws -> QueryTable {
-    try await runReadOnlySQL(sql, maxRows: maxRows, catalog: nil)
+    try await runReadOnlySQL(sql, maxRows: maxRows, catalog: nil, allowTenantCatalogs: false)
   }
 
   func runReadOnlySQL(_ sql: String, maxRows: Int, catalog: String?) async throws -> QueryTable {
-    let target = try resolveWebCatalog(catalog)
+    try await runReadOnlySQL(sql, maxRows: maxRows, catalog: catalog, allowTenantCatalogs: false)
+  }
+
+  func runReadOnlySQL(
+    _ sql: String, maxRows: Int, catalog: String?, allowTenantCatalogs: Bool
+  ) async throws -> QueryTable {
+    let target = try resolveWebCatalog(catalog, allowTenantCatalogs: allowTenantCatalogs)
     do {
       let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: target.alias)
-      try SQLReadOnlyGuard.validate(compiled.sql)
+      let denied = allowTenantCatalogs ? [] : config.tenants.values.map(\.catalogAlias)
+      try SQLReadOnlyGuard.validate(compiled.sql, deniedCatalogPrefixes: denied)
       let budget = QueryBudget.clampedMCP(maxRows: maxRows, maxBytes: 65_536, timeoutSeconds: 15)
       let table = try await target.executor.query(compiled.sql, budget: budget)
       if let closeable = target.ownedEngine { await closeable.close() }
@@ -1383,7 +1436,10 @@ struct LiveWebBackend: ArisooWebBackend {
     let ownedEngine: ArisooEngine?
   }
 
-  private func resolveWebCatalog(_ requested: String?) throws -> ResolvedWebCatalog {
+  private func resolveWebCatalog(
+    _ requested: String?,
+    allowTenantCatalogs: Bool = false
+  ) throws -> ResolvedWebCatalog {
     guard let trimmed = requested?.trimmingCharacters(in: .whitespacesAndNewlines),
       !trimmed.isEmpty
     else {
@@ -1400,12 +1456,22 @@ struct LiveWebBackend: ArisooWebBackend {
     if let match = config.tenants.values.first(where: {
       $0.catalogAlias.lowercased() == lower || $0.id.lowercased() == lower
     }) {
+      guard allowTenantCatalogs else {
+        throw ArisooError.securityViolation(
+          "Private session is locked. Unlock to access tenant catalog '\(match.catalogAlias)'."
+        )
+      }
       let tenantEngine = try ArisooCLI.makeReadOnlyEngine(
         for: config, tenant: .tenant(match.id), includeFederation: false
       )
       return ResolvedWebCatalog(
         alias: match.catalogAlias, scope: .tenant(match.id),
         executor: tenantEngine, ownedEngine: tenantEngine
+      )
+    }
+    guard allowTenantCatalogs else {
+      throw ArisooError.securityViolation(
+        "Private session is locked. Only shared catalog '\(config.lake.alias)' is allowed."
       )
     }
     throw ArisooError.invalidConfig(

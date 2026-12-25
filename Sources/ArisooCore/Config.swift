@@ -2,7 +2,7 @@ import Foundation
 
 /// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
 public enum ArisooVersion {
-  public static let current = "0.4.3"
+  public static let current = "0.4.4"
 }
 
 /// Declarative rolling retention policy applied before DuckLake maintenance compaction.
@@ -138,6 +138,94 @@ public struct MemoryConfig: Sendable, Codable, Equatable {
   }
 }
 
+/// Optional LLM Wiki and governed ingest configuration under `[wiki]`.
+public struct WikiConfig: Sendable, Codable, Equatable {
+  public var enabled: Bool
+  public var vaultPath: String
+  public var icloudDocsRoot: String?
+  public var allowedSubpaths: [String]
+  public var duplicateWindowHours: Int
+  public var rebuildOnIngest: Bool
+
+  public init(
+    enabled: Bool = true,
+    vaultPath: String = "./wiki",
+    icloudDocsRoot: String? = nil,
+    allowedSubpaths: [String] = [],
+    duplicateWindowHours: Int = 48,
+    rebuildOnIngest: Bool = false
+  ) {
+    self.enabled = enabled
+    self.vaultPath = vaultPath
+    self.icloudDocsRoot = icloudDocsRoot
+    self.allowedSubpaths = allowedSubpaths
+    self.duplicateWindowHours = max(1, duplicateWindowHours)
+    self.rebuildOnIngest = rebuildOnIngest
+  }
+}
+
+/// Optional read-only Graphify bridge configuration under `[graphify]`.
+public struct GraphifyConfig: Sendable, Codable, Equatable {
+  public var enabled: Bool
+  public var graphPath: String?
+
+  public init(enabled: Bool = false, graphPath: String? = nil) {
+    self.enabled = enabled
+    self.graphPath = graphPath
+  }
+}
+
+/// Optional pluggable agent runtime connector configuration under `[connectors.<id>]`.
+public struct ConnectorConfig: Sendable, Codable, Equatable {
+  public var id: String
+  public var kind: String
+  public var displayName: String?
+  public var enabled: Bool
+  public var baseURL: String?
+  public var automationDir: String?
+  public var mcpPort: Int?
+  public var tokenSecret: String?
+  public var dbPath: String?
+  public var mcpAccessPath: String?
+  public var allowSQLiteFallback: Bool
+  public var allowMutations: Bool
+  public var allowedAgentIDs: [String]
+  public var timeoutSeconds: Double
+
+  public init(
+    id: String,
+    kind: String,
+    displayName: String? = nil,
+    enabled: Bool = true,
+    baseURL: String? = nil,
+    automationDir: String? = nil,
+    mcpPort: Int? = nil,
+    tokenSecret: String? = nil,
+    dbPath: String? = nil,
+    mcpAccessPath: String? = nil,
+    allowSQLiteFallback: Bool = false,
+    allowMutations: Bool = false,
+    allowedAgentIDs: [String] = [],
+    timeoutSeconds: Double = 10
+  ) {
+    self.id = id
+    self.kind = kind.lowercased()
+    self.displayName = displayName
+    self.enabled = enabled
+    self.baseURL = baseURL
+    self.automationDir = automationDir
+    self.mcpPort = mcpPort
+    self.tokenSecret = tokenSecret
+    self.dbPath = dbPath
+    self.mcpAccessPath = mcpAccessPath
+    self.allowSQLiteFallback = allowSQLiteFallback
+    self.allowMutations = allowMutations
+    self.allowedAgentIDs = allowedAgentIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    self.timeoutSeconds = max(1, min(timeoutSeconds, 60))
+  }
+}
+
 /// Top-level Arisoo project configuration loaded from `arisoo.toml`.
 public struct ArisooConfig: Sendable, Codable, Equatable {
   public var projectName: String
@@ -162,6 +250,9 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public var tfvarsPath: String?
   public var evidenceProjectionPath: String?
   public var memory: MemoryConfig?
+  public var wiki: WikiConfig
+  public var connectors: [String: ConnectorConfig]
+  public var graphify: GraphifyConfig
   public var baseDirectory: String
 
   public init(
@@ -187,6 +278,9 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     tfvarsPath: String? = nil,
     evidenceProjectionPath: String? = nil,
     memory: MemoryConfig? = nil,
+    wiki: WikiConfig = WikiConfig(),
+    connectors: [String: ConnectorConfig] = [:],
+    graphify: GraphifyConfig = GraphifyConfig(),
     baseDirectory: String = "."
   ) {
     self.projectName = projectName
@@ -211,6 +305,9 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     self.tfvarsPath = tfvarsPath
     self.evidenceProjectionPath = evidenceProjectionPath
     self.memory = memory
+    self.wiki = wiki
+    self.connectors = connectors
+    self.graphify = graphify
     self.baseDirectory = baseDirectory
   }
 
@@ -321,6 +418,29 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
       )
     }
 
+    if let wiki = doc.tables["wiki"] {
+      let dupWindow = wiki["duplicate_window_hours"]?.intValue ?? 48
+      guard dupWindow >= 1 else {
+        throw ArisooError.invalidConfig("[wiki] duplicate_window_hours must be >= 1.")
+      }
+      config.wiki = WikiConfig(
+        enabled: wiki["enabled"]?.boolValue ?? true,
+        vaultPath: wiki["vault_path"]?.stringValue ?? "./wiki",
+        icloudDocsRoot: wiki["icloud_docs_root"]?.stringValue,
+        allowedSubpaths: wiki["allowed_subpaths"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+        duplicateWindowHours: dupWindow,
+        rebuildOnIngest: wiki["rebuild_on_ingest"]?.boolValue ?? false
+      )
+    }
+
+    if let graphify = doc.tables["graphify"] {
+      let graphPath = graphify["graph_path"]?.stringValue
+      config.graphify = GraphifyConfig(
+        enabled: graphify["enabled"]?.boolValue ?? (graphPath != nil && !(graphPath?.isEmpty ?? true)),
+        graphPath: graphPath
+      )
+    }
+
     if let web = doc.tables["web"] {
       config.webHost = web["host"]?.stringValue ?? config.webHost
       config.webPort = web["port"]?.intValue ?? config.webPort
@@ -400,6 +520,36 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
           domains: values["domains"]?.arrayValue?.compactMap(\.stringValue) ?? [],
           sharedAllowedSchemas:
             values["shared_allowed_schemas"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        )
+      } else if section.hasPrefix("connectors.") {
+        let connectorID = String(section.dropFirst("connectors.".count))
+        guard MCPAccessProfile.isValidProfileName(connectorID) else {
+          throw ArisooError.invalidConfig(
+            "Invalid connector id '\(connectorID)'. Use letters, digits, '_', or '-'."
+          )
+        }
+        let kind = values["kind"]?.stringValue ?? connectorID
+        let mcpPort = values["mcp_port"]?.intValue
+        if let mcpPort, !(1...65_535).contains(mcpPort) {
+          throw ArisooError.invalidConfig(
+            "Invalid mcp_port '\(mcpPort)' in [connectors.\(connectorID)]."
+          )
+        }
+        config.connectors[connectorID] = ConnectorConfig(
+          id: connectorID,
+          kind: kind,
+          displayName: values["display_name"]?.stringValue,
+          enabled: values["enabled"]?.boolValue ?? true,
+          baseURL: values["base_url"]?.stringValue ?? values["automation_url"]?.stringValue,
+          automationDir: values["automation_dir"]?.stringValue,
+          mcpPort: mcpPort,
+          tokenSecret: values["token_secret"]?.stringValue,
+          dbPath: values["db_path"]?.stringValue,
+          mcpAccessPath: values["mcp_access_path"]?.stringValue,
+          allowSQLiteFallback: values["allow_sqlite_fallback"]?.boolValue ?? false,
+          allowMutations: values["allow_mutations"]?.boolValue ?? false,
+          allowedAgentIDs: values["allowed_agent_ids"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+          timeoutSeconds: values["timeout_seconds"]?.doubleValue ?? 10
         )
       } else if section.hasPrefix("sources.") {
         let name = String(section.dropFirst("sources.".count))

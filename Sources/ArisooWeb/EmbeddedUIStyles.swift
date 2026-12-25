@@ -2149,12 +2149,235 @@ enum EmbeddedUIStyles {
       right: 12px;
       z-index: 12;
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: space-between;
       gap: 8px;
       pointer-events: none;
     }
     .mem-graph-topbar > * { pointer-events: auto; }
+    .mem-graph-controls-left {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+      max-width: calc(100% - 210px);
+    }
+    .obs-side-switch {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .obs-src-seg { flex: 1 1 auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .obs-src-seg .cap-btn { justify-content: center; height: 30px; min-height: 30px; font-size: 12.5px; }
+    .obs-side-body {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 0;
+      flex: 1 1 auto;
+      overflow: hidden;
+    }
+    .obs-view-seg {
+      max-width: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .obs-view-seg::-webkit-scrollbar { display: none; }
+    .obs-view-seg .cap-btn { flex-shrink: 0; white-space: nowrap; }
+    .wiki-side-actions {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 6px;
+    }
+    .wiki-tree-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding-right: 2px;
+    }
+    .wiki-group { display: flex; flex-direction: column; gap: 2px; }
+    .wiki-group-sum {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 8px;
+      font-size: 11.5px;
+      font-weight: 650;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      cursor: pointer;
+      list-style: none;
+    }
+    .wiki-group-sum::-webkit-details-marker { display: none; }
+    .graphify-badge {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 9px;
+      border-radius: var(--radius-ctl);
+      background: var(--surface-sunken);
+      border: 1px solid var(--line);
+      font-size: 11.5px;
+      color: var(--ink-2);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .mg-insights-strip {
+      position: absolute;
+      left: 14px;
+      bottom: 64px;
+      z-index: 10;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 5px 11px;
+      border-radius: var(--radius-ctl);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      font-size: 11.5px;
+      color: var(--ink-2);
+      max-width: calc(100% - 28px);
+      pointer-events: auto;
+    }
+    .mg-insight-btn {
+      border: 0;
+      background: transparent;
+      color: var(--ink);
+      font: inherit;
+      font-weight: 560;
+      cursor: pointer;
+      padding: 0 2px;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      text-decoration-color: var(--line-strong);
+    }
+    .mg-insight-btn:hover { color: var(--accent); text-decoration-color: var(--accent); }
+    .wiki-view-wrap { gap: 12px; }
+    .wiki-page-card { gap: 14px; }
+    .wiki-page-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--line);
+    }
+    .wiki-page-title { margin: 0; font-size: 19px; font-weight: 680; color: var(--ink); line-height: 1.25; }
+    .wiki-page-path { font-family: var(--font-mono); font-size: 12px; color: var(--ink-3); }
+    .wiki-meta-card {
+      padding: 10px 12px;
+      border-radius: var(--radius-ctl);
+      background: var(--surface-sunken);
+      border: 1px solid var(--line);
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 8px 14px;
+    }
+    .wiki-meta-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .wiki-meta-k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--ink-3); font-weight: 600; }
+    .wiki-meta-v { font-size: 12.5px; color: var(--ink); font-family: var(--font-mono); overflow-wrap: anywhere; }
+    .wikilink-btn {
+      display: inline;
+      border: 0;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font: inherit;
+      font-weight: 560;
+      padding: 1px 5px;
+      border-radius: 5px;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .wikilink-btn:hover { text-decoration: underline; text-underline-offset: 2px; }
+    .wikilink-btn.unresolved {
+      background: var(--warn-soft);
+      color: var(--warn);
+      border-bottom: 1px dotted var(--warn-dot);
+    }
+    .wiki-table-wrap { overflow-x: auto; margin: 8px 0; border: 1px solid var(--line); border-radius: var(--radius-ctl); }
+    .wiki-md-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    .wiki-md-table th, .wiki-md-table td { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    .wiki-md-table th { background: var(--surface-sunken); font-weight: 620; color: var(--ink-2); }
+    .wiki-md-table tr:last-child td { border-bottom: 0; }
+    .wiki-img-placeholder {
+      display: inline-block;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: var(--surface-sunken);
+      border: 1px dashed var(--line-strong);
+      color: var(--ink-3);
+      font-size: 12px;
+      font-family: var(--font-mono);
+    }
+    .wiki-lint-panel { gap: 10px; }
+    .wiki-lint-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .wiki-lint-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
+    .wiki-lint-bucket {
+      padding: 9px 11px;
+      border-radius: var(--radius-ctl);
+      background: var(--surface-sunken);
+      border: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .wiki-lint-bucket h4 { margin: 0; font-size: 12px; font-weight: 650; color: var(--ink); display: flex; justify-content: space-between; }
+    .wiki-lint-issue { font-size: 12px; color: var(--ink-2); display: flex; flex-direction: column; gap: 2px; border-top: 1px solid var(--line); padding-top: 5px; }
+    .conn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; padding: 14px; }
+    .conn-card {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 15px 16px;
+      border-radius: var(--radius-panel);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      min-width: 0;
+    }
+    .conn-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .conn-policy {
+      font-size: 11px;
+      font-weight: 650;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--surface-sunken);
+      color: var(--ink-2);
+    }
+    .conn-policy.admin { border-color: rgba(217, 119, 6, 0.35); background: var(--warn-soft); color: var(--warn); }
+    .conn-expand {
+      border-top: 1px solid var(--line);
+      padding-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .conn-item {
+      padding: 8px 10px;
+      border-radius: var(--radius-ctl);
+      background: var(--surface-sunken);
+      border: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .conn-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12.5px; font-weight: 620; color: var(--ink); }
+    .conn-item-meta { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-3); overflow-wrap: anywhere; }
+    .conn-item-body { font-size: 12px; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 110px; overflow-y: auto; }
+    .lg-dot.community { background: #0284C7; }
+    .lg-dot.hub { background: var(--surface); border: 2.5px solid var(--accent); }
+    .lg-dot.gap { background: var(--surface); border: 1.5px dashed var(--warn-dot); }
+    .lg-line.cross { border-top: 2px dashed #CD2E3A; }
+    #mem-graph-canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
     .mem-edge-filters {
       display: flex;
       gap: 2px;
@@ -2961,11 +3184,15 @@ enum EmbeddedUIStyles {
       .log-line { grid-template-columns: 40px minmax(0, 1fr); gap: 8px; padding: 1px 10px 1px 6px; }
 
       .mem-graph-topbar { flex-direction: column; align-items: stretch; gap: 6px; top: 8px; left: 8px; right: 8px; }
+      .mem-graph-controls-left { max-width: 100%; gap: 4px; }
       .mem-edge-filters { padding: 2px; gap: 1px; align-self: flex-start; max-width: 100%; }
       .mem-edge-filters .cap-btn { height: 34px; min-height: 34px; padding: 0 9px; font-size: 12px; min-width: 0; }
       .mem-graph-nav { justify-content: flex-end; gap: 6px; }
       .mem-graph-nav .btn { min-height: 38px; height: 38px; padding: 0 11px; }
       .mem-graph-legend { display: none; }
+      .mg-insights-strip { display: none; }
+      .obs-view-seg { width: 100%; }
+      .conn-grid { grid-template-columns: minmax(0, 1fr); padding: 8px 0; }
       .mem-scroll-pane { flex: 0 0 auto; overflow: visible; padding-right: 0; }
       .obs-stage-flow { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
       .obs-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }

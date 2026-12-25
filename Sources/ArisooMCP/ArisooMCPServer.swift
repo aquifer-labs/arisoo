@@ -23,6 +23,11 @@ public protocol ArisooMCPBackend: Sendable {
   var executor: any QueryExecutor { get }
   func semantic(_ operation: SemanticOperation, arguments: [String: JSONValue]) async throws
     -> JSONValue
+  func semantic(
+    _ operation: SemanticOperation,
+    arguments: [String: JSONValue],
+    proposer: String?
+  ) async throws -> JSONValue
 
   func catalog(
     schema: String?, search: String?, includeColumns: Bool, includeFreshness: Bool
@@ -39,6 +44,37 @@ public protocol ArisooMCPBackend: Sendable {
   func applyModel(name: String, sql: String, kind: String, doc: String?) async throws -> JSONValue
   func executeWrite(sql: String, dryRun: Bool, reason: String) async throws -> JSONValue
   func triggerJob(jobID: String) async throws -> JobRunRecord
+
+  // v0.4.4 Governed Ingest, Wiki, Graphify, and Admin-Only Connectors
+  func ingestDocument(arguments: [String: JSONValue]) async throws -> JSONValue
+  func ingestDocument(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue
+  func ingestEvent(arguments: [String: JSONValue]) async throws -> JSONValue
+  func ingestEvent(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue
+  func ingestApprove(arguments: [String: JSONValue]) async throws -> JSONValue
+  func ingestApprove(
+    arguments: [String: JSONValue],
+    authenticatedApprover: String,
+    profile: MCPAccessProfile
+  ) async throws -> JSONValue
+  func wikiSearch(query: String, limit: Int) async throws -> JSONValue
+  func wikiRead(path: String) async throws -> JSONValue
+  func wikiLint() async throws -> JSONValue
+  func graphifyContext(query: String?, nodeID: String?, limit: Int) async throws -> JSONValue
+  func connectorList() async throws -> JSONValue
+  func connectorInspect(
+    id: String,
+    includeAgents: Bool,
+    includeRoutines: Bool,
+    includeMCPAccess: Bool,
+    agentID: String?
+  ) async throws -> JSONValue
+  func connectorRoutineUpdate(
+    id: String,
+    agentID: String,
+    routineID: String,
+    update: [String: JSONValue],
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue
 }
 
 public extension ArisooMCPBackend {
@@ -46,6 +82,14 @@ public extension ArisooMCPBackend {
     -> JSONValue
   {
     throw ArisooError.executionFailed("Semantic operations are unavailable.")
+  }
+
+  func semantic(
+    _ operation: SemanticOperation,
+    arguments: [String: JSONValue],
+    proposer: String?
+  ) async throws -> JSONValue {
+    try await semantic(operation, arguments: arguments)
   }
 
   func executeWrite(sql: String, dryRun: Bool, reason: String) async throws -> JSONValue {
@@ -59,6 +103,74 @@ public extension ArisooMCPBackend {
     try await catalog(
       schema: schema, search: search ?? table,
       includeColumns: includeColumns, includeFreshness: includeFreshness)
+  }
+
+  func ingestDocument(arguments: [String: JSONValue]) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Document ingest is unavailable.")
+  }
+
+  func ingestDocument(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue {
+    try await ingestDocument(arguments: arguments)
+  }
+
+  func ingestEvent(arguments: [String: JSONValue]) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Event ingest is unavailable.")
+  }
+
+  func ingestEvent(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue {
+    try await ingestEvent(arguments: arguments)
+  }
+
+  func ingestApprove(arguments: [String: JSONValue]) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Ingest approval is unavailable.")
+  }
+
+  func ingestApprove(
+    arguments: [String: JSONValue],
+    authenticatedApprover: String,
+    profile: MCPAccessProfile
+  ) async throws -> JSONValue {
+    try await ingestApprove(arguments: arguments)
+  }
+
+  func wikiSearch(query: String, limit: Int) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Wiki search is unavailable.")
+  }
+
+  func wikiRead(path: String) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Wiki read is unavailable.")
+  }
+
+  func wikiLint() async throws -> JSONValue {
+    throw ArisooError.executionFailed("Wiki lint is unavailable.")
+  }
+
+  func graphifyContext(query: String?, nodeID: String?, limit: Int) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Graphify bridge is unavailable.")
+  }
+
+  func connectorList() async throws -> JSONValue {
+    throw ArisooError.executionFailed("Connector registry is unavailable.")
+  }
+
+  func connectorInspect(
+    id: String,
+    includeAgents: Bool,
+    includeRoutines: Bool,
+    includeMCPAccess: Bool,
+    agentID: String?
+  ) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Connector registry is unavailable.")
+  }
+
+  func connectorRoutineUpdate(
+    id: String,
+    agentID: String,
+    routineID: String,
+    update: [String: JSONValue],
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Connector registry is unavailable.")
   }
 }
 
@@ -145,6 +257,7 @@ public struct ArisooMCPServer: Sendable {
     if let profile {
       return profile.allowsTool(name) && profile.allowsTool(canonical.rawValue)
     }
+    if canonical.requiresAdmin { return false }
     return mode == .author || !canonical.requiresAuthor
   }
 
@@ -407,6 +520,13 @@ public struct ArisooMCPServer: Sendable {
           id: id
         )
       }
+      if profile == nil, canonicalRequiresAdmin(tool) {
+        return Self.rpcError(
+          -32003,
+          "Forbidden (403): Tool '\(name)' requires an explicit admin MCP profile (securityViolation).",
+          id: id
+        )
+      }
       if profile == nil, mode == .readOnly, tool.requiresAuthor {
         if tool == .executeWrite {
           return Self.rpcError(-32602, "Tool requires author mode.", id: id)
@@ -427,6 +547,15 @@ public struct ArisooMCPServer: Sendable {
       return Self.rpcError(-32601, "Method not found.", id: id)
     }
     return .object(["jsonrpc": .string("2.0"), "id": id, "result": result])
+  }
+
+  private func canonicalRequiresAdmin(_ tool: Tool) -> Bool {
+    tool.requiresAdmin
+  }
+
+  private var effectiveCallerRole: MCPAccessMode {
+    if let profile { return profile.mode }
+    return mode == .author ? .author : .readonly
   }
 
   private func call(_ tool: Tool, _ args: Arguments) async throws -> String {
@@ -521,6 +650,14 @@ public struct ArisooMCPServer: Sendable {
       guard let operation = SemanticOperation(rawValue: tool.rawValue) else {
         throw ArisooError.invalidData("Invalid semantic operation.")
       }
+      if tool == .ingestUpsert,
+        try args.value("phase", as: \.stringValue) == "verified",
+        effectiveCallerRole != .admin
+      {
+        throw ArisooError.securityViolation(
+          "Verified ingest upsert requires admin role; use 'dry_run' or 'proposed'."
+        )
+      }
       if let profile {
         let domain = try args.requiredString("domain")
         try SQLScopeGuard.validateDomain(domain, profile: profile)
@@ -547,10 +684,35 @@ public struct ArisooMCPServer: Sendable {
           )
         }
       }
+      if tool == .ingestUpsert {
+        guard let profile else {
+          throw ArisooError.securityViolation(
+            "Ingest upsert requires an explicit authenticated MCP profile."
+          )
+        }
+        var sanitizedArgs = args.values
+        sanitizedArgs.removeValue(forKey: "proposer")
+        let authenticatedProposer = "mcp:\(profile.name)"
+        return try await backend.semantic(
+          operation,
+          arguments: sanitizedArgs,
+          proposer: authenticatedProposer
+        ).jsonString()
+      }
       return try await backend.semantic(operation, arguments: args.values).jsonString()
     case .proposeModel, .applyModel:
       let name = try args.requiredString("name")
       let sql = try args.requiredString("sql")
+      if tool == .applyModel, effectiveCallerRole != .admin {
+        let nameParts = name.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        if let targetRef = SQLRelationReference(parts: nameParts),
+          SQLScopeGuard.governedTables.contains(targetRef.table.lowercased())
+        {
+          throw ArisooError.securityViolation(
+            "Model authoring cannot overwrite governed table '\(name)' for non-admin callers."
+          )
+        }
+      }
       if let profile {
         guard profile.mode.allowsAuthorTools else {
           throw ArisooError.securityViolation(
@@ -602,6 +764,11 @@ public struct ArisooMCPServer: Sendable {
         sharedCatalogAlias: sharedCatalogAlias,
         allowSharedWrite: allowSharedWrite
       )
+      try SQLScopeGuard.validateGovernedTablesWrite(
+        sql,
+        callerMode: effectiveCallerRole,
+        profileName: profile?.name
+      )
       if let profile {
         try SQLScopeGuard.validateWriteSQL(
           sql,
@@ -619,6 +786,139 @@ public struct ArisooMCPServer: Sendable {
       }
       let record = try await backend.triggerJob(jobID: args.requiredString("job_id"))
       return try JSONValue.from(record).jsonString()
+    case .ingestDocument:
+      guard let profile else {
+        throw ArisooError.securityViolation(
+          "Document ingest requires an explicit authenticated MCP profile."
+        )
+      }
+      if !profile.mode.allowsAuthorTools {
+        throw ArisooError.securityViolation(
+          "Document ingest requires author or admin mode (profile '\(profile.name)' is \(profile.mode.rawValue))."
+        )
+      }
+      let docPhase = try args.value("phase", as: \.stringValue) ?? "dry_run"
+      guard ["dry_run", "proposed", "verified"].contains(docPhase) else {
+        throw ArisooError.invalidData(
+          "Invalid document ingest phase '\(docPhase)'. Expected dry_run, proposed, or verified."
+        )
+      }
+      if docPhase == "verified", effectiveCallerRole != .admin {
+        throw ArisooError.securityViolation(
+          "Document ingest phase 'verified' requires admin role; use 'dry_run' or 'proposed'."
+        )
+      }
+      if let domain = try args.value("domain", as: \.stringValue) {
+        try SQLScopeGuard.validateDomain(domain, profile: profile)
+      }
+      var sanitizedArgs = args.values
+      sanitizedArgs.removeValue(forKey: "proposer")
+      let authenticatedProposer = "mcp:\(profile.name)"
+      return try await backend.ingestDocument(
+        arguments: sanitizedArgs,
+        proposer: authenticatedProposer
+      ).jsonString()
+    case .ingestEvent:
+      guard let profile else {
+        throw ArisooError.securityViolation(
+          "Event ingest requires an explicit authenticated MCP profile."
+        )
+      }
+      if !profile.mode.allowsAuthorTools {
+        throw ArisooError.securityViolation(
+          "Event ingest requires author or admin mode (profile '\(profile.name)' is \(profile.mode.rawValue))."
+        )
+      }
+      let eventPhase = try args.value("phase", as: \.stringValue) ?? "dry_run"
+      guard ["dry_run", "proposed", "verified"].contains(eventPhase) else {
+        throw ArisooError.invalidData(
+          "Invalid event ingest phase '\(eventPhase)'. Expected dry_run, proposed, or verified."
+        )
+      }
+      if eventPhase == "verified", effectiveCallerRole != .admin {
+        throw ArisooError.securityViolation(
+          "Event ingest phase 'verified' requires admin role; use 'dry_run' or 'proposed'."
+        )
+      }
+      if let domain = try args.value("domain", as: \.stringValue) {
+        try SQLScopeGuard.validateDomain(domain, profile: profile)
+      }
+      var sanitizedArgs = args.values
+      sanitizedArgs.removeValue(forKey: "proposer")
+      let authenticatedProposer = "mcp:\(profile.name)"
+      return try await backend.ingestEvent(
+        arguments: sanitizedArgs,
+        proposer: authenticatedProposer
+      ).jsonString()
+    case .ingestApprove:
+      guard let profile, profile.mode == .admin else {
+        throw ArisooError.securityViolation("Ingest approval requires an explicit admin MCP profile.")
+      }
+      // Never trust caller-supplied approver, proposer, expected token hash, or operator bypass flags.
+      var sanitizedArgs = args.values
+      sanitizedArgs.removeValue(forKey: "approver")
+      sanitizedArgs.removeValue(forKey: "proposer")
+      sanitizedArgs.removeValue(forKey: "expected_token_sha256")
+      sanitizedArgs.removeValue(forKey: "expected_approval_token_sha256")
+      sanitizedArgs.removeValue(forKey: "is_operator_approved")
+      let authenticatedApprover = "mcp:\(profile.name)"
+      return try await backend.ingestApprove(
+        arguments: sanitizedArgs,
+        authenticatedApprover: authenticatedApprover,
+        profile: profile
+      ).jsonString()
+    case .wikiSearch:
+      let query = try args.requiredString("query")
+      let limit = min(max(1, try args.value("limit", as: \.intValue) ?? 20), 100)
+      return try await backend.wikiSearch(query: query, limit: limit).jsonString()
+    case .wikiRead:
+      let path = try args.requiredString("path")
+      return try await backend.wikiRead(path: path).jsonString()
+    case .wikiLint:
+      return try await backend.wikiLint().jsonString()
+    case .graphifyContext:
+      let query = try args.value("query", as: \.stringValue)
+      let nodeID = try args.value("node_id", as: \.stringValue)
+      let limit = min(max(1, try args.value("limit", as: \.intValue) ?? 20), 100)
+      return try await backend.graphifyContext(query: query, nodeID: nodeID, limit: limit).jsonString()
+    case .connectorList:
+      guard effectiveCallerRole == .admin else {
+        throw ArisooError.securityViolation("Connector tools require admin role.")
+      }
+      return try await backend.connectorList().jsonString()
+    case .connectorInspect:
+      guard effectiveCallerRole == .admin else {
+        throw ArisooError.securityViolation("Connector tools require admin role.")
+      }
+      let connectorID = try args.requiredString("connector_id")
+      let includeAgents = try args.value("include_agents", as: \.boolValue) ?? true
+      let includeRoutines = try args.value("include_routines", as: \.boolValue) ?? true
+      let includeMCPAccess = try args.value("include_mcp_access", as: \.boolValue) ?? true
+      let agentID = try args.value("agent_id", as: \.stringValue)
+      return try await backend.connectorInspect(
+        id: connectorID,
+        includeAgents: includeAgents,
+        includeRoutines: includeRoutines,
+        includeMCPAccess: includeMCPAccess,
+        agentID: agentID
+      ).jsonString()
+    case .connectorRoutineUpdate:
+      guard effectiveCallerRole == .admin else {
+        throw ArisooError.securityViolation("Connector routine updates require admin role.")
+      }
+      let connectorID = try args.requiredString("connector_id")
+      let agentID = try args.requiredString("agent_id")
+      let routineID = try args.requiredString("routine_id")
+      guard let updateObj = try args.value("update", as: \.objectValue), !updateObj.isEmpty else {
+        throw ArisooError.invalidData("Expected a non-empty update object.")
+      }
+      return try await backend.connectorRoutineUpdate(
+        id: connectorID,
+        agentID: agentID,
+        routineID: routineID,
+        update: updateObj,
+        callerRole: effectiveCallerRole
+      ).jsonString()
     }
   }
 
@@ -758,13 +1058,35 @@ private enum Tool: String, CaseIterable {
   case executeWrite = "arisoo_execute_write"
   case trigger = "arisoo_trigger"
   case ingestUpsert = "arisoo_ingest_upsert"
+  case ingestDocument = "arisoo_ingest_document"
+  case ingestEvent = "arisoo_ingest_event"
+  case ingestApprove = "arisoo_ingest_approve"
+  case wikiSearch = "arisoo_wiki_search"
+  case wikiRead = "arisoo_wiki_read"
+  case wikiLint = "arisoo_wiki_lint"
+  case graphifyContext = "arisoo_graphify_context"
+  case connectorList = "arisoo_connector_list"
+  case connectorInspect = "arisoo_connector_inspect"
+  case connectorRoutineUpdate = "arisoo_connector_routine_update"
 
   static let directions = ["upstream", "downstream", "both"]
 
   var requiresAuthor: Bool {
     switch self {
-    case .proposeModel, .applyModel, .executeWrite, .trigger, .ingestUpsert: true
-    default: false
+    case .proposeModel, .applyModel, .executeWrite, .trigger, .ingestUpsert,
+      .ingestDocument, .ingestEvent:
+      true
+    default:
+      false
+    }
+  }
+
+  var requiresAdmin: Bool {
+    switch self {
+    case .ingestApprove, .connectorList, .connectorInspect, .connectorRoutineUpdate:
+      true
+    default:
+      false
     }
   }
 
@@ -854,6 +1176,72 @@ private enum Tool: String, CaseIterable {
       description = "Trigger a job."
       properties = ["job_id": string]
       required = ["job_id"]
+    case .ingestDocument:
+      description = "Propose or dry-run governed ingestion of a document from the configured iCloud Docs allowlist; returns proposal_digest (for arisoo_ingest_approve) and document_digest."
+      properties = [
+        "path": string, "domain": string, "document_id": string,
+        "phase": Self.property("string", choices: ["dry_run", "proposed", "verified"]),
+      ]
+      required = ["path", "domain", "phase"]
+    case .ingestEvent:
+      description = "Validate, dry-run, or propose a structured domain event (never fabricates missing fields)."
+      properties = [
+        "event_type": string, "domain": string, "subject": string,
+        "occurred_at": string, "payload": Self.property("object"),
+        "idempotency_key": string,
+        "phase": Self.property("string", choices: ["dry_run", "proposed", "verified"]),
+      ]
+      required = ["event_type", "domain", "payload", "phase"]
+    case .ingestApprove:
+      description = "Admin-only approval of a proposed ingest item bound to proposal digest (proposal_digest for documents), scope, server approval token, and authenticated profile."
+      properties = [
+        "proposal_id": string, "digest": string,
+        "domain": string, "key": string, "value": Self.property("object"),
+        "kind": Self.property("string", choices: ["document", "event", "record"]),
+        "approval_token": string,
+        "expected_revision": Self.property("integer"),
+      ]
+      required = ["proposal_id", "digest", "approval_token"]
+    case .wikiSearch:
+      description = "Search the tenant-scoped local LLM Wiki vault."
+      properties = [
+        "query": string,
+        "limit": Self.property("integer", defaultValue: .integer(20), maximum: .integer(100)),
+      ]
+      required = ["query"]
+    case .wikiRead:
+      description = "Read a single Markdown page inside the tenant-scoped Wiki vault."
+      properties = ["path": string]
+      required = ["path"]
+    case .wikiLint:
+      description = "Run integrity lint checks across the tenant-scoped Wiki vault."
+      properties = [:]
+      required = []
+    case .graphifyContext:
+      description = "Read-only query over the optional Graphify code/architecture graph."
+      properties = [
+        "query": string, "node_id": string,
+        "limit": Self.property("integer", defaultValue: .integer(20), maximum: .integer(100)),
+      ]
+      required = []
+    case .connectorList:
+      description = "Admin-only listing of configured agent runtime connectors and their status."
+      properties = [:]
+      required = []
+    case .connectorInspect:
+      description = "Admin-only read-only inspection of a connector's agents, routines, and MCP access rules."
+      properties = [
+        "connector_id": string, "agent_id": string,
+        "include_agents": bool, "include_routines": bool, "include_mcp_access": bool,
+      ]
+      required = ["connector_id"]
+    case .connectorRoutineUpdate:
+      description = "Admin-only allowlisted routine update via the connector's official HTTP API."
+      properties = [
+        "connector_id": string, "agent_id": string, "routine_id": string,
+        "update": Self.property("object"),
+      ]
+      required = ["connector_id", "agent_id", "routine_id", "update"]
     }
 
     var schema: [String: JSONValue] = ["type": .string("object"), "properties": .object(properties)]

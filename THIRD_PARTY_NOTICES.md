@@ -6,6 +6,16 @@ Arisoo builds on and draws architectural inspiration from the following open-sou
 - **DuckLake** (`https://github.com/duckdb/ducklake`) — MIT License. Used as the open lakehouse table and catalog format via DuckDB's `ducklake` extension.
 - **DuckDB Dux** (`https://github.com/duckdb/dux`) — MIT License. Inspiration for native macOS/Swift ergonomics and unified multi-database SQL federation.
 
+## Apache Ossie Semantic Layer Specification
+
+Arisoo bundles a pinned copy of the **Apache Ossie** Core Metadata JSON Schema for native semantic model validation and interoperability (`docs/specs/ossie-schema.json`), licensed under the Apache License, Version 2.0:
+
+- **Apache Ossie** (`https://github.com/apache/ossie`) — Apache License 2.0, Copyright The Apache Software Foundation.
+- Pinned commit: `8a02c2f55785e204309b5c4d78cd94c05646b83f` (`2026-12-25T09:40:51Z`)
+- Source file: `core-spec/ossie-schema.json` (version `0.3.0.dev0`)
+- SHA-256: `b19c09a4f917130f0027e904497cf72fd643e6c88d4d7631c7f36f0862e244`
+- License text: `https://www.apache.org/licenses/LICENSE-2.0`
+
 ## Clean-Room Design Lineage (macOS Native & MCP Patterns)
 
 Arisoo's `ArisooApple` module (read-only Bear/Notes SQLite snapshots, bounded protobuf decoding, owner-only Unix socket Capability Host IPC, code-signature checks, helper tethering) and dual-era MCP `2026-07-28` routing in `ArisooMCP` are independent clean-room Swift implementations. They reference protocol and architecture concepts from the following MIT-licensed projects without copying source code or implying endorsement:

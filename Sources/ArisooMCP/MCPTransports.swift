@@ -33,18 +33,28 @@ extension ArisooMCPServer {
   }
 
   /// Serves stateless POST requests at /mcp on a numeric loopback address.
+  /// Authentication is fail-closed by default (`requireAuth: true`): requests without a valid
+  /// bearer token are rejected with `401 Unauthorized` (including when no token is configured).
   public func runHTTP(
     host: String = "127.0.0.1",
     port: Int = 8781,
-    bearerToken: String? = nil
+    bearerToken: String? = nil,
+    requireAuth: Bool = true
   ) async throws {
-    try await runHTTP(host: host, port: port, bearerToken: bearerToken, onBound: { _ in })
+    try await runHTTP(
+      host: host,
+      port: port,
+      bearerToken: bearerToken,
+      requireAuth: requireAuth,
+      onBound: { _ in }
+    )
   }
 
   func runHTTP(
     host: String,
     port: Int,
     bearerToken: String?,
+    requireAuth: Bool = true,
     onBound: @Sendable (Int) -> Void
   ) async throws {
     guard HTTPRequest.isLoopback(host), (0...65_535).contains(port) else {
@@ -91,7 +101,7 @@ extension ArisooMCPServer {
     for try await client in connections {
       try Task.checkCancellation()
       defer { withExtendedLifetime(client) {} }
-      try await serveHTTP(client.fd, authorization: authorization)
+      try await serveHTTP(client.fd, authorization: authorization, requireAuth: requireAuth)
     }
   }
 
@@ -102,10 +112,10 @@ extension ArisooMCPServer {
     frame.append(bytes)
   }
 
-  func serveHTTP(_ fd: Int32, authorization: String?) async throws {
+  func serveHTTP(_ fd: Int32, authorization: String?, requireAuth: Bool = true) async throws {
     // A disconnected or slow client only ends its own request.
     let request = try? await withBlockingIO {
-      try HTTPRequest.read(from: fd, authorization: authorization)
+      try HTTPRequest.read(from: fd, authorization: authorization, requireAuth: requireAuth)
     }
     try Task.checkCancellation()
     let response: Data
@@ -135,7 +145,7 @@ private enum HTTPRequest {
     ["127.0.0.1", "::1", "[::1]"].contains(host)
   }
 
-  static func read(from fd: Int32, authorization: String?) throws -> Self {
+  static func read(from fd: Int32, authorization: String?, requireAuth: Bool = true) throws -> Self {
     let deadline = ioDeadline()
     let maxHeaders = 16 * 1024
     let delimiter = Data([13, 10, 13, 10])
@@ -180,6 +190,8 @@ private enum HTTPRequest {
       guard let values = headers["authorization"], values.count == 1,
         matchesBearer(values[0], expected: authorization)
       else { return .rejected(.unauthorized) }
+    } else if requireAuth {
+      return .rejected(.unauthorized)
     }
     guard let types = headers["content-type"], types.count == 1,
       types[0].split(separator: ";", omittingEmptySubsequences: false).first?

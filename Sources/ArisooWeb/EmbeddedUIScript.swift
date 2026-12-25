@@ -421,8 +421,25 @@ enum EmbeddedUIScript {
         memConfirmId: null,
         memGraph: { nodes: [], edges: [], totalMemories: 0 },
         memGraphFocus: null,
+        memGraphSource: 'memory',
+        memGraphMode: 'type',
+        obsSidebarSrc: 'memory',
         memGraphZoom: 1,
         memGraphPan: { x: 0, y: 0 },
+        wikiEnabled: true,
+        wikiUnlocked: true,
+        wikiPages: [],
+        wikiSearch: '',
+        wikiSelectedPath: '',
+        wikiPageData: null,
+        wikiGraph: null,
+        wikiLint: null,
+        wikiLintOpen: false,
+        graphifySummary: null,
+        connectors: [],
+        connExpanded: new Map(),
+        connAgents: new Map(),
+        connRoutines: new Map(),
         memGraphAutoClustered: false,
         memEdgeTypes: { relation: true, supersedes: true, evidence: true, shared_tag: false, clusters: true },
         memTelemetry: null,
@@ -3382,13 +3399,82 @@ enum EmbeddedUIScript {
         return '…/' + parts.slice(-2).join('/');
       };
 
-      function appendInlineMd(parent, text) {
-        const re = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g;
+      function parseFrontmatter(markdown) {
+        const raw = String(markdown || '');
+        const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+        if (!m) return { meta: {}, body: raw };
+        const meta = {};
+        let curKey = '';
+        m[1].split(/\r?\n/).forEach(line => {
+          const kv = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+          if (kv) {
+            curKey = kv[1];
+            const val = kv[2].trim();
+            if (val.startsWith('[') && val.endsWith(']')) {
+              meta[curKey] = val.slice(1, -1).split(',').map(x => x.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
+            } else if (val) {
+              meta[curKey] = val.replace(/^["']|["']$/g, '');
+            } else {
+              meta[curKey] = [];
+            }
+          } else if (curKey && /^\s*-\s+/.test(line)) {
+            if (!Array.isArray(meta[curKey])) meta[curKey] = meta[curKey] ? [meta[curKey]] : [];
+            meta[curKey].push(line.replace(/^\s*-\s+/, '').trim().replace(/^["']|["']$/g, ''));
+          }
+        });
+        return { meta, body: m[2] };
+      }
+
+      function resolveWikiTarget(rawTarget) {
+        const clean = String(rawTarget || '').split('#')[0].trim().replace(/^\.\/+/, '');
+        if (!clean) return null;
+        const lower = clean.toLowerCase();
+        const lowerNoMd = lower.replace(/\.md$/, '');
+        const pages = state.wikiPages || [];
+        return pages.find(p => p.toLowerCase() === lower)
+          || pages.find(p => p.toLowerCase().replace(/\.md$/, '') === lowerNoMd)
+          || pages.find(p => p.toLowerCase().split('/').pop().replace(/\.md$/, '') === lowerNoMd)
+          || null;
+      }
+
+      function extractWikilinks(text) {
+        const out = [];
+        const seen = new Set();
+        const re = /\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g;
+        let m;
+        while ((m = re.exec(String(text || ''))) !== null) {
+          const t = m[1].trim();
+          if (t && !seen.has(t)) { seen.add(t); out.push(t); }
+        }
+        return out;
+      }
+
+      function appendInlineMd(parent, text, opts = {}) {
+        const re = /(!\[[^\]]*\]\([^)]*\)|\[\[[^\]]+\]\]|\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g;
         let last = 0, m;
         while ((m = re.exec(text)) !== null) {
           if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
           const tok = m[0];
-          if (tok.startsWith('**')) parent.append(el('strong', tok.slice(2, -2)));
+          if (tok.startsWith('![')) {
+            const im = tok.match(/^!\[([^\]]*)\]\([^)]*\)$/);
+            const alt = (im && im[1].trim()) ? im[1].trim() : 'image';
+            parent.append(el('span', `[image: ${alt}]`, 'wiki-img-placeholder'));
+          } else if (tok.startsWith('[[')) {
+            const inner = tok.slice(2, -2);
+            const [rawTarget, rawAlias] = inner.split('|');
+            const target = (rawTarget || '').trim();
+            const label = (rawAlias || target).trim();
+            const resolved = resolveWikiTarget(target);
+            const btn = el('button', label, 'wikilink-btn' + (resolved ? '' : ' unresolved'));
+            btn.type = 'button';
+            btn.title = resolved ? `Open ${resolved}` : `Unresolved link: ${target}`;
+            btn.addEventListener('click', () => {
+              if (opts.onWikilink) opts.onWikilink(target, resolved);
+              else if (resolved) openWikiPage(resolved);
+              else toast(`Unresolved wikilink: ${target}`, true);
+            });
+            parent.append(btn);
+          } else if (tok.startsWith('**')) parent.append(el('strong', tok.slice(2, -2)));
           else if (tok.startsWith('`')) parent.append(el('code', tok.slice(1, -1)));
           else if (tok.startsWith('*')) parent.append(el('em', tok.slice(1, -1)));
           else {
@@ -3403,9 +3489,10 @@ enum EmbeddedUIScript {
         if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
       }
 
-      function renderMarkdownSafe(text) {
+      function renderMarkdownSafe(text, opts = {}) {
         const root = el('div', null, 'mem-md');
-        const lines = String(text || '').split('\n');
+        const lines = String(text || '').split(/\r?\n/);
+        const parseRow = l => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
         let i = 0;
         while (i < lines.length) {
           const line = lines[i];
@@ -3416,25 +3503,48 @@ enum EmbeddedUIScript {
             const pre = el('pre'); pre.append(el('code', buf.join('\n'))); root.append(pre);
             continue;
           }
+          if (/^(\s*---\s*|\s*\*\*\*\s*)$/.test(line)) {
+            root.append(el('hr')); i++; continue;
+          }
+          // GFM table detection
+          if (line.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
+            const wrap = el('div', null, 'wiki-table-wrap');
+            const tbl = el('table', null, 'wiki-md-table');
+            const thRow = tbl.createTHead().insertRow();
+            parseRow(line).forEach(cell => {
+              const th = el('th'); appendInlineMd(th, cell, opts); thRow.append(th);
+            });
+            i += 2;
+            const tbody = tbl.createTBody();
+            while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim()) {
+              const tr = tbody.insertRow();
+              parseRow(lines[i]).forEach(cell => {
+                const td = el('td'); appendInlineMd(td, cell, opts); tr.append(td);
+              });
+              i++;
+            }
+            wrap.append(tbl); root.append(wrap);
+            continue;
+          }
           const hm = line.match(/^(#{1,4})\s+(.*)$/);
-          if (hm) { const h = el('h' + hm[1].length); appendInlineMd(h, hm[2]); root.append(h); i++; continue; }
-          if (/^>\s?/.test(line)) { const bq = el('blockquote'); appendInlineMd(bq, line.replace(/^>\s?/, '')); root.append(bq); i++; continue; }
+          if (hm) { const h = el('h' + hm[1].length); appendInlineMd(h, hm[2], opts); root.append(h); i++; continue; }
+          if (/^>\s?/.test(line)) { const bq = el('blockquote'); appendInlineMd(bq, line.replace(/^>\s?/, ''), opts); root.append(bq); i++; continue; }
           if (/^[-*]\s+/.test(line)) {
             const ul = el('ul');
             while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
-              const li = el('li'); appendInlineMd(li, lines[i].replace(/^[-*]\s+/, '')); ul.append(li); i++;
+              const li = el('li'); appendInlineMd(li, lines[i].replace(/^[-*]\s+/, ''), opts); ul.append(li); i++;
             }
             root.append(ul); continue;
           }
           if (/^\d+\.\s+/.test(line)) {
             const ol = el('ol');
             while (i < lines.length && /^\d+\.\s+/.test(lines[i])) {
-              const li = el('li'); appendInlineMd(li, lines[i].replace(/^\d+\.\s+/, '')); ol.append(li); i++;
+              const li = el('li'); appendInlineMd(li, lines[i].replace(/^\d+\.\s+/, ''), opts); ol.append(li); i++;
             }
             root.append(ol); continue;
           }
           if (!line.trim()) { i++; continue; }
-          const p = el('p'); appendInlineMd(p, line); root.append(p); i++;
+          const p = el('p'); appendInlineMd(p, line, opts); root.append(p); i++;
         }
         return root;
       }
@@ -3501,12 +3611,17 @@ enum EmbeddedUIScript {
       }
       window.addEventListener('beforeunload', stopMemStream);
 
-      // Retina Canvas2D Force-Directed Physics Graph for Memory Observatory
+      // Retina Canvas2D Force-Directed Physics Graph for Memory & LLM Wiki Observatory
+      const GRAPH_FONT_STACK = "-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Noto Sans KR', 'Segoe UI', Roboto, 'Helvetica Neue', system-ui, sans-serif";
       const memSim = {
         nodes: [],
         nodeMap: new Map(),
         edges: [],
         clusters: new Map(),
+        insights: null,
+        labelWidthCache: new Map(),
+        lastShownLabels: new Set(),
+        kbIndex: -1,
         alpha: 0,
         raf: 0,
         hoverId: null,
@@ -3516,7 +3631,7 @@ enum EmbeddedUIScript {
         width: 720,
         height: 480,
         dpr: 1,
-        clusterPalette: ['#5B5BD6', '#0284C7', '#16A34A', '#D97706', '#9333EA', '#0D9488', '#DC2626', '#64748B'],
+        clusterPalette: ['#1D56B8', '#5B5BD6', '#0D9488', '#D97706', '#9333EA', '#0284C7', '#CD2E3A', '#475569'],
       };
 
       function readGraphTheme() {
@@ -3528,17 +3643,30 @@ enum EmbeddedUIScript {
           canvasBg: g('--surface-sunken', isDark ? '#121318' : '#EEEFF3'),
           surface: g('--surface', isDark ? '#17181F' : '#FFFFFF'),
           elevated: g('--surface-elevated', isDark ? '#1E2029' : '#FFFFFF'),
+          labelBg: isDark ? 'rgba(18,19,24,0.84)' : 'rgba(255,255,255,0.88)',
+          labelBorder: isDark ? 'rgba(255,255,255,0.14)' : 'rgba(17,24,39,0.12)',
           ink: g('--ink', isDark ? '#F3F4F7' : '#141418'),
-          ink2: g('--ink-2', isDark ? '#B4B8C5' : '#4B4E5A'),
+          ink2: g('--ink-2', isDark ? '#C5C9D6' : '#3C404B'),
           ink3: g('--ink-3', isDark ? '#8E93A4' : '#5C606E'),
           line: g('--line-strong', isDark ? 'rgba(255,255,255,0.16)' : 'rgba(17,17,24,0.16)'),
-          accent: g('--accent', isDark ? '#98A1FA' : '#4F4EC7'),
-          accentFill: g('--accent-fill', '#5B5BD6'),
+          accent: g('--accent', isDark ? '#7FB3FF' : '#1D56B8'),
+          accentFill: g('--accent-fill', '#1D56B8'),
           edge: g('--mem-edge', isDark ? 'rgba(180,184,197,0.34)' : 'rgba(75,78,90,0.30)'),
           ok: g('--ok-dot', isDark ? '#22C55E' : '#16A34A'),
           warn: g('--warn-dot', isDark ? '#F59E0B' : '#D97706'),
-          err: g('--err-dot', isDark ? '#F43F5E' : '#DC2626'),
+          err: g('--err-dot', isDark ? '#F43F5E' : '#CD2E3A'),
           run: g('--run-dot', isDark ? '#38BDF8' : '#0284C7'),
+          typeColors: {
+            memory: '#5B5BD6',
+            entity: '#1D56B8',
+            concept: '#0D9488',
+            source: '#D97706',
+            overview: '#0284C7',
+            semantic: '#9333EA',
+            note: '#16A34A',
+            evidence: '#16A34A',
+            evidence_chunk: '#16A34A',
+          },
         };
       }
 
@@ -3570,7 +3698,90 @@ enum EmbeddedUIScript {
         return canvas;
       }
 
+      function renderGraphLegend() {
+        const leg = byId('mem-graph-legend');
+        if (!leg) return;
+        const items = [];
+        const addDot = (cls, label) => {
+          const sp = el('span', null, 'mg-leg');
+          const d = el('i', null, 'lg-dot ' + cls);
+          sp.append(d, document.createTextNode(label));
+          items.push(sp);
+        };
+        const addLine = (cls, label) => {
+          const sp = el('span', null, 'mg-leg');
+          const d = el('i', null, 'lg-line ' + cls);
+          sp.append(d, document.createTextNode(label));
+          items.push(sp);
+        };
+        if (state.memGraphMode === 'insights') {
+          addDot('hub', 'Hub');
+          addDot('gap', 'Gap / Orphan');
+          addLine('cross', 'Cross-cluster');
+        } else if (state.memGraphMode === 'community') {
+          addDot('community', 'Community');
+          addDot('evidence', 'Evidence');
+          addLine('supersedes', 'Supersedes');
+        } else if (state.memGraphSource === 'wiki') {
+          const types = [['entity', '#1D56B8', 'Entity'], ['concept', '#0D9488', 'Concept'], ['source', '#D97706', 'Source'], ['overview', '#0284C7', 'Overview'], ['note', '#16A34A', 'Note']];
+          types.forEach(([_, c, lbl]) => {
+            const sp = el('span', null, 'mg-leg');
+            const d = el('i', null, 'lg-dot'); d.style.background = c;
+            sp.append(d, document.createTextNode(lbl));
+            items.push(sp);
+          });
+        } else {
+          addDot('active', 'Active');
+          addDot('dream', 'Dream');
+          addDot('archived', 'Archived');
+          addDot('retracted', 'Retracted');
+          addLine('supersedes', 'Supersedes');
+          addDot('evidence', 'Evidence');
+        }
+        leg.replaceChildren(...items);
+      }
+
+      function renderInsightsStrip() {
+        const strip = byId('mg-insights-strip');
+        if (!strip) return;
+        if (state.memGraphMode !== 'insights' || !memSim.insights) { strip.hidden = true; return; }
+        const ins = memSim.insights;
+        const parts = [];
+        if (ins.hubs?.length) {
+          parts.push(el('span', `Hubs (${ins.hubs.length}): `));
+          ins.hubs.slice(0, 3).forEach(h => {
+            const b = el('button', h.title || h.label || h.id, 'mg-insight-btn'); b.type = 'button';
+            b.addEventListener('click', () => {
+              state.memSelectedId = h.id;
+              if (state.memGraphSource === 'wiki' && h.path) loadWikiInspector(h.path);
+              drawMemCanvas(); syncMemGraphControls();
+            });
+            parts.push(b);
+          });
+        }
+        if (ins.surprisingCrossClusterLinks?.length) {
+          parts.push(el('span', ` · Cross-cluster: ${ins.surprisingCrossClusterLinks.length}`));
+        }
+        if (ins.knowledgeGaps?.length) {
+          parts.push(el('span', ` · Gaps: ${ins.knowledgeGaps.length}`));
+        }
+        if (ins.unresolvedTargets?.length) {
+          parts.push(el('span', ` · Unresolved: ${ins.unresolvedTargets.length}`));
+        }
+        if (!parts.length) { strip.hidden = true; return; }
+        strip.replaceChildren(...parts);
+        strip.hidden = false;
+      }
+
       function syncMemGraphControls() {
+        byId('mg-source-toggle')?.querySelectorAll('button[data-gsrc]').forEach(b => {
+          b.classList.toggle('active', b.dataset.gsrc === state.memGraphSource);
+        });
+        byId('mg-mode-toggle')?.querySelectorAll('button[data-gmode]').forEach(b => {
+          b.classList.toggle('active', b.dataset.gmode === state.memGraphMode);
+        });
+        const ef = byId('mem-edge-filters');
+        if (ef) ef.hidden = state.memGraphSource === 'wiki';
         const focusBtn = byId('mg-focus-btn');
         if (focusBtn) {
           focusBtn.hidden = !(state.memSelectedId || state.memGraphFocus);
@@ -3594,6 +3805,8 @@ enum EmbeddedUIScript {
         }
         const pct = byId('mg-pct');
         if (pct) pct.textContent = Math.round(state.memGraphZoom * 100) + '%';
+        renderGraphLegend();
+        renderInsightsStrip();
       }
 
       function applyMemGraphTransform() {
@@ -3656,14 +3869,112 @@ enum EmbeddedUIScript {
       }
 
       function hitTestMemNode(sx, sy) {
-        const w = memScreenToWorld(sx, sy);
-        const pad = isMobile() ? 14 : 6;
+        const z = state.memGraphZoom;
+        const pan = state.memGraphPan;
+        const pad = isMobile() ? 14 : 8;
         for (let i = memSim.nodes.length - 1; i >= 0; i--) {
           const n = memSim.nodes[i];
-          const hr = (n.r + pad / Math.max(0.5, state.memGraphZoom));
-          if (Math.hypot(w.x - n.x, w.y - n.y) <= hr) return n;
+          const nx = n.x * z + pan.x;
+          const ny = n.y * z + pan.y;
+          const sr = Math.max(4.5, Math.min(22, n.r * Math.pow(Math.max(0.25, z), 0.55)));
+          if (Math.hypot(sx - nx, sy - ny) <= sr + pad) return n;
         }
         return null;
+      }
+
+      function computeClientInsights(nodes, edges) {
+        const sortedByDeg = [...nodes].sort((a, b) => (b.deg || 0) - (a.deg || 0));
+        const hubs = sortedByDeg.filter(n => (n.deg || 0) >= 2).slice(0, 6);
+        const cross = [];
+        edges.forEach(e => {
+          if (e.from.clusterKey && e.to.clusterKey && e.from.clusterKey !== e.to.clusterKey) {
+            cross.push({ source: e.from.id, target: e.to.id, sourceCluster: e.from.clusterKey, targetCluster: e.to.clusterKey, edgeType: e.kind });
+          }
+        });
+        const gaps = nodes.filter(n => (n.deg || 0) === 0).map(n => n.label || n.id);
+        return { hubs, surprisingCrossClusterLinks: cross.slice(0, 24), knowledgeGaps: gaps.slice(0, 24), unresolvedTargets: [] };
+      }
+
+      function buildWikiSimulationData(preservePositions = false) {
+        const wg = state.wikiGraph || { nodes: [], edges: [], insights: null };
+        const rawNodes = wg.nodes || [];
+        const rawEdges = wg.edges || [];
+        const keptIds = new Set(rawNodes.map(n => n.id));
+        const commCounts = new Map();
+        const commLabels = new Map();
+        rawNodes.forEach(n => {
+          const ck = String(n.communityID ?? 0);
+          commCounts.set(ck, (commCounts.get(ck) || 0) + 1);
+          if (!commLabels.has(ck) && n.communityLabel) commLabels.set(ck, n.communityLabel);
+        });
+        const commKeys = [...commCounts.keys()].sort((a, b) => (commCounts.get(b) || 0) - (commCounts.get(a) || 0));
+        const clusters = new Map();
+        const spread = Math.max(170, Math.sqrt(Math.max(1, rawNodes.length)) * 34);
+        commKeys.forEach((ck, i) => {
+          const ang = commKeys.length === 1 ? 0 : (i / commKeys.length) * Math.PI * 2 - Math.PI / 2;
+          const dist = commKeys.length === 1 ? 0 : (i === 0 ? spread * 0.16 : spread * (0.62 + 0.18 * (i % 2)));
+          clusters.set(ck, {
+            key: commLabels.get(ck) || `Community ${ck}`,
+            ax: Math.cos(ang) * dist,
+            ay: Math.sin(ang) * dist,
+            color: memSim.clusterPalette[i % memSim.clusterPalette.length],
+            count: commCounts.get(ck) || 0,
+          });
+        });
+        const prevMap = preservePositions ? memSim.nodeMap : new Map();
+        const nextMap = new Map();
+        const nextNodes = rawNodes.map((raw, idx) => {
+          const ck = String(raw.communityID ?? 0);
+          const cl = clusters.get(ck);
+          const prev = prevMap.get(raw.id);
+          const deg = Number(raw.degree || 0);
+          const r = Math.min(17, Math.max(6.5, 6 + Math.min(8, Math.sqrt(deg) * 2.4)));
+          const ja = (idx * 2.399963) % (Math.PI * 2);
+          const jr = 20 + ((idx * 23) % 68);
+          const node = {
+            id: raw.id,
+            raw,
+            path: raw.path || '',
+            label: String(raw.title || raw.path || raw.id),
+            kind: raw.type || 'entity',
+            collection: 'wiki',
+            ns: raw.communityLabel || `Cluster ${ck}`,
+            state: 'active',
+            isDream: false,
+            accessCount: deg,
+            snippet: (raw.tags || []).map(t => '#' + t).join(' '),
+            clusterKey: ck,
+            communityLabel: raw.communityLabel || `Cluster ${ck}`,
+            color: cl?.color || '#1D56B8',
+            r,
+            x: prev ? prev.x : (cl ? cl.ax + Math.cos(ja) * jr : Math.cos(ja) * 90),
+            y: prev ? prev.y : (cl ? cl.ay + Math.sin(ja) * jr : Math.sin(ja) * 90),
+            vx: prev ? prev.vx : 0,
+            vy: prev ? prev.vy : 0,
+            fx: prev?.fx ?? null,
+            fy: prev?.fy ?? null,
+            deg,
+          };
+          nextMap.set(node.id, node);
+          return node;
+        });
+        const nextEdges = rawEdges
+          .filter(e => keptIds.has(e.source) && keptIds.has(e.target) && e.source !== e.target)
+          .map(e => ({
+            from: nextMap.get(e.source),
+            to: nextMap.get(e.target),
+            kind: e.type || 'wikilink',
+            label: e.type || '',
+            curve: 0.08,
+          }))
+          .filter(e => e.from && e.to);
+        memSim.nodes = nextNodes;
+        memSim.nodeMap = nextMap;
+        memSim.edges = nextEdges;
+        memSim.clusters = clusters;
+        memSim.insights = wg.insights || computeClientInsights(nextNodes, nextEdges);
+        memSim.labelWidthCache.clear();
+        return { totalAll: rawNodes.length, shownMems: nextNodes.length };
       }
 
       function buildMemSimulationData(preservePositions = false) {
@@ -3835,6 +4146,8 @@ enum EmbeddedUIScript {
         memSim.nodeMap = nextMap;
         memSim.edges = nextEdges;
         memSim.clusters = clusters;
+        memSim.insights = computeClientInsights(nextNodes, nextEdges);
+        memSim.labelWidthCache.clear();
         return { totalAll: allMems.length, shownMems: mems.length };
       }
 
@@ -3845,10 +4158,11 @@ enum EmbeddedUIScript {
         const edges = memSim.edges;
         const nLen = nodes.length;
         const alpha = memSim.alpha;
+        let totalKE = 0;
 
         if (!state.memPhysicsPaused && alpha > 0.004 && nLen > 0) {
-          // Pairwise repulsion + collision separation
-          const repK = nLen > 120 ? 1100 : 1650;
+          // Generous pairwise repulsion + breathing room so nodes never clump
+          const repK = nLen > 120 ? 2200 : 3200;
           for (let i = 0; i < nLen; i++) {
             const a = nodes[i];
             for (let j = i + 1; j < nLen; j++) {
@@ -3857,11 +4171,11 @@ enum EmbeddedUIScript {
               let dy = b.y - a.y;
               let distSq = dx * dx + dy * dy;
               if (distSq < 1) { dx = (i % 2 ? 1 : -1) * 0.5; dy = 0.5; distSq = 0.5; }
-              if (distSq > 90000) continue; // cutoff at 300px
+              if (distSq > 176400) continue; // cutoff at 420px
               const dist = Math.sqrt(distSq);
               let force = (repK / distSq) * alpha;
-              const minSep = a.r + b.r + 18;
-              if (dist < minSep) force += ((minSep - dist) * 0.35);
+              const minSep = a.r + b.r + 30;
+              if (dist < minSep) force += ((minSep - dist) * 0.36);
               const fx = (dx / dist) * force;
               const fy = (dy / dist) * force;
               a.vx -= fx; a.vy -= fy;
@@ -3876,8 +4190,8 @@ enum EmbeddedUIScript {
             const dx = b.x - a.x;
             const dy = b.y - a.y;
             const dist = Math.max(1, Math.hypot(dx, dy));
-            const targetLen = e.kind === 'supersedes' ? 68 : (e.kind === 'shared_tag' ? 128 : 92);
-            const k = e.kind === 'shared_tag' ? 0.015 : (e.kind === 'supersedes' ? 0.055 : 0.036);
+            const targetLen = e.kind === 'supersedes' ? 88 : (e.kind === 'shared_tag' ? 164 : 118);
+            const k = e.kind === 'shared_tag' ? 0.012 : (e.kind === 'supersedes' ? 0.05 : 0.032);
             const force = (dist - targetLen) * k * alpha;
             const fx = (dx / dist) * force;
             const fy = (dy / dist) * force;
@@ -3885,7 +4199,7 @@ enum EmbeddedUIScript {
             b.vx -= fx; b.vy -= fy;
           }
 
-          // Soft cluster gravity & gentle centering
+          // Gentle cluster gravity & energy accounting
           for (let i = 0; i < nLen; i++) {
             const n = nodes[i];
             if (n.fx != null && n.fy != null) {
@@ -3893,19 +4207,19 @@ enum EmbeddedUIScript {
             }
             const cl = memSim.clusters.get(n.clusterKey);
             if (cl) {
-              n.vx += (cl.ax - n.x) * 0.022 * alpha;
-              n.vy += (cl.ay - n.y) * 0.022 * alpha;
+              n.vx += (cl.ax - n.x) * 0.019 * alpha;
+              n.vy += (cl.ay - n.y) * 0.019 * alpha;
             }
-            n.vx += -n.x * 0.011 * alpha;
-            n.vy += -n.y * 0.011 * alpha;
-            n.vx *= 0.82;
-            n.vy *= 0.82;
+            n.vx += -n.x * 0.008 * alpha;
+            n.vy += -n.y * 0.008 * alpha;
+            n.vx *= 0.80;
+            n.vy *= 0.80;
             const speed = Math.hypot(n.vx, n.vy);
             if (speed > 18) { n.vx = (n.vx / speed) * 18; n.vy = (n.vy / speed) * 18; }
+            totalKE += n.vx * n.vx + n.vy * n.vy;
             n.x += n.vx;
             n.y += n.vy;
-            // Gently bound extreme outliers so the Observatory stays well-framed
-            const maxR = Math.max(420, Math.sqrt(Math.max(1, nLen)) * 42);
+            const maxR = Math.max(520, Math.sqrt(Math.max(1, nLen)) * 54);
             const rDist = Math.hypot(n.x, n.y);
             if (rDist > maxR) {
               n.x = (n.x / rDist) * maxR;
@@ -3913,13 +4227,25 @@ enum EmbeddedUIScript {
             }
           }
 
-          memSim.alpha *= 0.968;
+          memSim.alpha *= 0.962;
         }
 
         drawMemCanvas();
-        if (!state.memPhysicsPaused && memSim.alpha > 0.004) {
+        if (!state.memPhysicsPaused && memSim.alpha > 0.004 && totalKE > 0.08) {
           memSim.raf = requestAnimationFrame(stepMemSim);
         }
+      }
+
+      // Measure & cache label width in CSS screen pixels
+      function measureGraphLabel(ctx, text, font) {
+        const key = font + '|' + text;
+        const cached = memSim.labelWidthCache.get(key);
+        if (cached != null) return cached;
+        ctx.font = font;
+        const w = ctx.measureText(text).width;
+        if (memSim.labelWidthCache.size > 1200) memSim.labelWidthCache.clear();
+        memSim.labelWidthCache.set(key, w);
+        return w;
       }
 
       function drawMemCanvas() {
@@ -3929,6 +4255,7 @@ enum EmbeddedUIScript {
         if (!ctx) return;
         const T = readGraphTheme();
         const { width, height, dpr } = memSim;
+        // Apply DPR EXACTLY ONCE — NEVER apply world zoom scale to text rendering!
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, width, height);
         ctx.fillStyle = T.canvasBg;
@@ -3937,15 +4264,27 @@ enum EmbeddedUIScript {
         const nodes = memSim.nodes;
         if (!nodes.length) {
           ctx.fillStyle = T.ink3;
-          ctx.font = '500 13px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+          ctx.font = `500 13px ${GRAPH_FONT_STACK}`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText('No memory nodes match the current filters.', width / 2, height / 2);
+          const msg = state.memGraphSource === 'wiki'
+            ? (state.wikiUnlocked ? 'No wiki pages built yet. Switch to Wiki and click Rebuild Wiki.' : 'Wiki is locked. Unlock to inspect the knowledge graph.')
+            : 'No memory nodes match the current filters.';
+          ctx.fillText(msg, width / 2, height / 2);
           return;
         }
 
         const z = state.memGraphZoom;
         const pan = state.memGraphPan;
+        const toSX = wx => wx * z + pan.x;
+        const toSY = wy => wy * z + pan.y;
+        const nodeSR = n => Math.max(4.5, Math.min(22, n.r * Math.pow(Math.max(0.25, z), 0.55)));
+        const mode = state.memGraphMode;
+        const ins = memSim.insights;
+        const hubIds = new Set((ins?.hubs || []).map(h => h.id));
+        const gapSet = new Set((ins?.knowledgeGaps || []).map(g => String(g).toLowerCase()));
+        const crossEdgeSet = new Set((ins?.surprisingCrossClusterLinks || []).map(l => `${l.source}|${l.target}`));
+
         const focusId = memSim.hoverId || state.memSelectedId;
         const searchNeedle = (state.memSearch || '').trim().toLowerCase();
         const neigh = new Set();
@@ -3957,86 +4296,86 @@ enum EmbeddedUIScript {
           });
         }
 
-        ctx.save();
-        ctx.translate(pan.x, pan.y);
-        ctx.scale(z, z);
-
-        // Soft organic cluster backdrops (restrained, zero boxy grid borders)
-        if (!state.memGraphFocus && memSim.clusters.size > 1) {
+        // 1. Subtle community/cluster backdrops (screen-space coordinates, crisp 1px stroke)
+        if (!state.memGraphFocus && memSim.clusters.size > 1 && mode !== 'type') {
           memSim.clusters.forEach((cl, key) => {
             const members = nodes.filter(n => n.clusterKey === key);
             if (members.length < 2) return;
             let cx = 0, cy = 0;
-            members.forEach(m => { cx += m.x; cy += m.y; });
+            members.forEach(m => { cx += toSX(m.x); cy += toSY(m.y); });
             cx /= members.length; cy /= members.length;
-            let maxD = 26;
-            members.forEach(m => { maxD = Math.max(maxD, Math.hypot(m.x - cx, m.y - cy) + m.r + 16); });
+            let maxD = 32;
+            members.forEach(m => { maxD = Math.max(maxD, Math.hypot(toSX(m.x) - cx, toSY(m.y) - cy) + nodeSR(m) + 18); });
+            ctx.save();
             ctx.beginPath();
             ctx.arc(cx, cy, maxD, 0, Math.PI * 2);
             ctx.fillStyle = cl.color;
-            ctx.globalAlpha = T.isDark ? 0.055 : 0.045;
+            ctx.globalAlpha = T.isDark ? 0.06 : 0.045;
             ctx.fill();
             ctx.globalAlpha = T.isDark ? 0.22 : 0.16;
             ctx.strokeStyle = cl.color;
-            ctx.lineWidth = 1 / Math.max(0.5, z);
+            ctx.lineWidth = 1;
             ctx.stroke();
-            ctx.globalAlpha = 0.72;
+            const rawLbl = cl.key || key;
+            const shortKey = rawLbl.length > 28 ? rawLbl.slice(0, 27) + '…' : rawLbl;
+            ctx.globalAlpha = 0.78;
             ctx.fillStyle = T.ink3;
-            ctx.font = `600 ${Math.max(10, Math.min(13, 11 / Math.sqrt(Math.max(0.4, z))))}px -apple-system, BlinkMacSystemFont, system-ui, sans-serif`;
+            ctx.font = `600 10.5px ${GRAPH_FONT_STACK}`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'bottom';
-            const shortKey = key.length > 28 ? key.slice(0, 27) + '…' : key;
             ctx.fillText(shortKey, cx, cy - maxD - 4);
-            ctx.globalAlpha = 1;
+            ctx.restore();
           });
         }
 
-        // Directed curved edges with subtle arrowheads
+        // 2. Curved directed edges in screen space
         memSim.edges.forEach(e => {
-          const a = e.from, b = e.to;
-          const isHot = focusId && (a.id === focusId || b.id === focusId);
+          const ax = toSX(e.from.x), ay = toSY(e.from.y);
+          const bx = toSX(e.to.x), by = toSY(e.to.y);
+          const br = nodeSR(e.to);
+          const isHot = focusId && (e.from.id === focusId || e.to.id === focusId);
           const isDim = focusId && !isHot;
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
+          const isCross = mode === 'insights' && (crossEdgeSet.has(`${e.from.id}|${e.to.id}`) || crossEdgeSet.has(`${e.to.id}|${e.from.id}`) || (e.from.clusterKey !== e.to.clusterKey));
+          const dx = bx - ax, dy = by - ay;
           const dist = Math.max(1, Math.hypot(dx, dy));
-          const nx = -dy / dist;
-          const ny = dx / dist;
-          const mx = (a.x + b.x) / 2 + nx * dist * e.curve;
-          const my = (a.y + b.y) / 2 + ny * dist * e.curve;
-
-          // Trim end to target circumference
-          const tdx = b.x - mx;
-          const tdy = b.y - my;
+          const nx = -dy / dist, ny = dx / dist;
+          const mx = (ax + bx) / 2 + nx * dist * (e.curve || 0.08);
+          const my = (ay + by) / 2 + ny * dist * (e.curve || 0.08);
+          const tdx = bx - mx, tdy = by - my;
           const tLen = Math.max(1, Math.hypot(tdx, tdy));
-          const ex = b.x - (tdx / tLen) * (b.r + 3);
-          const ey = b.y - (tdy / tLen) * (b.r + 3);
+          const ex = bx - (tdx / tLen) * (br + 3);
+          const ey = by - (tdy / tLen) * (br + 3);
 
           ctx.save();
           ctx.beginPath();
-          if (e.kind === 'supersedes') ctx.setLineDash([5, 4]);
+          if (isCross) ctx.setLineDash([6, 4]);
+          else if (e.kind === 'supersedes') ctx.setLineDash([5, 4]);
           else if (e.kind === 'shared_tag') ctx.setLineDash([2, 4]);
-          ctx.moveTo(a.x, a.y);
+          ctx.moveTo(ax, ay);
           ctx.quadraticCurveTo(mx, my, ex, ey);
-          if (isHot) {
+          if (isCross) {
+            ctx.strokeStyle = '#CD2E3A';
+            ctx.lineWidth = isHot ? 2.4 : 1.7;
+            ctx.globalAlpha = isDim ? 0.14 : 0.88;
+          } else if (isHot) {
             ctx.strokeStyle = e.kind === 'supersedes' ? T.warn : (e.kind === 'evidence' ? T.ok : T.accent);
-            ctx.lineWidth = 2 / Math.max(0.6, z);
+            ctx.lineWidth = 2;
             ctx.globalAlpha = 0.95;
           } else {
             ctx.strokeStyle = e.kind === 'supersedes' ? T.warn : (e.kind === 'evidence' ? T.ok : T.edge);
-            ctx.lineWidth = (e.kind === 'shared_tag' ? 0.9 : 1.25) / Math.max(0.6, z);
-            ctx.globalAlpha = isDim ? 0.14 : (e.kind === 'shared_tag' ? 0.42 : 0.65);
+            ctx.lineWidth = e.kind === 'shared_tag' ? 0.9 : 1.2;
+            ctx.globalAlpha = isDim ? 0.10 : (mode === 'insights' ? 0.28 : (e.kind === 'shared_tag' ? 0.36 : 0.56));
           }
           ctx.stroke();
           ctx.setLineDash([]);
 
-          // Subtle arrowhead for directed edges
-          if (e.kind !== 'shared_tag') {
+          if (e.kind !== 'shared_tag' && dist > 26 && (!isDim || isHot)) {
             const ang = Math.atan2(ey - my, ex - mx);
-            const al = Math.min(7, Math.max(4.5, 5.5 / Math.sqrt(Math.max(0.5, z))));
+            const al = isHot ? 6.5 : 5;
             ctx.beginPath();
             ctx.moveTo(ex, ey);
-            ctx.lineTo(ex - Math.cos(ang - 0.48) * al, ey - Math.sin(ang - 0.48) * al);
-            ctx.lineTo(ex - Math.cos(ang + 0.48) * al, ey - Math.sin(ang + 0.48) * al);
+            ctx.lineTo(ex - Math.cos(ang - 0.46) * al, ey - Math.sin(ang - 0.46) * al);
+            ctx.lineTo(ex - Math.cos(ang + 0.46) * al, ey - Math.sin(ang + 0.46) * al);
             ctx.closePath();
             ctx.fillStyle = ctx.strokeStyle;
             ctx.fill();
@@ -4044,58 +4383,73 @@ enum EmbeddedUIScript {
           ctx.restore();
         });
 
-        // Nodes
-        const showAllLabels = nodes.length <= 45 || z >= 0.95;
-        nodes.forEach(n => {
+        // 3. Nodes in screen space (zero text drawn in this loop)
+        const nodeColor = n => {
+          if (mode === 'type') return T.typeColors[n.kind] || n.color || T.accentFill;
+          return n.color || T.accentFill;
+        };
+        const screenNodes = nodes.map(n => ({ n, sx: toSX(n.x), sy: toSY(n.y), sr: nodeSR(n) }));
+        screenNodes.forEach(({ n, sx, sy, sr }) => {
+          if (sx < -40 || sx > width + 40 || sy < -40 || sy > height + 40) return;
           const isSel = n.id === state.memSelectedId;
           const isHover = n.id === memSim.hoverId;
           const isNeigh = focusId && neigh.has(n.id);
-          const isDim = (focusId && !isNeigh) || (searchNeedle && !n.label.toLowerCase().includes(searchNeedle) && !n.ns.toLowerCase().includes(searchNeedle));
-          const hitSearch = searchNeedle && (n.label.toLowerCase().includes(searchNeedle) || n.ns.toLowerCase().includes(searchNeedle));
+          const isHub = hubIds.has(n.id);
+          const isGap = (n.deg || 0) === 0 || gapSet.has(n.label.toLowerCase()) || gapSet.has(String(n.id).toLowerCase());
+          const hitSearch = Boolean(searchNeedle && (n.label.toLowerCase().includes(searchNeedle) || n.ns.toLowerCase().includes(searchNeedle)));
+          const isDim = Boolean((focusId && !isNeigh) || (searchNeedle && !hitSearch));
 
           ctx.save();
-          ctx.globalAlpha = isDim ? 0.22 : 1;
-          ctx.translate(n.x, n.y);
+          ctx.globalAlpha = isDim ? 0.15 : 1;
+          ctx.translate(sx, sy);
+          const fill = nodeColor(n);
+
+          if (isSel || isHover || hitSearch || (mode === 'insights' && isHub)) {
+            ctx.beginPath();
+            ctx.arc(0, 0, sr + 4.5, 0, Math.PI * 2);
+            ctx.strokeStyle = isSel ? T.accent : (hitSearch ? T.warn : (isHover ? T.ink2 : '#1D56B8'));
+            ctx.lineWidth = isSel ? 2.2 : (isHub ? 2 : 1.6);
+            ctx.stroke();
+          }
 
           if (n.kind === 'evidence' || n.kind === 'evidence_chunk') {
-            const s = n.r * 1.6;
+            const s = sr * 1.55;
             ctx.beginPath();
             ctx.roundRect(-s / 2, -s / 2, s, s, 3);
             ctx.fillStyle = T.ok;
             ctx.fill();
             ctx.strokeStyle = isSel || isHover ? T.ink : T.surface;
-            ctx.lineWidth = (isSel || isHover ? 2 : 1.2) / Math.max(0.6, z);
+            ctx.lineWidth = isSel || isHover ? 2 : 1.2;
             ctx.stroke();
-          } else if (n.kind !== 'memory') {
-            // control / entity diamond
-            const s = n.r * 1.25;
+          } else if (n.kind === 'source' || n.kind === 'semantic') {
+            const s = sr * 1.25;
             ctx.beginPath();
             ctx.moveTo(0, -s); ctx.lineTo(s, 0); ctx.lineTo(0, s); ctx.lineTo(-s, 0);
             ctx.closePath();
-            ctx.fillStyle = T.elevated;
+            ctx.fillStyle = fill;
             ctx.fill();
-            ctx.strokeStyle = isSel || isHover ? T.accent : T.ink3;
-            ctx.lineWidth = 1.5 / Math.max(0.6, z);
+            ctx.strokeStyle = isSel || isHover ? T.ink : T.surface;
+            ctx.lineWidth = isSel || isHover ? 2 : 1.4;
             ctx.stroke();
           } else {
-            // Memory node styled by lifecycle state
-            if (isSel || isHover || hitSearch) {
-              ctx.beginPath();
-              ctx.arc(0, 0, n.r + 4, 0, Math.PI * 2);
-              ctx.strokeStyle = isSel ? T.accent : (hitSearch ? T.warn : T.ink2);
-              ctx.lineWidth = 2 / Math.max(0.6, z);
-              ctx.stroke();
-            }
             ctx.beginPath();
-            ctx.arc(0, 0, n.r, 0, Math.PI * 2);
-            if (n.isDream) {
+            ctx.arc(0, 0, sr, 0, Math.PI * 2);
+            if (mode === 'insights' && isGap) {
+              ctx.fillStyle = T.surface;
+              ctx.fill();
+              ctx.setLineDash([3, 2.5]);
+              ctx.strokeStyle = T.warn;
+              ctx.lineWidth = 1.8;
+              ctx.stroke();
+              ctx.setLineDash([]);
+            } else if (n.isDream) {
               ctx.fillStyle = T.surface;
               ctx.fill();
               ctx.strokeStyle = T.run;
-              ctx.lineWidth = 2.2 / Math.max(0.6, z);
+              ctx.lineWidth = 2;
               ctx.stroke();
               ctx.beginPath();
-              ctx.arc(0, 0, Math.max(2.5, n.r * 0.42), 0, Math.PI * 2);
+              ctx.arc(0, 0, Math.max(2.5, sr * 0.42), 0, Math.PI * 2);
               ctx.fillStyle = T.run;
               ctx.fill();
             } else if (n.state === 'archived') {
@@ -4103,44 +4457,134 @@ enum EmbeddedUIScript {
               ctx.fill();
               ctx.setLineDash([3, 2.5]);
               ctx.strokeStyle = T.ink3;
-              ctx.lineWidth = 1.5 / Math.max(0.6, z);
+              ctx.lineWidth = 1.5;
               ctx.stroke();
               ctx.setLineDash([]);
             } else if (n.state === 'retracted') {
               ctx.fillStyle = T.surface;
               ctx.fill();
               ctx.strokeStyle = T.err;
-              ctx.lineWidth = 1.7 / Math.max(0.6, z);
+              ctx.lineWidth = 1.7;
               ctx.stroke();
               ctx.beginPath();
-              ctx.moveTo(-n.r * 0.62, n.r * 0.62);
-              ctx.lineTo(n.r * 0.62, -n.r * 0.62);
+              ctx.moveTo(-sr * 0.6, sr * 0.6);
+              ctx.lineTo(sr * 0.6, -sr * 0.6);
               ctx.stroke();
             } else {
-              ctx.fillStyle = isSel ? T.accentFill : n.color;
+              ctx.fillStyle = isSel ? T.accentFill : fill;
               ctx.fill();
               ctx.strokeStyle = T.surface;
-              ctx.lineWidth = 1.5 / Math.max(0.6, z);
+              ctx.lineWidth = 1.4;
               ctx.stroke();
             }
           }
-
-          // Crisp label (NO white halo in dark mode!)
-          const shouldLabel = isSel || isHover || isNeigh || hitSearch || showAllLabels || n.deg >= 2 || n.r >= 11;
-          if (shouldLabel) {
-            const txt = n.label.length > 22 ? n.label.slice(0, 21) + '…' : n.label;
-            const fs = Math.max(10, Math.min(13, (isSel || isHover ? 12 : 11) / Math.sqrt(Math.max(0.55, z))));
-            ctx.font = `${isSel || isHover ? 650 : 500} ${fs.toFixed(1)}px -apple-system, BlinkMacSystemFont, system-ui, sans-serif`;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'top';
-            ctx.fillStyle = isSel || isHover ? T.ink : T.ink2;
-            ctx.fillText(txt, 0, n.r + 4);
-          }
-
           ctx.restore();
         });
 
-        ctx.restore();
+        // 4. Crisp screen-space labels with greedy spatial-grid bounding-box collision culling + hysteresis
+        // Priority: selected (always shown!) -> hovered -> direct neighbors -> search -> hubs -> remaining
+        const cellW = 72, cellH = 24;
+        const grid = new Map();
+        const padX = 5, padY = 2;
+        const collideAndInsert = (box, force) => {
+          const x0 = Math.floor(box.x / cellW);
+          const x1 = Math.floor((box.x + box.w) / cellW);
+          const y0 = Math.floor(box.y / cellH);
+          const y1 = Math.floor((box.y + box.h) / cellH);
+          if (!force) {
+            for (let gx = x0; gx <= x1; gx++) {
+              for (let gy = y0; gy <= y1; gy++) {
+                const list = grid.get(gx + ',' + gy);
+                if (!list) continue;
+                for (let k = 0; k < list.length; k++) {
+                  const o = list[k];
+                  if (box.x < o.x + o.w && box.x + box.w > o.x && box.y < o.y + o.h && box.y + box.h > o.y) {
+                    return false;
+                  }
+                }
+              }
+            }
+          }
+          for (let gx = x0; gx <= x1; gx++) {
+            for (let gy = y0; gy <= y1; gy++) {
+              const key = gx + ',' + gy;
+              let list = grid.get(key);
+              if (!list) { list = []; grid.set(key, list); }
+              list.push(box);
+            }
+          }
+          return true;
+        };
+
+        const candidates = screenNodes
+          .filter(({ sx, sy }) => sx >= -60 && sx <= width + 60 && sy >= -20 && sy <= height + 20)
+          .map(({ n, sx, sy, sr }) => {
+            const isSel = n.id === state.memSelectedId;
+            const isHover = n.id === memSim.hoverId;
+            const isNeigh = Boolean(focusId && neigh.has(n.id));
+            const isHub = hubIds.has(n.id);
+            const hitSearch = Boolean(searchNeedle && (n.label.toLowerCase().includes(searchNeedle) || n.ns.toLowerCase().includes(searchNeedle)));
+            const wasShown = memSim.lastShownLabels.has(n.id);
+            let tier = 5;
+            if (isSel) tier = 0;
+            else if (isHover) tier = 1;
+            else if (isNeigh) tier = 2;
+            else if (hitSearch) tier = 3;
+            else if (isHub || (n.deg || 0) >= 3) tier = 4;
+            const isDim = Boolean((focusId && !isNeigh) || (searchNeedle && !hitSearch));
+            const rank = (wasShown ? 2.5 : 0) + (n.deg || 0) * 1.4 + Math.log1p(n.accessCount || 0) * 0.6;
+            return { n, sx, sy, sr, isSel, isHover, isNeigh, isHub, isDim, tier, rank };
+          })
+          .sort((a, b) => (a.tier - b.tier) || (b.rank - a.rank));
+
+        const nextShown = new Set();
+        const placed = [];
+        const maxRegularLabels = width < 520 ? 18 : 54;
+        let regularDrawn = 0;
+
+        candidates.forEach(c => {
+          if (c.isDim && c.tier > 3) return;
+          if (!c.isSel && !c.isHover && c.tier >= 5 && regularDrawn >= maxRegularLabels) return;
+          const bold = c.isSel || c.isHover || (mode === 'insights' && c.isHub);
+          const font = `${bold ? 650 : 500} ${bold ? 11.5 : 11}px ${GRAPH_FONT_STACK}`;
+          const maxChars = c.isSel || c.isHover ? 34 : 22;
+          const txt = c.n.label.length > maxChars ? c.n.label.slice(0, maxChars - 1) + '…' : c.n.label;
+          const tw = measureGraphLabel(ctx, txt, font);
+          const bh = (bold ? 15 : 14) + padY * 2;
+          const bw = tw + padX * 2;
+          const bx = c.sx - bw / 2;
+          const by = c.sy + c.sr + 4;
+          const box = { x: bx - 3, y: by - 2, w: bw + 6, h: bh + 4 };
+          // Selected node label is GUARANTEED visible (never culled)
+          if (collideAndInsert(box, c.isSel)) {
+            placed.push({ c, txt, font, bx, by, bw, bh, bold });
+            nextShown.add(c.n.id);
+            if (c.tier >= 4) regularDrawn++;
+          }
+        });
+        memSim.lastShownLabels = nextShown;
+
+        // Draw labels back-to-front so selected/hovered pill always sits on top
+        for (let i = placed.length - 1; i >= 0; i--) {
+          const { c, txt, font, bx, by, bw, bh, bold } = placed[i];
+          ctx.save();
+          ctx.globalAlpha = c.isDim ? 0.25 : 1;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, bw, bh, 5);
+          ctx.fillStyle = T.labelBg;
+          ctx.fill();
+          if (c.isSel || c.isHover) {
+            ctx.strokeStyle = c.isSel ? T.accent : T.labelBorder;
+            ctx.lineWidth = c.isSel ? 1.25 : 1;
+            ctx.stroke();
+          }
+          ctx.font = font;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = bold ? T.ink : T.ink2;
+          ctx.fillText(txt, bx + bw / 2, by + bh / 2 + 0.5);
+          ctx.restore();
+        }
       }
 
       function showCanvasTip(node, sx, sy) {
@@ -4280,7 +4724,12 @@ enum EmbeddedUIScript {
                 }
               } else {
                 lastTap = { t: now, id: n.id };
-                if (n.kind === 'memory') {
+                if (state.memGraphSource === 'wiki' && n.path) {
+                  state.memSelectedId = n.id;
+                  loadWikiInspector(n.path);
+                  drawMemCanvas(); syncMemGraphControls();
+                  if (isCompact()) openSheet('Wiki Reader', byId('mem-inspector'), { borrow: true, restoreFocus: canvas, kind: 'mem-reader' });
+                } else if (n.kind === 'memory') {
                   state.memSelectedId = n.id;
                   loadMemoryDetail(n.id, n.collection);
                   drawMemCanvas();
@@ -4310,6 +4759,46 @@ enum EmbeddedUIScript {
           if (tipEl) tipEl.hidden = true;
           drawMemCanvas();
         });
+        canvas.addEventListener('keydown', e => {
+          const list = memSim.nodes;
+          if (!list.length) return;
+          if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || (e.key === 'Tab' && !e.shiftKey)) {
+            if (e.key === 'Tab' && memSim.kbIndex >= list.length - 1) return;
+            e.preventDefault();
+            memSim.kbIndex = (memSim.kbIndex + 1) % list.length;
+            const n = list[memSim.kbIndex];
+            state.memSelectedId = n.id;
+            if (state.memGraphSource === 'wiki' && n.path) loadWikiInspector(n.path);
+            else if (n.kind === 'memory') loadMemoryDetail(n.id, n.collection);
+            drawMemCanvas(); syncMemGraphControls();
+          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey)) {
+            if (e.key === 'Tab' && memSim.kbIndex <= 0) return;
+            e.preventDefault();
+            memSim.kbIndex = (memSim.kbIndex - 1 + list.length) % list.length;
+            const n = list[memSim.kbIndex];
+            state.memSelectedId = n.id;
+            if (state.memGraphSource === 'wiki' && n.path) loadWikiInspector(n.path);
+            else if (n.kind === 'memory') loadMemoryDetail(n.id, n.collection);
+            drawMemCanvas(); syncMemGraphControls();
+          } else if (e.key === 'Enter' && state.memSelectedId) {
+            e.preventDefault();
+            const n = memSim.nodeMap.get(state.memSelectedId);
+            if (!n) return;
+            if (state.memGraphSource === 'wiki' && n.path) openWikiPage(n.path);
+            else { state.memGraphFocus = state.memGraphFocus === n.id ? null : n.id; renderMemory(); }
+          } else if (e.key === 'Escape') {
+            state.memSelectedId = null;
+            state.memGraphFocus = null;
+            memSim.kbIndex = -1;
+            drawMemCanvas(); syncMemGraphControls();
+          } else if (e.key === '+' || e.key === '=') {
+            e.preventDefault(); byId('mg-in')?.click();
+          } else if (e.key === '-') {
+            e.preventDefault(); byId('mg-out')?.click();
+          } else if (e.key === '0') {
+            e.preventDefault(); fitMemGraph();
+          }
+        });
         canvas.addEventListener('wheel', e => {
           e.preventDefault();
           const pt = getXY(e);
@@ -4325,18 +4814,22 @@ enum EmbeddedUIScript {
 
       function renderMemoryGraph(opts = {}) {
         bindMemCanvasEvents();
-        const { totalAll, shownMems } = buildMemSimulationData(Boolean(opts.preservePositions));
+        const { totalAll, shownMems } = state.memGraphSource === 'wiki'
+          ? buildWikiSimulationData(Boolean(opts.preservePositions))
+          : buildMemSimulationData(Boolean(opts.preservePositions));
         syncMemGraphControls();
-        byId('mem-graph-note').textContent = `${memSim.nodes.length} nodes · ${memSim.edges.length} edges${totalAll > shownMems ? ` (of ${totalAll})` : ''} · Double-click to focus`;
+        const srcLabel = state.memGraphSource === 'wiki' ? 'Wiki' : 'Memory';
+        byId('mem-graph-note').textContent = `${srcLabel} · ${memSim.nodes.length} nodes · ${memSim.edges.length} edges${totalAll > shownMems ? ` (of ${totalAll})` : ''} · Tab/Arrows to navigate`;
         if (!opts.preservePositions) {
-          // Warm up initial layout quickly for 40 ticks so first paint looks organic immediately
+          // Warm up initial layout quickly for 42 ticks with generous spacing
           memSim.alpha = 0.9;
           const prevPaused = state.memPhysicsPaused;
           state.memPhysicsPaused = false;
-          for (let k = 0; k < 36; k++) {
+          for (let k = 0; k < 42; k++) {
             const nodes = memSim.nodes, edges = memSim.edges;
             const nLen = nodes.length;
             const alpha = memSim.alpha;
+            const repK = nLen > 120 ? 2200 : 3200;
             for (let i = 0; i < nLen; i++) {
               const a = nodes[i];
               for (let j = i + 1; j < nLen; j++) {
@@ -4344,11 +4837,11 @@ enum EmbeddedUIScript {
                 let dx = b.x - a.x, dy = b.y - a.y;
                 let ds = dx * dx + dy * dy;
                 if (ds < 1) { dx = 0.5; dy = 0.5; ds = 0.5; }
-                if (ds > 90000) continue;
+                if (ds > 176400) continue;
                 const d = Math.sqrt(ds);
-                let f = (1500 / ds) * alpha;
-                const ms = a.r + b.r + 18;
-                if (d < ms) f += (ms - d) * 0.32;
+                let f = (repK / ds) * alpha;
+                const ms = a.r + b.r + 30;
+                if (d < ms) f += (ms - d) * 0.34;
                 a.vx -= (dx / d) * f; a.vy -= (dy / d) * f;
                 b.vx += (dx / d) * f; b.vy += (dy / d) * f;
               }
@@ -4356,14 +4849,14 @@ enum EmbeddedUIScript {
             edges.forEach(e => {
               const dx = e.to.x - e.from.x, dy = e.to.y - e.from.y;
               const d = Math.max(1, Math.hypot(dx, dy));
-              const f = (d - 92) * 0.036 * alpha;
+              const f = (d - 118) * 0.032 * alpha;
               e.from.vx += (dx / d) * f; e.from.vy += (dy / d) * f;
               e.to.vx -= (dx / d) * f; e.to.vy -= (dy / d) * f;
             });
             nodes.forEach(n => {
               if (n.fx != null && n.fy != null) { n.x = n.fx; n.y = n.fy; return; }
               const cl = memSim.clusters.get(n.clusterKey);
-              if (cl) { n.vx += (cl.ax - n.x) * 0.024 * alpha; n.vy += (cl.ay - n.y) * 0.024 * alpha; }
+              if (cl) { n.vx += (cl.ax - n.x) * 0.02 * alpha; n.vy += (cl.ay - n.y) * 0.02 * alpha; }
               n.vx *= 0.8; n.vy *= 0.8;
               n.x += n.vx; n.y += n.vy;
             });
@@ -4371,7 +4864,7 @@ enum EmbeddedUIScript {
           }
           state.memPhysicsPaused = prevPaused;
           fitMemGraph();
-          wakeMemSim(0.45);
+          wakeMemSim(0.42);
         } else {
           drawMemCanvas();
           wakeMemSim(0.22);
@@ -4990,6 +5483,354 @@ enum EmbeddedUIScript {
         setTimeout(() => tok.focus(), 50);
       }
 
+      // LLM WIKI OBSERVATORY (WikiVault tree, safe Markdown + [[wikilinks]], Lint Diagnostics, Graphify badge)
+      function syncObsSidebar() {
+        const src = state.obsSidebarSrc === 'wiki' ? 'wiki' : 'memory';
+        byId('obs-source-mode')?.querySelectorAll('button[data-src]').forEach(b => {
+          b.classList.toggle('active', b.dataset.src === src);
+        });
+        const memBody = byId('mem-sidebar-body');
+        const wikiBody = byId('wiki-sidebar-body');
+        if (memBody) memBody.hidden = src !== 'memory';
+        if (wikiBody) wikiBody.hidden = src !== 'wiki';
+        const clr = byId('mem-clear-filters');
+        if (clr && src === 'wiki') clr.hidden = true;
+      }
+
+      async function loadGraphifySummary() {
+        const badge = byId('graphify-badge');
+        if (!badge) return;
+        try {
+          const g = await api('graphify/summary');
+          state.graphifySummary = g;
+          if (g && g.available) {
+            const parts = [el('span', 'Graphify (RO)')];
+            parts.push(el('span', `${fmtCompact(g.nodeCount)}n · ${fmtCompact(g.edgeCount)}e`, 'num'));
+            badge.replaceChildren(...parts);
+            badge.title = `Read-only code graph${g.builtAtCommit ? ' @ ' + g.builtAtCommit.slice(0, 7) : ''}${g.communityCount != null ? ' · ' + g.communityCount + ' communities' : ''}`;
+            badge.hidden = false;
+          } else {
+            badge.hidden = true;
+          }
+        } catch (_) {
+          badge.hidden = true;
+        }
+      }
+
+      function renderWikiTree() {
+        const host = byId('wiki-tree-list');
+        if (!host) return;
+        if (!state.wikiUnlocked) {
+          emptyBox(host, 'Wiki locked', 'Unlock this private session to browse vault pages.');
+          return;
+        }
+        const needle = (state.wikiSearch || '').trim().toLowerCase();
+        const pages = (state.wikiPages || []).filter(p => !needle || p.toLowerCase().includes(needle));
+        if (!pages.length) {
+          emptyBox(host, state.wikiPages.length ? 'No matching pages' : 'Vault empty', state.wikiPages.length ? 'Try a different filter.' : 'Click Rebuild Wiki to compile pages.');
+          return;
+        }
+        const groups = new Map([['root', []], ['overview', []], ['entities', []], ['concepts', []], ['sources', []], ['notes', []]]);
+        pages.forEach(p => {
+          const seg = p.includes('/') ? p.split('/')[0] : 'root';
+          if (!groups.has(seg)) groups.set(seg, []);
+          groups.get(seg).push(p);
+        });
+        const nodes = [];
+        groups.forEach((list, grp) => {
+          if (!list.length) return;
+          const det = el('details', null, 'wiki-group');
+          det.open = true;
+          const sum = el('summary', null, 'wiki-group-sum');
+          sum.append(el('span', grp === 'root' ? 'Vault Root' : grp), el('span', String(list.length), 'side-count'));
+          const body = el('div', null, 'mem-ns-children');
+          list.sort().forEach(p => {
+            const label = grp === 'root' ? p : p.slice(grp.length + 1);
+            const btn = el('button', null, 'side-item' + (state.wikiSelectedPath === p ? ' active' : ''));
+            btn.type = 'button';
+            btn.title = p;
+            btn.append(el('span', label.replace(/\.md$/, ''), 'mono'));
+            btn.addEventListener('click', () => openWikiPage(p));
+            body.append(btn);
+          });
+          det.append(sum, body);
+          nodes.push(det);
+        });
+        host.replaceChildren(...nodes);
+      }
+
+      async function loadWikiTree() {
+        try {
+          const data = await api('wiki/tree');
+          state.wikiEnabled = data.enabled !== false;
+          state.wikiUnlocked = data.unlocked !== false;
+          state.wikiPages = Array.isArray(data.pages) ? data.pages : [];
+          renderWikiTree();
+          return data;
+        } catch (err) {
+          if (err.status === 403) {
+            state.wikiUnlocked = false;
+            state.wikiPages = [];
+            renderWikiTree();
+          }
+          return null;
+        }
+      }
+
+      async function loadWikiGraph() {
+        try {
+          const data = await api('wiki/graph');
+          state.wikiUnlocked = data.unlocked !== false;
+          state.wikiGraph = data;
+          return data;
+        } catch (err) {
+          if (err.status === 403) {
+            state.wikiUnlocked = false;
+            state.wikiGraph = { nodes: [], edges: [], communityCount: 0, insights: null };
+          }
+          return null;
+        }
+      }
+
+      function renderWikiLintPanel() {
+        const panel = byId('wiki-lint-panel');
+        if (!panel) return;
+        if (!state.wikiLintOpen || !state.wikiLint) { panel.hidden = true; return; }
+        const r = state.wikiLint;
+        const head = el('div', null, 'wiki-lint-head');
+        const titleRow = el('div'); titleRow.style.display = 'flex'; titleRow.style.alignItems = 'center'; titleRow.style.gap = '8px';
+        titleRow.append(el('h3', 'Lint Diagnostics'), stInline(r.isHealthy ? 'healthy' : 'warn', r.isHealthy ? 'ok' : 'warn'), el('span', `${fmtNum(r.totalPages || 0)} pages`, 'muted num'));
+        const closeBtn = el('button', 'Hide', 'btn capsule sm'); closeBtn.type = 'button';
+        closeBtn.addEventListener('click', () => { state.wikiLintOpen = false; renderWikiLintPanel(); });
+        head.append(titleRow, closeBtn);
+
+        const buckets = [
+          ['Broken Links', r.brokenLinks || []],
+          ['Orphan Pages', r.orphanPages || []],
+          ['Duplicate Titles', r.duplicateTitles || []],
+          ['Missing Frontmatter', r.missingFrontmatter || []],
+          ['Stale Claims', r.staleClaims || []],
+          ['Contradictions', r.contradictions || []],
+        ];
+        const grid = el('div', null, 'wiki-lint-grid');
+        buckets.forEach(([label, issues]) => {
+          const b = el('div', null, 'wiki-lint-bucket');
+          const h = el('h4'); h.append(el('span', label), el('span', String(issues.length), 'num ' + (issues.length ? 'warn' : 'muted')));
+          b.append(h);
+          if (!issues.length) {
+            b.append(el('span', 'Clean', 'dim'));
+          } else {
+            issues.slice(0, 8).forEach(iss => {
+              const row = el('div', null, 'wiki-lint-issue');
+              const pgBtn = el('button', iss.page || 'page', 'mem-link mono'); pgBtn.type = 'button';
+              pgBtn.addEventListener('click', () => openWikiPage(iss.page));
+              row.append(pgBtn, el('span', iss.detail || ''));
+              b.append(row);
+            });
+            if (issues.length > 8) b.append(el('span', `+${issues.length - 8} more`, 'dim'));
+          }
+          grid.append(b);
+        });
+        panel.replaceChildren(head, grid);
+        panel.hidden = false;
+      }
+
+      async function loadWikiLint(openPanel = true) {
+        try {
+          const data = await api('wiki/lint');
+          state.wikiLint = data;
+          if (openPanel) state.wikiLintOpen = true;
+          renderWikiLintPanel();
+        } catch (err) {
+          if (err.status === 403) openUnlockDrawer({ reason: 'Unlock this session to lint the wiki vault.', onUnlocked: () => loadWikiLint(true) });
+          else toast(err.message || 'Lint failed', true);
+        }
+      }
+
+      async function rebuildWiki() {
+        const btn = byId('wiki-rebuild-btn');
+        if (btn) btn.disabled = true;
+        try {
+          const r = await api('wiki/rebuild', { method: 'POST' });
+          toast(`Rebuilt ${fmtNum(r.pagesWritten)} wiki pages (${fmtNum(r.humanNotesPreserved)} notes preserved)`);
+          await Promise.allSettled([loadWikiTree(), loadWikiGraph(), loadGraphifySummary()]);
+          if (state.memView === 'wiki') {
+            const next = state.wikiSelectedPath && state.wikiPages.includes(state.wikiSelectedPath) ? state.wikiSelectedPath : (state.wikiPages.find(p => p === 'index.md') || state.wikiPages[0]);
+            if (next) openWikiPage(next);
+          } else if (state.memView === 'graph' && state.memGraphSource === 'wiki') {
+            renderMemoryGraph();
+          }
+        } catch (err) {
+          if (err.status === 403) openUnlockDrawer({ reason: 'Unlock this session to rebuild the LLM Wiki vault.', onUnlocked: rebuildWiki });
+          else toast(err.message || 'Rebuild failed', true);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      }
+
+      function renderWikiInspector(pagePath, md) {
+        const insp = byId('mem-inspector');
+        if (!insp) return;
+        const { meta, body } = parseFrontmatter(md || '');
+        const title = meta.title || pagePath.split('/').pop().replace(/\.md$/, '');
+        const parts = [el('div', title, 'insp-name'), el('div', pagePath, 'wiki-page-path')];
+        const pills = el('div', null, 'mem-pills');
+        if (meta.type) pills.append(el('span', String(meta.type), 'mem-pill'));
+        if (meta.status) pills.append(stInline(String(meta.status)));
+        if (pills.childNodes.length) parts.push(pills);
+
+        const tags = Array.isArray(meta.tags) ? meta.tags : (meta.tags ? [String(meta.tags)] : []);
+        if (tags.length) {
+          const tw = el('div', null, 'mem-pills');
+          tags.forEach(t => tw.append(el('span', '#' + t, 'mem-pill')));
+          parts.push(tw);
+        }
+
+        const outLinks = extractWikilinks(body);
+        if (outLinks.length) {
+          parts.push(el('div', `Links (${outLinks.length})`, 'mem-facet-lbl'));
+          const lw = el('div', null, 'hop-list');
+          outLinks.slice(0, 18).forEach(t => {
+            const resolved = resolveWikiTarget(t);
+            const chip = el('button', t, 'hop-chip' + (resolved ? '' : ' unresolved')); chip.type = 'button';
+            chip.title = resolved ? `Open ${resolved}` : `Unresolved link: ${t}`;
+            chip.addEventListener('click', () => {
+              if (resolved) openWikiPage(resolved);
+              else toast(`Unresolved wikilink: ${t}`, true);
+            });
+            lw.append(chip);
+          });
+          parts.push(lw);
+        }
+
+        const wg = state.wikiGraph;
+        if (wg?.nodes?.length && wg?.edges?.length) {
+          const thisNode = wg.nodes.find(n => n.path === pagePath);
+          if (thisNode) {
+            const backIds = wg.edges.filter(e => e.target === thisNode.id).map(e => e.source);
+            const backs = [...new Set(backIds)].map(id => wg.nodes.find(n => n.id === id)).filter(Boolean);
+            if (backs.length) {
+              parts.push(el('div', `Backlinks (${backs.length})`, 'mem-facet-lbl'));
+              const bw = el('div', null, 'hop-list');
+              backs.slice(0, 16).forEach(bn => {
+                const chip = el('button', bn.title || bn.path, 'hop-chip'); chip.type = 'button';
+                chip.addEventListener('click', () => openWikiPage(bn.path));
+                bw.append(chip);
+              });
+              parts.push(bw);
+            }
+          }
+        }
+
+        const foot = el('div', null, 'insp-foot');
+        const graphBtn = el('button', 'Show in Graph', 'btn sm'); graphBtn.type = 'button';
+        graphBtn.addEventListener('click', () => {
+          if (sheetState?.kind === 'mem-reader') closeSheet(true);
+          state.memView = 'graph';
+          state.memGraphSource = 'wiki';
+          const n = state.wikiGraph?.nodes?.find(x => x.path === pagePath);
+          if (n) state.memSelectedId = n.id;
+          renderMemory();
+        });
+        const openBtn = el('button', 'Open Page', 'btn sm'); openBtn.type = 'button';
+        openBtn.addEventListener('click', () => {
+          if (sheetState?.kind === 'mem-reader') closeSheet(true);
+          openWikiPage(pagePath);
+        });
+        const cpBtn = el('button', 'Copy Path', 'btn sm'); cpBtn.type = 'button';
+        cpBtn.addEventListener('click', () => copyText(pagePath, 'Copied path'));
+        foot.append(openBtn, graphBtn, cpBtn);
+        parts.push(foot);
+        insp.replaceChildren(...parts);
+      }
+
+      async function loadWikiInspector(pagePath) {
+        try {
+          const d = await api('wiki/page?path=' + encodeURIComponent(pagePath));
+          renderWikiInspector(d.path || pagePath, d.markdown || '');
+        } catch (err) {
+          const insp = byId('mem-inspector');
+          if (insp) emptyBox(insp, 'Page unavailable', err.message || 'Could not load page.');
+        }
+      }
+
+      function renderWikiPageCard(pagePath, markdown) {
+        const card = byId('wiki-page-card');
+        if (!card) return;
+        const { meta, body } = parseFrontmatter(markdown || '');
+        const title = meta.title || pagePath.split('/').pop().replace(/\.md$/, '');
+        const head = el('div', null, 'wiki-page-head');
+        const left = el('div');
+        left.append(el('h2', title, 'wiki-page-title'), el('div', pagePath, 'wiki-page-path'));
+        const right = el('div'); right.style.display = 'flex'; right.style.gap = '6px'; right.style.flexWrap = 'wrap';
+        const graphBtn = el('button', 'Show in Graph', 'btn capsule sm'); graphBtn.type = 'button';
+        graphBtn.addEventListener('click', () => {
+          state.memView = 'graph';
+          state.memGraphSource = 'wiki';
+          const n = state.wikiGraph?.nodes?.find(x => x.path === pagePath);
+          if (n) state.memSelectedId = n.id;
+          renderMemory();
+        });
+        const lintBtn = el('button', 'Lint', 'btn capsule sm'); lintBtn.type = 'button';
+        lintBtn.addEventListener('click', () => loadWikiLint(true));
+        const cpBtn = el('button', 'Copy', 'btn capsule sm'); cpBtn.type = 'button';
+        cpBtn.addEventListener('click', () => copyText(markdown || '', 'Copied Markdown'));
+        right.append(graphBtn, lintBtn, cpBtn);
+        head.append(left, right);
+
+        const parts = [head];
+        const metaEntries = Object.entries(meta).filter(([k]) => k !== 'title');
+        if (metaEntries.length) {
+          const mCard = el('div', null, 'wiki-meta-card');
+          metaEntries.forEach(([k, v]) => {
+            const it = el('div', null, 'wiki-meta-item');
+            it.append(el('span', k, 'wiki-meta-k'), el('span', Array.isArray(v) ? v.join(', ') : String(v), 'wiki-meta-v'));
+            mCard.append(it);
+          });
+          parts.push(mCard);
+        }
+        parts.push(renderMarkdownSafe(body, {
+          onWikilink: (target, resolved) => {
+            if (resolved) openWikiPage(resolved);
+            else toast(`Unresolved wikilink: ${target}`, true);
+          },
+        }));
+        card.replaceChildren(...parts);
+      }
+
+      async function openWikiPage(pagePath) {
+        if (!pagePath) return;
+        state.wikiSelectedPath = pagePath;
+        state.obsSidebarSrc = 'wiki';
+        syncObsSidebar();
+        renderWikiTree();
+        if (state.memView !== 'wiki') {
+          state.memView = 'wiki';
+          byId('mem-view-mode')?.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.view === 'wiki'));
+          byId('mem-list-wrap').hidden = true;
+          byId('mem-graph-wrap').hidden = true;
+          const ww = byId('wiki-view-wrap'); if (ww) ww.hidden = false;
+          const tw = byId('mem-telemetry-wrap'); if (tw) tw.hidden = true;
+          const tlw = byId('mem-timeline-wrap'); if (tlw) tlw.hidden = true;
+          stopMemSim();
+        }
+        const card = byId('wiki-page-card');
+        if (card) emptyBox(card, 'Loading page…', pagePath);
+        try {
+          const data = await api('wiki/page?path=' + encodeURIComponent(pagePath));
+          state.wikiPageData = data;
+          renderWikiPageCard(data.path || pagePath, data.markdown || '');
+          renderWikiInspector(data.path || pagePath, data.markdown || '');
+        } catch (err) {
+          if (err.status === 403) {
+            if (card) emptyBox(card, 'Wiki locked', 'Unlock this session to read vault pages.');
+            openUnlockDrawer({ reason: 'Unlock this session to read wiki pages.', onUnlocked: () => openWikiPage(pagePath) });
+          } else if (card) {
+            emptyBox(card, 'Page not found', err.message || pagePath);
+          }
+        }
+      }
+
       async function renderMemory(opts = {}) {
         const seq = ++state.memoryRenderSeq;
         const soft = Boolean(opts.softRefresh);
@@ -5003,11 +5844,50 @@ enum EmbeddedUIScript {
         byId('mem-filter').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.state === state.memState));
         byId('mem-list-wrap').hidden = state.memView !== 'list';
         byId('mem-graph-wrap').hidden = state.memView !== 'graph';
+        const wikiWrap = byId('wiki-view-wrap');
+        if (wikiWrap) wikiWrap.hidden = state.memView !== 'wiki';
         const telWrap = byId('mem-telemetry-wrap');
         if (telWrap) telWrap.hidden = state.memView !== 'telemetry';
         const tlWrap = byId('mem-timeline-wrap');
         if (tlWrap) tlWrap.hidden = state.memView !== 'timeline';
         if (state.memView !== 'graph') stopMemSim();
+        syncObsSidebar();
+
+        if (state.memView === 'wiki') {
+          state.obsSidebarSrc = 'wiki';
+          syncObsSidebar();
+          await Promise.allSettled([loadWikiTree(), loadWikiGraph(), loadGraphifySummary()]);
+          if (seq !== state.memoryRenderSeq) return;
+          if (!state.wikiUnlocked) {
+            const card = byId('wiki-page-card');
+            if (card) emptyBox(card, 'Wiki locked', 'Unlock this private session to inspect the local LLM Wiki vault.');
+            const lockBar = byId('mem-lock-bar');
+            const ub = el('button', 'Unlock', 'btn capsule prominent sm'); ub.type = 'button'; ub.addEventListener('click', openUnlockDrawer);
+            lockBar.replaceChildren(el('span', 'Private session is locked. Unlock to view Wiki pages and lint diagnostics.'), ub);
+            lockBar.hidden = false;
+            return;
+          }
+          renderWikiLintPanel();
+          const target = (state.wikiSelectedPath && state.wikiPages.includes(state.wikiSelectedPath))
+            ? state.wikiSelectedPath
+            : (state.wikiPages.find(p => p === 'index.md') || state.wikiPages[0]);
+          if (target) await openWikiPage(target);
+          else {
+            const card = byId('wiki-page-card');
+            if (card) emptyBox(card, 'No wiki pages yet', 'Click Rebuild Wiki in the sidebar to compile your DuckLake & semantic vault.');
+          }
+          return;
+        }
+
+        if (state.memView === 'graph' && state.memGraphSource === 'wiki') {
+          await Promise.allSettled([loadWikiTree(), loadWikiGraph(), loadGraphifySummary()]);
+          if (seq !== state.memoryRenderSeq) return;
+          byId('mem-count').textContent = `${fmtNum(state.wikiGraph?.nodes?.length || 0)} wiki nodes`;
+          renderMemoryGraph({ preservePositions: soft });
+          const selNode = state.wikiGraph?.nodes?.find(n => n.id === state.memSelectedId) || state.wikiGraph?.nodes?.[0];
+          if (!soft && selNode?.path) loadWikiInspector(selNode.path);
+          return;
+        }
 
         const list = byId('mem-list');
         if (!soft && state.memView === 'list') emptyBox(list, 'Loading memory…', 'Fetching context entries.');
@@ -5148,7 +6028,38 @@ enum EmbeddedUIScript {
         state.memCol = ''; state.memNs = ''; state.memTag = ''; state.memKind = ''; state.memSearch = ''; state.memGraphFocus = null; state.memOffset = 0;
         byId('mem-search').value = ''; renderMemory();
       });
-      byId('mem-view-mode').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { state.memView = b.dataset.view; state.memGraphFocus = null; renderMemory(); }));
+      byId('mem-view-mode').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+        state.memView = b.dataset.view;
+        state.memGraphFocus = null;
+        if (b.dataset.view === 'wiki') state.obsSidebarSrc = 'wiki';
+        else if (b.dataset.view === 'list' || b.dataset.view === 'telemetry' || b.dataset.view === 'timeline') state.obsSidebarSrc = 'memory';
+        renderMemory();
+      }));
+      byId('obs-source-mode')?.querySelectorAll('button[data-src]').forEach(b => b.addEventListener('click', () => {
+        state.obsSidebarSrc = b.dataset.src;
+        syncObsSidebar();
+        if (state.obsSidebarSrc === 'wiki') { loadWikiTree(); loadGraphifySummary(); }
+      }));
+      byId('mg-source-toggle')?.querySelectorAll('button[data-gsrc]').forEach(b => b.addEventListener('click', () => {
+        state.memGraphSource = b.dataset.gsrc;
+        state.obsSidebarSrc = b.dataset.gsrc === 'wiki' ? 'wiki' : 'memory';
+        state.memGraphFocus = null;
+        state.memSelectedId = null;
+        memSim.lastShownLabels.clear();
+        memSim.labelWidthCache.clear();
+        renderMemory();
+      }));
+      byId('mg-mode-toggle')?.querySelectorAll('button[data-gmode]').forEach(b => b.addEventListener('click', () => {
+        state.memGraphMode = b.dataset.gmode;
+        syncMemGraphControls();
+        drawMemCanvas();
+      }));
+      byId('wiki-search')?.addEventListener('input', e => { state.wikiSearch = e.target.value; renderWikiTree(); });
+      byId('wiki-lint-btn')?.addEventListener('click', () => {
+        if (state.memView !== 'wiki') { state.memView = 'wiki'; renderMemory().then(() => loadWikiLint(true)); }
+        else loadWikiLint(true);
+      });
+      byId('wiki-rebuild-btn')?.addEventListener('click', rebuildWiki);
       byId('mem-filter').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { state.memState = b.dataset.state; state.memOffset = 0; renderMemory(); }));
       byId('mem-new-btn').addEventListener('click', openMemoryCreateDrawer);
       byId('mem-prev').addEventListener('click', () => { state.memOffset = Math.max(0, state.memOffset - state.memLimit); renderMemory(); });
@@ -5217,6 +6128,7 @@ enum EmbeddedUIScript {
       const SET_SECTIONS = [
         ['tenants', 'Tenants'],
         ['access', 'Access & MCP'],
+        ['connectors', 'Connectors'],
         ['secrets', 'Secrets'],
         ['vars', 'Variables'],
         ['xcom', 'XCom'],
@@ -5559,6 +6471,126 @@ enum EmbeddedUIScript {
           });
           body.classList.add('card-mode');
           body.replaceChildren(grid);
+        } else if (state.setSec === 'connectors') {
+          byId('set-heading').textContent = 'Connectors (Read-Only)';
+          const renderConnList = () => {
+            if (!state.connectors.length) {
+              emptyBox(body, 'No connectors configured', 'Add [connectors.<id>] entries in arisoo.toml (e.g. openbot) to inspect agents and routines.');
+              return;
+            }
+            const grid = el('div', null, 'conn-grid');
+            state.connectors.forEach(c => {
+              const card = el('div', null, 'conn-card');
+              const head = el('div', null, 'conn-head');
+              const titleGrp = el('div'); titleGrp.style.display = 'flex'; titleGrp.style.alignItems = 'center'; titleGrp.style.gap = '8px';
+              titleGrp.append(el('span', c.displayName || c.id, 'kv-card-title'), stInline(c.available ? 'available' : 'unavailable', c.available ? 'ok' : 'warn'));
+              const isAllowlisted = !c.readOnly && c.allowMutations && (c.allowedAgentIDs || []).length > 0;
+              const policy = el('span', isAllowlisted ? 'Admin allowlisted' : 'Read-only', 'conn-policy' + (isAllowlisted ? ' admin' : ''));
+              head.append(titleGrp, policy);
+              card.append(head);
+
+              const kv = el('div', null, 'kv-rows');
+              const rows = [
+                ['ID', c.id],
+                ['Kind', c.kind || '-'],
+                ['Mode', c.mode || '-'],
+                ['Checked', c.checkedAt ? relTime(c.checkedAt) : '-'],
+              ];
+              if (c.allowedAgentIDs?.length) rows.push(['Allowed agents', c.allowedAgentIDs.join(', ')]);
+              rows.forEach(([k, v]) => {
+                const r = el('div', null, 'kv-row');
+                r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono'));
+                kv.append(r);
+              });
+              card.append(kv);
+              if (c.detail) card.append(el('div', c.detail, 'muted'));
+
+              const btnRow = el('div', null, 'toolbar');
+              const exp = state.connExpanded.get(c.id) || '';
+              const agBtn = el('button', exp === 'agents' ? 'Hide Agents' : 'Agents', 'btn capsule sm' + (exp === 'agents' ? ' prominent' : '')); agBtn.type = 'button';
+              agBtn.addEventListener('click', async () => {
+                if (state.connExpanded.get(c.id) === 'agents') { state.connExpanded.delete(c.id); renderConnList(); return; }
+                state.connExpanded.set(c.id, 'agents');
+                renderConnList();
+                try {
+                  const res = await api('connectors/' + encodeURIComponent(c.id) + '/agents');
+                  state.connAgents.set(c.id, res.agents || []);
+                  renderConnList();
+                } catch (err) {
+                  toast(err.message || 'Failed to load agents', true);
+                }
+              });
+              const rtBtn = el('button', exp === 'routines' ? 'Hide Routines' : 'Routines', 'btn capsule sm' + (exp === 'routines' ? ' prominent' : '')); rtBtn.type = 'button';
+              rtBtn.addEventListener('click', async () => {
+                if (state.connExpanded.get(c.id) === 'routines') { state.connExpanded.delete(c.id); renderConnList(); return; }
+                state.connExpanded.set(c.id, 'routines');
+                renderConnList();
+                try {
+                  const res = await api('connectors/' + encodeURIComponent(c.id) + '/routines');
+                  state.connRoutines.set(c.id, res.routines || []);
+                  renderConnList();
+                } catch (err) {
+                  toast(err.message || 'Failed to load routines', true);
+                }
+              });
+              btnRow.append(agBtn, rtBtn);
+              card.append(btnRow);
+
+              if (exp === 'agents') {
+                const box = el('div', null, 'conn-expand');
+                const list = state.connAgents.get(c.id);
+                if (!list) box.append(el('span', 'Loading agents…', 'dim'));
+                else if (!list.length) box.append(el('span', 'No agents reported.', 'dim'));
+                else list.forEach(a => {
+                  const it = el('div', null, 'conn-item');
+                  const ih = el('div', null, 'conn-item-head');
+                  ih.append(el('span', a.name || a.id), el('span', a.model || a.provider || a.source || '', 'dim mono'));
+                  it.append(ih, el('div', `id: ${a.id}${a.updatedAt ? ' · ' + relTime(a.updatedAt) : ''}`, 'conn-item-meta'));
+                  if (a.description || a.title) it.append(el('div', a.title || a.description, 'muted'));
+                  box.append(it);
+                });
+                card.append(box);
+              } else if (exp === 'routines') {
+                const box = el('div', null, 'conn-expand');
+                const list = state.connRoutines.get(c.id);
+                if (!list) box.append(el('span', 'Loading routines…', 'dim'));
+                else if (!list.length) box.append(el('span', 'No routines reported.', 'dim'));
+                else list.forEach(rt => {
+                  const it = el('div', null, 'conn-item');
+                  const ih = el('div', null, 'conn-item-head');
+                  ih.append(el('span', rt.name || rt.id), stInline(rt.active ? 'active' : 'paused', rt.active ? 'ok' : ''));
+                  const meta = [`agent: ${rt.agentID || '-'}`];
+                  if (rt.timezone) meta.push(rt.timezone);
+                  if (rt.triggers?.length) meta.push(`${rt.triggers.length} trigger${rt.triggers.length === 1 ? '' : 's'}`);
+                  if (rt.webhooks?.length) meta.push(`${rt.webhooks.length} webhook${rt.webhooks.length === 1 ? '' : 's'}`);
+                  it.append(ih, el('div', meta.join(' · '), 'conn-item-meta'));
+                  if (rt.instruction) it.append(el('div', rt.instruction, 'conn-item-body'));
+                  box.append(it);
+                });
+                card.append(box);
+              }
+              grid.append(card);
+            });
+            body.classList.add('card-mode');
+            body.replaceChildren(grid);
+          };
+          try {
+            const res = await api('connectors');
+            if (seq !== state.opsRenderSeq) return;
+            state.connectors = Array.isArray(res) ? res : (res.connectors || []);
+            renderConnList();
+          } catch (e) {
+            if (seq !== state.opsRenderSeq) return;
+            if (e.status === 403) {
+              const box = el('div', null, 'empty-state');
+              const ub = el('button', 'Unlock Session', 'btn capsule prominent sm'); ub.type = 'button';
+              ub.addEventListener('click', () => openUnlockDrawer({ reason: 'Unlock this session to inspect configured connectors.', onUnlocked: renderSettings }));
+              box.append(el('h3', 'Connectors locked'), el('p', 'Private access is required to inspect external agent connectors.'), ub);
+              body.replaceChildren(box);
+            } else {
+              emptyBox(body, 'Connectors unavailable', e.message || 'Error');
+            }
+          }
         } else if (state.setSec === 'secrets') {
           byId('set-heading').textContent = 'Secrets (Keychain)';
           const add = el('button', '+ Add Secret', 'btn capsule prominent sm'); add.type = 'button'; add.addEventListener('click', () => openSecretDrawer('', '', false));

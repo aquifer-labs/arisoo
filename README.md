@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arisoo-hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/arisoo-hero-light.svg">
-    <img alt="Arisoo (아리수) v0.4.3 — native Swift 6.4 lakehouse engine for Apple Silicon" src="docs/assets/arisoo-hero-light.svg" width="100%">
+    <img alt="Arisoo (아리수) v0.4.4 — native Swift 6.4 lakehouse engine for Apple Silicon" src="docs/assets/arisoo-hero-light.svg" width="100%">
   </picture>
 </p>
 
@@ -10,7 +10,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arisoo-badges-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/arisoo-badges.svg">
-    <img alt="v0.4.3, Swift 6.4, DuckDB 2.0, DuckLake 1.1, Zero 3rd-Party Deps, macOS 15+, MCP, MIT" src="docs/assets/arisoo-badges.svg">
+    <img alt="v0.4.4, Swift 6.4, DuckDB 2.0, Apache Ossie 0.3.0.dev0, Zero 3rd-Party Deps, macOS 15+, MCP, MIT" src="docs/assets/arisoo-badges.svg">
   </picture>
 </p>
 
@@ -27,7 +27,7 @@ Arisoo replaces the multi-container stack of **Airflow / Dagster** + **dbt / SQL
 - **Apple Silicon craft:** Engineered in native `Swift 6.4` strict concurrency with `Security.framework` Keychain storage, `launchd` orchestration, and an adaptive Liquid Glass PWA.
 - **Distinct lineage:** Arisoo is unrelated to *Arisu* projects (such as `Perlmint/ARISU`).
 
-Standalone marks live at [`docs/assets/arisoo-icon.png`](docs/assets/arisoo-icon.png) and [`docs/assets/arisoo-logo.svg`](docs/assets/arisoo-logo.svg).
+Standalone marks and lockups live at [`docs/assets/arisoo-icon.png`](docs/assets/arisoo-icon.png), [`docs/assets/arisoo-logo.svg`](docs/assets/arisoo-logo.svg), [`docs/assets/arisoo-lockup-light.svg`](docs/assets/arisoo-lockup-light.svg), and [`docs/assets/arisoo-lockup-dark.svg`](docs/assets/arisoo-lockup-dark.svg).
 
 ---
 
@@ -37,7 +37,7 @@ Standalone marks live at [`docs/assets/arisoo-icon.png`](docs/assets/arisoo-icon
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arisoo-architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/arisoo-architecture.svg">
-    <img alt="Arisoo v0.4.3 single-binary lakehouse architecture" src="docs/assets/arisoo-architecture.svg" width="100%">
+    <img alt="Arisoo v0.4.4 single-binary lakehouse architecture" src="docs/assets/arisoo-architecture.svg" width="100%">
   </picture>
 </p>
 
@@ -45,14 +45,16 @@ Every subsystem ships inside one signed binary: zero-copy `~Copyable` DuckDB C A
 
 ---
 
-## What's New in v0.4.3
+## What's New in v0.4.4
 
-- **Interactive Memory Observatory:** Retina Canvas2D force-directed physics graph with real-time Server-Sent Events (`/api/memory/stream`), indexed facet telemetry (`/api/memory/telemetry`), Artesian token-savings tracking, Markdown reader, inline create/revise/archive/restore, and clickable `evidence_ref` links.
-- **Statement-at-Cursor SQL Workbench:** Multi-tab `ArisooSQL` editor (`Cmd+Enter`, `Cmd+Shift+F`, `Cmd+/`, dynamic schema/column autocomplete) that executes the statement at the cursor alongside a flat hairline `Explain Tree`, cardinality-scaled `Cost Flow` graph, `Format Diff`, and tabular results.
-- **Full-Page Pipeline Detail & Live Searchable Logs:** Dedicated job detail view (`/api/jobs/detail`) with `p50`/`p95` durations, success rate, last error, linked asset freshness/SLAs, and streaming searchable run logs (`LiveRunLogs`).
-- **Unified RBAC `arisoo mcp`:** Declarative `[mcp.profiles.<name>]` access profiles with Keychain-first secret resolution, `SQLScopeGuard`, `SQLReadOnlyGuard`/`SQLWriteGuard`, fail-closed CLI override validation, and append-only audit JSONL.
-- **Multi-Harness Plugin (`plugin/`):** One installable bundle managed via `arisoo plugin` supporting Antigravity (`agy`), Claude Code (`claude`), Codex (`codex`), Pi (`pi`), and OpenBot (`openbot`).
-- **Swift-Native Engine & Adaptive PWA:** Zero-copy warm DuckDB pool, pluggable storage/memory backends, QoS isolation, free-RAM guards, and a refreshed mobile/desktop PWA built on the new Korean mineral icon system.
+- **Readable Knowledge & Memory Graph:** Fixed zoomed Canvas2D text blow-up by applying `devicePixelRatio` once and projecting all node labels in crisp CSS screen pixels (`11px` / `11.5px`, multilingual EN/RU/KO font stack, subtle pill backing) with greedy spatial-grid bounding-box collision culling (`selected → hovered → direct neighbors → hubs → remaining`), gentle hysteresis, automatic energy-settled sleep, keyboard navigation, and **`Type | Community | Insights`** modes across both **`Memory`** and **`Wiki`**.
+- **3-Pane LLM Wiki & Memory Observatory (`WikiVault`):** Obsidian-compatible local Markdown vault (`overview`, `entities`, `concepts`, `sources`, `notes`, `index.md`, `log.md`, `schema.md`, `purpose.md`) with a safe Markdown reader, clickable **`[[wikilinks]]`** (plus amber unresolved-link hints), YAML frontmatter pills, **`Lint Diagnostics`** (`brokenLinks`, `orphanPages`, `duplicateTitles`, `missingFrontmatter`, `staleClaims`, `contradictions`), `Rebuild Wiki`, and a quiet read-only **`Graphify`** code-graph summary badge.
+- **Apache Ossie `0.3.0.dev0` & Governed Ingest:** Tighter semantic catalog integration paired with governed document/event ingestion (`arisoo_ingest_document`, `arisoo_ingest_event`, `arisoo_ingest_approve`) and strict `.author` vs `.admin` RBAC ceiling separation.
+- **Native `ArisooConnectors` (`OpenBotConnector`):** Read-only-by-default connector module surfacing agent rosters and routines via CLI, admin-gated MCP tools, and the new **Settings → Connectors** tab in the Web UI (`GET /api/connectors`, `/agents`, `/routines`), with explicit mutation policy badges (`Read-only` vs `Admin allowlisted`).
+- **Arisoo (`아리수`) v3 Brand Identity:** New Han River S-estuary negative-space mark in Baekja Porcelain, Royal Cobalt, and crimson seal, with outlined vector Hangul `아리수` lockups embedded across the README, PWA icons (`arisoo-shell-v4`), favicon, desktop rail, and mobile topbar.
+- **Hardened Fail-Closed Security:** Default bearer auth on HTTP MCP transports, `getpeername` loopback verification and proxy-header checks in `ArisooWebServer`, private-access gating for `/api/secrets`, `/api/connectors/*`, `/api/wiki/rebuild`, and private `/api/memory/*`, and origin-pinned `--apply` in Metabase glossary sync.
+
+*Built atop `v0.4.3`: statement-at-cursor SQL Workbench, full-page Pipeline Detail & live searchable logs, unified `[mcp.profiles.<name>]` RBAC, and the multi-harness `plugin/` bundle.*
 
 ---
 
@@ -93,7 +95,9 @@ arisoo mcp --stdio --profile readonly # unified RBAC MCP server for AI agents
 | `arisoo sql <plan\|apply\|audit\|freshness\|lineage\|query>` | Manage SQL models, seeds, incremental watermarks, and audits |
 | `arisoo mcp [--stdio \| --http 127.0.0.1:8781] [--profile name]` | Token-budgeted native Swift MCP server with `[mcp.profiles.<name>]` RBAC |
 | `arisoo plugin <install\|status\|uninstall>` | Manage the unified plugin across `agy`, `claude`, `codex`, `pi`, and `openbot` |
-| `arisoo ui [--bind 127.0.0.1:8780]` | Adaptive Liquid Glass PWA (Home, Assets, Workbench, Pipelines, Memory, Settings) |
+| `arisoo wiki <rebuild\|lint\|search\|read>` | Compile, lint, search, and read the Obsidian-compatible local LLM Wiki vault |
+| `arisoo connectors <list\|agents\|routines>` | Inspect read-only-by-default external agent connectors (e.g. `openbot`) |
+| `arisoo ui [--bind 127.0.0.1:8780]` | Adaptive Liquid Glass PWA (Home, Assets, Workbench, Pipelines, Memory & Wiki, Settings) |
 | `arisoo daemon [--config path]` | Combined scheduler + Web UI + optional HTTP MCP under `launchd` |
 | `arisoo backup [--verify-hashes] [--dest dir] [--volume-uuid uuid]` | Verified DuckLake backup comparing pinned-snapshot row hashes |
 | `arisoo maintenance [--delete-threshold 0.25] [--expire-days 2]` | Apply `[[retention]]`, flush, compact, expire snapshots, and clean orphan Parquet files |

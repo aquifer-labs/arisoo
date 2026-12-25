@@ -69,12 +69,21 @@ struct ArisooCLI {
         }
         await engine.close()
         print("Stored \(document.chunks.count) evidence chunks.")
+      case "connectors":
+        try await ConnectorsCommand.run(args: rest)
+      case "wiki":
+        try await WikiCommand.run(args: rest)
       case "semantic":
         guard rest.first == "sync-metabase", let url = flag("--url", in: rest) else {
-          throw ArisooError.invalidConfig("Usage: arisoo semantic sync-metabase --url <url>")
+          throw ArisooError.invalidConfig("Usage: arisoo semantic sync-metabase --url <url> [--apply] [--config path]")
         }
-        let diff = try await MetabaseGlossary.diff(config: loadConfig(from: rest), baseURL: url)
-        print(try diff.jsonString(prettyPrinted: true))
+        let apply = hasFlag("--apply", in: rest)
+        let report = try await MetabaseGlossary.sync(
+          config: loadConfig(from: rest),
+          baseURL: url,
+          apply: apply
+        )
+        print(try report.jsonString(prettyPrinted: true))
       case "oura":
         guard rest.first == "auth", let tenant = flag("--tenant", in: rest),
           let port = UInt16(flag("--port", in: rest) ?? "8765")
@@ -114,7 +123,9 @@ struct ArisooCLI {
         arisoo daemon [--config path]
         arisoo maintenance [--delete-threshold 0.25] [--expire-days 2] [--config path]
         arisoo doc-extract <file> --tenant <tenant> --domain <domain> [--id id] [--config path]
-        arisoo semantic sync-metabase --url <url> [--config path]
+        arisoo semantic sync-metabase --url <url> [--apply] [--config path]
+        arisoo connectors <list|status|agents|routines> [--connector id] [--agent id] [--json] [--config path]
+        arisoo wiki <build|lint|search> [--tenant id] [--query q] [--limit n] [--json] [--config path]
         arisoo oura auth --tenant <tenant> [--host 127.0.0.1|localhost] [--port 8765] [--path /oura-callback] [--config path]
         arisoo backup [--dest dir] [--pg-container name | --pg-dsn dsn] [--volume-uuid uuid] [--config path]
         arisoo tenant <list|verify|init|bootstrap> [--config path]

@@ -88,6 +88,42 @@ public enum SQLScopeGuard {
     try validateAnalysis(analysis, profile: profile, defaultCatalog: defaultCatalog)
   }
 
+  /// Governed metadata/evidence/domain tables that non-admin profiles may never mutate via direct SQL.
+  public static let governedTables: Set<String> = [
+    "ingest__records",
+    "ingest__audit",
+    "ingest__outbox",
+    "docs__evidence",
+    "docs__chunks",
+    "docs__heads",
+    "rag_index_state",
+    "rag_outbox",
+    "pet__treatments",
+    "pet__schedules",
+    "med__lab_results",
+    "profile__facts",
+  ]
+
+  /// Rejects direct SQL DML/DDL targeting governed tables for non-admin callers.
+  public static func validateGovernedTablesWrite(
+    _ sql: String,
+    callerMode: MCPAccessMode,
+    profileName: String? = nil
+  ) throws {
+    guard callerMode != .admin else { return }
+    let tokens = try tokenize(sql)
+    let analysis = analyze(tokens)
+    for relation in analysis.relations {
+      let lowerTable = relation.table.lowercased()
+      if governedTables.contains(lowerTable) {
+        let who = profileName.map { "MCP profile '\($0)'" } ?? "mode '\(callerMode.rawValue)'"
+        throw ArisooError.securityViolation(
+          "Direct write to governed table '\(relation.displayName)' is forbidden for \(who); use governed ingest/approval tools."
+        )
+      }
+    }
+  }
+
   /// Validates a governed write SQL statement against an access profile's mode and scope rules.
   public static func validateWriteSQL(
     _ sql: String,
@@ -105,6 +141,8 @@ public enum SQLScopeGuard {
         "Statement '\(verb)' requires author or admin mode (profile '\(profile.name)' is \(profile.mode.rawValue))."
       )
     }
+    // Enforce governed-table protection even when a non-admin profile has no scope restrictions.
+    try validateGovernedTablesWrite(sql, callerMode: profile.mode, profileName: profile.name)
     guard profile.hasScopeRestrictions else { return }
     let tokens = try tokenize(sql)
     // Check CREATE [OR REPLACE] SCHEMA [IF NOT EXISTS] [catalog.]schema explicitly.
@@ -368,10 +406,30 @@ public enum SQLScopeGuard {
           continue
         }
 
+        if (w == "table" || w == "view" || w == "column"),
+          index >= 2,
+          tokenIsWord(tokens[index - 2], "comment"),
+          tokenIsWord(tokens[index - 1], "on")
+        {
+          let (rawParts, next) = readRelationName(tokens, startingAt: index + 1)
+          let relationParts: [String]
+          if w == "column" {
+            // Strip trailing column component: [catalog.][schema.]table.column -> [catalog.][schema.]table
+            relationParts = rawParts.count >= 2 ? Array(rawParts.dropLast()) : []
+          } else {
+            relationParts = rawParts
+          }
+          recordRelation(relationParts, into: &analysis)
+          index = next
+          continue
+        }
+
         if w == "table" || w == "view", index > 0,
           tokenIsWord(tokens[index - 1], "create")
             || tokenIsWord(tokens[index - 1], "replace")
             || tokenIsWord(tokens[index - 1], "alter")
+            || tokenIsWord(tokens[index - 1], "drop")
+            || tokenIsWord(tokens[index - 1], "truncate")
             || tokenIsWord(tokens[index - 1], "describe")
             || tokenIsWord(tokens[index - 1], "desc")
             || tokenIsWord(tokens[index - 1], "summarize")
@@ -382,8 +440,19 @@ public enum SQLScopeGuard {
             isWord(at: tokens, targetIdx + 2, "exists")
           {
             targetIdx += 3
+          } else if isWord(at: tokens, targetIdx, "if"),
+            isWord(at: tokens, targetIdx + 1, "exists")
+          {
+            targetIdx += 2
           }
           let (parts, next) = readRelationName(tokens, startingAt: targetIdx)
+          recordRelation(parts, into: &analysis)
+          index = next
+          continue
+        }
+
+        if w == "truncate", index + 1 < tokens.count, !tokenIsWord(tokens[index + 1], "table") {
+          let (parts, next) = readRelationName(tokens, startingAt: index + 1)
           recordRelation(parts, into: &analysis)
           index = next
           continue

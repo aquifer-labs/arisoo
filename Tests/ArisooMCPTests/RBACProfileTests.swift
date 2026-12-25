@@ -103,6 +103,60 @@ private func toolNames(from listResponse: JSONValue) -> Set<String> {
   return Set(tools.compactMap { $0.objectValue?["name"]?.stringValue })
 }
 
+private final class ApproveCaptureBackend: ArisooMCPBackend, @unchecked Sendable {
+  let tenant: TenantScope = .shared
+  let executor: any QueryExecutor = RBACStubExecutor()
+  var capturedArgs: [String: JSONValue] = [:]
+  var capturedApprover: String?
+  var capturedProposer: String?
+  var capturedProfileMode: MCPAccessMode?
+  var capturedDocProposer: String?
+  var capturedEventProposer: String?
+  var capturedUpsertProposer: String?
+
+  func catalog(schema: String?, search: String?, includeColumns: Bool, includeFreshness: Bool) async throws -> String { "" }
+  func freshness(onlyStale: Bool, domain: String?) async throws -> [FreshnessStatus] { [] }
+  func lineage(model: String, direction: String) async throws -> JSONValue { .object([:]) }
+  func runs(job: String?, status: String?, limit: Int) async throws -> [JobRunRecord] { [] }
+  func sources() async throws -> [FederationSource] { [] }
+  func proposeModel(name: String, sql: String, kind: String, doc: String?) async throws -> JSONValue { .object([:]) }
+  func applyModel(name: String, sql: String, kind: String, doc: String?) async throws -> JSONValue { .object([:]) }
+  func triggerJob(jobID: String) async throws -> JobRunRecord {
+    JobRunRecord(runID: "r", jobID: jobID, pool: .fast, trigger: "mcp", status: .succeeded, startedAt: .now)
+  }
+  func ingestDocument(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue {
+    capturedArgs = arguments
+    capturedDocProposer = proposer
+    return .object(["proposer": proposer.map(JSONValue.string) ?? .null])
+  }
+  func ingestEvent(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue {
+    capturedArgs = arguments
+    capturedEventProposer = proposer
+    return .object(["proposer": proposer.map(JSONValue.string) ?? .null])
+  }
+  func semantic(
+    _ operation: SemanticOperation,
+    arguments: [String: JSONValue],
+    proposer: String?
+  ) async throws -> JSONValue {
+    capturedArgs = arguments
+    if operation == .ingest {
+      capturedUpsertProposer = proposer
+    }
+    return .object(["proposer": proposer.map(JSONValue.string) ?? .null])
+  }
+  func ingestApprove(
+    arguments: [String: JSONValue],
+    authenticatedApprover: String,
+    profile: MCPAccessProfile
+  ) async throws -> JSONValue {
+    capturedArgs = arguments
+    capturedApprover = authenticatedApprover
+    capturedProfileMode = profile.mode
+    return .object(["approved_by": .string(authenticatedApprover)])
+  }
+}
+
 @Suite
 struct RBACProfileTests {
   private let sampleCatalog = """
@@ -432,5 +486,364 @@ struct RBACProfileTests {
         validatedVerb: "INSERT INTO"
       )
     }
+  }
+
+  @Test func authorCannotAccessAdminOnlyConnectorOrApprovalTools() async throws {
+    let authorProfile = MCPAccessProfile(
+      name: "author-full",
+      mode: .author,
+      tenant: "shared",
+      allowedTools: ["full"] // Mode .author MUST clamp out all admin-only tools!
+    )
+    let adminProfile = MCPAccessProfile(
+      name: "admin-full",
+      mode: .admin,
+      tenant: "shared",
+      allowedTools: ["full"]
+    )
+    let backend = RBACStubBackend(tenant: .shared, catalogOutput: sampleCatalog)
+    let authorServer = ArisooMCPServer(backend: backend, profile: authorProfile)
+    let adminServer = ArisooMCPServer(backend: backend, profile: adminProfile)
+
+    let authorTools = toolNames(from: try await sendRPC(authorServer, method: "tools/list"))
+    #expect(authorTools.contains("arisoo_ingest_document"))
+    #expect(authorTools.contains("arisoo_ingest_event"))
+    #expect(authorTools.contains("arisoo_wiki_search"))
+    #expect(authorTools.contains("arisoo_wiki_read"))
+    #expect(authorTools.contains("arisoo_wiki_lint"))
+    #expect(authorTools.contains("arisoo_graphify_context"))
+    #expect(!authorTools.contains("arisoo_connector_list"))
+    #expect(!authorTools.contains("arisoo_connector_inspect"))
+    #expect(!authorTools.contains("arisoo_connector_routine_update"))
+    #expect(!authorTools.contains("arisoo_ingest_approve"))
+
+    let adminTools = toolNames(from: try await sendRPC(adminServer, method: "tools/list"))
+    #expect(adminTools.contains("arisoo_connector_list"))
+    #expect(adminTools.contains("arisoo_connector_inspect"))
+    #expect(adminTools.contains("arisoo_connector_routine_update"))
+    #expect(adminTools.contains("arisoo_ingest_approve"))
+
+    for denied in [
+      ("arisoo_connector_list", [String: JSONValue]()),
+      ("arisoo_connector_inspect", ["connector_id": .string("openbot")]),
+      ("arisoo_connector_routine_update", [
+        "connector_id": .string("openbot"),
+        "agent_id": .string("bot-1"),
+        "routine_id": .string("r-1"),
+        "update": .object(["active": .bool(false)]),
+      ]),
+      ("arisoo_ingest_approve", [
+        "proposal_id": .string("p-1"),
+        "digest": .string("sha256:abc"),
+        "domain": .string("med"),
+        "key": .string("k1"),
+        "value": .object([:]),
+        "approver": .string("admin-1"),
+      ]),
+    ] {
+      let reply = try await sendRPC(
+        authorServer,
+        method: "tools/call",
+        params: ["name": .string(denied.0), "arguments": .object(denied.1)]
+      )
+      #expect(reply.objectValue?["error"]?.objectValue?["code"]?.intValue == -32003)
+    }
+
+    // Author CANNOT self-verify ingest_document / ingest_event / ingest_upsert.
+    let verifiedCalls: [(String, [String: JSONValue])] = [
+      ("arisoo_ingest_document", ["path": .string("10. Medcard/a.pdf"), "domain": .string("med"), "phase": .string("verified")]),
+      ("arisoo_ingest_event", ["event_type": .string("pet.medication_administration"), "domain": .string("pet"), "payload": .object([:]), "phase": .string("verified")]),
+      ("arisoo_ingest_upsert", ["domain": .string("health"), "key": .string("k"), "value": .object([:]), "phase": .string("verified")]),
+    ]
+    for verifiedCall in verifiedCalls {
+      let reply = try await sendRPC(
+        authorServer,
+        method: "tools/call",
+        params: ["name": .string(verifiedCall.0), "arguments": .object(verifiedCall.1)]
+      )
+      #expect(reply.objectValue?["result"]?.objectValue?["isError"]?.boolValue == true)
+    }
+
+    // Unknown phases MUST be rejected on ingest_document and ingest_event.
+    for unknownPhaseCall in [
+      ("arisoo_ingest_document", ["path": JSONValue.string("10. Medcard/a.pdf"), "domain": .string("med"), "phase": .string("approved")]),
+      ("arisoo_ingest_event", ["event_type": .string("pet.medication_administration"), "domain": .string("pet"), "payload": .object([:]), "phase": .string("auto")]),
+    ] {
+      let reply = try await sendRPC(
+        authorServer,
+        method: "tools/call",
+        params: ["name": .string(unknownPhaseCall.0), "arguments": .object(unknownPhaseCall.1)]
+      )
+      #expect(reply.objectValue?["result"]?.objectValue?["isError"]?.boolValue == true)
+    }
+  }
+
+  @Test func governedTablesBlockedForNonAdminWriteSQLAndApplyModel() async throws {
+    let unrestrictedAuthor = MCPAccessProfile(
+      name: "author-wide",
+      mode: .author,
+      tenant: "shared",
+      allowedTools: ["full"]
+    )
+    let rwProfile = MCPAccessProfile(
+      name: "rw-wide",
+      mode: .readwrite,
+      tenant: "shared",
+      allowedTools: ["full"]
+    )
+    let backend = RBACStubBackend(tenant: .shared, catalogOutput: sampleCatalog)
+    let authorServer = ArisooMCPServer(backend: backend, allowSharedWrite: true, profile: unrestrictedAuthor)
+    let rwServer = ArisooMCPServer(backend: backend, allowSharedWrite: true, profile: rwProfile)
+    let noProfileAuthor = ArisooMCPServer(backend: backend, mode: .author, allowSharedWrite: true)
+
+    let governed = [
+      "ingest__records", "ingest__audit", "ingest__outbox",
+      "docs__evidence", "docs__chunks", "docs__heads",
+      "rag_index_state", "rag_outbox",
+      "pet__treatments", "pet__schedules", "med__lab_results", "profile__facts",
+    ]
+    for tbl in governed {
+      for sql in [
+        "INSERT INTO lake.raw.\(tbl) VALUES (1)",
+        "UPDATE lake.ops.\(tbl) SET x = 1",
+        "DELETE FROM lake.raw.\(tbl) WHERE id = 1",
+        "DROP TABLE lake.raw.\(tbl)",
+        "TRUNCATE TABLE lake.raw.\(tbl)",
+        "COMMENT ON TABLE lake.raw.\(tbl) IS 'tamper'",
+        "COMMENT ON VIEW lake.raw.\(tbl) IS 'tamper'",
+        "COMMENT ON COLUMN lake.raw.\(tbl).id IS 'tamper'",
+        "COMMENT ON COLUMN raw.\(tbl).id IS 'tamper'",
+      ] {
+        #expect(throws: ArisooError.self) {
+          try SQLScopeGuard.validateGovernedTablesWrite(sql, callerMode: .author)
+        }
+        #expect(throws: ArisooError.self) {
+          try SQLScopeGuard.validateGovernedTablesWrite(sql, callerMode: .readwrite)
+        }
+      }
+      for server in [authorServer, rwServer, noProfileAuthor] {
+        let reply = try await sendRPC(
+          server,
+          method: "tools/call",
+          params: [
+            "name": .string("arisoo_execute_write"),
+            "arguments": .object([
+              "sql": .string("DELETE FROM lake.raw.\(tbl) WHERE 1=1"),
+              "dry_run": .bool(true),
+              "reason": .string("attempt bypass"),
+            ]),
+          ]
+        )
+        #expect(
+          reply.objectValue?["result"]?.objectValue?["isError"]?.boolValue == true,
+          "Expected governed table block for \(tbl)"
+        )
+      }
+      // apply_model targeting every governed table blocked for non-admin.
+      let modelReply = try await sendRPC(
+        authorServer,
+        method: "tools/call",
+        params: [
+          "name": .string("arisoo_apply_model"),
+          "arguments": .object([
+            "name": .string("raw.\(tbl)"),
+            "sql": .string("SELECT 1"),
+          ]),
+        ]
+      )
+      #expect(
+        modelReply.objectValue?["result"]?.objectValue?["isError"]?.boolValue == true,
+        "Expected apply_model block for \(tbl)"
+      )
+    }
+  }
+
+  @Test func ingestToolsDeriveProposerFromMCPProfileAndStripSpoofedProposer() async throws {
+    let adminProfile = MCPAccessProfile(
+      name: "operator_admin",
+      mode: .admin,
+      tenant: "shared",
+      allowedTools: ["full"]
+    )
+    let capture = ApproveCaptureBackend()
+    let server = ArisooMCPServer(backend: capture, profile: adminProfile)
+
+    let docReply = try await sendRPC(
+      server,
+      method: "tools/call",
+      params: [
+        "name": .string("arisoo_ingest_document"),
+        "arguments": .object([
+          "path": .string("10. Medcard/lab.pdf"),
+          "domain": .string("med"),
+          "phase": .string("proposed"),
+          "proposer": .string("spoofed-user"),
+        ]),
+      ]
+    )
+    #expect(docReply.objectValue?["result"]?.objectValue?["isError"]?.boolValue != true)
+    #expect(capture.capturedDocProposer == "mcp:operator_admin")
+    #expect(capture.capturedArgs["proposer"] == nil)
+
+    let eventReply = try await sendRPC(
+      server,
+      method: "tools/call",
+      params: [
+        "name": .string("arisoo_ingest_event"),
+        "arguments": .object([
+          "event_type": .string("pet.medication_administration"),
+          "domain": .string("pet"),
+          "phase": .string("proposed"),
+          "payload": .object(["medication": .string("Bravecto")]),
+          "proposer": .string("spoofed-user"),
+        ]),
+      ]
+    )
+    #expect(eventReply.objectValue?["result"]?.objectValue?["isError"]?.boolValue != true)
+    #expect(capture.capturedEventProposer == "mcp:operator_admin")
+    #expect(capture.capturedArgs["proposer"] == nil)
+
+    let upsertReply = try await sendRPC(
+      server,
+      method: "tools/call",
+      params: [
+        "name": .string("arisoo_ingest_upsert"),
+        "arguments": .object([
+          "domain": .string("health"),
+          "key": .string("k1"),
+          "phase": .string("proposed"),
+          "value": .object(["v": .integer(1)]),
+          "proposer": .string("spoofed-user"),
+        ]),
+      ]
+    )
+    #expect(upsertReply.objectValue?["result"]?.objectValue?["isError"]?.boolValue != true)
+    #expect(capture.capturedUpsertProposer == "mcp:operator_admin")
+    #expect(capture.capturedArgs["proposer"] == nil)
+  }
+
+  @Test func ingestApproveStripsSpoofedFieldsAndDerivesAuthenticatedApprover() async throws {
+    let adminProfile = MCPAccessProfile(
+      name: "operator_admin",
+      mode: .admin,
+      tenant: "shared",
+      allowedTools: ["full"]
+    )
+    let capture = ApproveCaptureBackend()
+    let server = ArisooMCPServer(backend: capture, profile: adminProfile)
+    let reply = try await sendRPC(
+      server,
+      method: "tools/call",
+      params: [
+        "name": .string("arisoo_ingest_approve"),
+        "arguments": .object([
+          "proposal_id": .string("11111111-1111-1111-1111-111111111111"),
+          "digest": .string("deadbeef"),
+          "approval_token": .string("tok-123"),
+          "approver": .string("spoofed-root"),
+          "proposer": .string("spoofed-proposer"),
+          "expected_token_sha256": .string("0000"),
+          "expected_approval_token_sha256": .string("0000"),
+          "is_operator_approved": .bool(true),
+        ]),
+      ]
+    )
+    #expect(reply.objectValue?["result"]?.objectValue?["isError"]?.boolValue != true)
+    #expect(capture.capturedApprover == "mcp:operator_admin")
+    #expect(capture.capturedProfileMode == .admin)
+    #expect(capture.capturedArgs["approver"] == nil)
+    #expect(capture.capturedArgs["proposer"] == nil)
+    #expect(capture.capturedArgs["expected_token_sha256"] == nil)
+    #expect(capture.capturedArgs["expected_approval_token_sha256"] == nil)
+    #expect(capture.capturedArgs["is_operator_approved"] == nil)
+  }
+
+  @Test func ingestToolsRejectMissingProfileFailClosed() async throws {
+    let capture = ApproveCaptureBackend()
+    let authorNoProfile = ArisooMCPServer(backend: capture, mode: .author, allowSharedWrite: true)
+
+    let calls: [(String, [String: JSONValue])] = [
+      ("arisoo_ingest_document", [
+        "path": .string("10. Medcard/lab.pdf"),
+        "domain": .string("med"),
+        "phase": .string("proposed"),
+      ]),
+      ("arisoo_ingest_event", [
+        "event_type": .string("pet.medication_administration"),
+        "domain": .string("pet"),
+        "phase": .string("proposed"),
+        "payload": .object(["medication": .string("Bravecto")]),
+      ]),
+      ("arisoo_ingest_upsert", [
+        "domain": .string("health"),
+        "key": .string("k1"),
+        "phase": .string("proposed"),
+        "value": .object(["v": .integer(1)]),
+      ]),
+    ]
+
+    for (name, args) in calls {
+      let reply = try await sendRPC(
+        authorNoProfile,
+        method: "tools/call",
+        params: ["name": .string(name), "arguments": .object(args)]
+      )
+      #expect(
+        reply.objectValue?["result"]?.objectValue?["isError"]?.boolValue == true,
+        "Expected \(name) to fail closed when MCP profile is nil"
+      )
+    }
+    #expect(capture.capturedDocProposer == nil)
+    #expect(capture.capturedEventProposer == nil)
+    #expect(capture.capturedUpsertProposer == nil)
+  }
+
+  @Test func commentOnGovernedTableBlockedViaExecuteWrite() async throws {
+    let authorProfile = MCPAccessProfile(
+      name: "author-wide",
+      mode: .author,
+      tenant: "shared",
+      allowedTools: ["full"]
+    )
+    let rwProfile = MCPAccessProfile(
+      name: "rw-wide",
+      mode: .readwrite,
+      tenant: "shared",
+      allowedTools: ["full"]
+    )
+    let backend = RBACStubBackend(tenant: .shared, catalogOutput: sampleCatalog)
+    let authorServer = ArisooMCPServer(backend: backend, allowSharedWrite: true, profile: authorProfile)
+    let rwServer = ArisooMCPServer(backend: backend, allowSharedWrite: true, profile: rwProfile)
+
+    for sql in [
+      "COMMENT ON TABLE lake.raw.pet__schedules IS 'spoofed'",
+      "COMMENT ON VIEW lake.raw.pet__treatments IS 'spoofed'",
+      "COMMENT ON COLUMN lake.raw.pet__schedules.next_due_date IS 'spoofed'",
+    ] {
+      for server in [authorServer, rwServer] {
+        let reply = try await sendRPC(
+          server,
+          method: "tools/call",
+          params: [
+            "name": .string("arisoo_execute_write"),
+            "arguments": .object([
+              "sql": .string(sql),
+              "dry_run": .bool(true),
+              "reason": .string("attempt comment tamper"),
+            ]),
+          ]
+        )
+        #expect(
+          reply.objectValue?["result"]?.objectValue?["isError"]?.boolValue == true,
+          "Expected COMMENT ON block for \(sql)"
+        )
+      }
+    }
+
+    // Verify relation extraction strips column component for COMMENT ON COLUMN.
+    let refs = try SQLScopeGuard.extractReferences(
+      "COMMENT ON COLUMN lake.raw.pet__schedules.next_due_date IS 'note'"
+    )
+    #expect(refs == [SQLRelationReference(catalog: "lake", schema: "raw", table: "pet__schedules")])
   }
 }

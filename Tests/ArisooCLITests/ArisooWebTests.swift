@@ -120,6 +120,24 @@ struct ArisooWebTests {
     #expect(html.contains("mg-reset"))
     #expect(html.contains("mg-back-all"))
     #expect(html.contains("mg-physics-toggle"))
+    #expect(html.contains("mg-source-toggle"))
+    #expect(html.contains("mg-mode-toggle"))
+    #expect(html.contains("data-gmode=\"type\""))
+    #expect(html.contains("data-gmode=\"community\""))
+    #expect(html.contains("data-gmode=\"insights\""))
+    #expect(html.contains("lastShownLabels"))
+    #expect(html.contains("labelWidthCache"))
+    #expect(html.contains("wiki-view-wrap"))
+    #expect(html.contains("wiki-lint-panel"))
+    #expect(html.contains("wiki-tree-list"))
+    #expect(html.contains("graphify-badge"))
+    #expect(html.contains("wikilink-btn"))
+    #expect(html.contains("api('wiki/"))
+    #expect(html.contains("data-sec=\"connectors\""))
+    #expect(html.contains("api('connectors')"))
+    #expect(html.contains("ar-c1"))
+    #expect(html.contains("am-c1"))
+    #expect(html.contains("#2F6FD4"))
     #expect(html.contains("Flow &amp; Lifecycle"))
     #expect(html.contains("mem-telemetry-wrap"))
     #expect(html.contains("mem-timeline-wrap"))
@@ -173,13 +191,24 @@ struct ArisooWebTests {
     #expect(swReply.headers["x-content-type-options"] == "nosniff")
     let sw = String(decoding: swReply.body, as: UTF8.self)
     for required in [
-      "arisoo-shell-v3", "arisoo-api-v1", "SKIP_WAITING", "PURGE_RUNTIME",
+      "arisoo-shell-v5", "arisoo-api-v1", "SKIP_WAITING", "PURGE_RUNTIME",
       "req.method !== 'GET'", "url.origin !== self.location.origin",
       "NEVER_CACHE_PREFIXES", "READ_API_ALLOWLIST",
-      "/api/memory", "/api/secrets", "/api/variables", "/api/xcom", "/api/sql", "/api/ops",
+      "/api/memory", "/api/wiki", "/api/connectors", "/api/semantic", "/api/catalog",
+      "/api/secrets", "/api/variables", "/api/xcom", "/api/sql", "/api/ops",
     ] {
       #expect(sw.contains(required))
     }
+    // /api/semantic and /api/catalog MUST be in NEVER_CACHE_PREFIXES, not READ_API_ALLOWLIST.
+    let allowlistBlock = sw.components(separatedBy: "const READ_API_ALLOWLIST = [").dropFirst().first?
+      .components(separatedBy: "];").first ?? ""
+    let neverCacheBlock = sw.components(separatedBy: "const NEVER_CACHE_PREFIXES = [").dropFirst().first?
+      .components(separatedBy: "];").first ?? ""
+    #expect(!allowlistBlock.contains("'/api/semantic'"))
+    #expect(!allowlistBlock.contains("'/api/catalog'"))
+    #expect(neverCacheBlock.contains("'/api/semantic'"))
+    #expect(neverCacheBlock.contains("'/api/catalog'"))
+    #expect(!sw.contains("arisoo-shell-v4"))
     let headSW = try await request("/sw.js", method: "HEAD")
     #expect(headSW.status == 200)
     #expect(headSW.body.isEmpty)
@@ -250,6 +279,74 @@ struct ArisooWebTests {
     let compiled = try reply.json().objectValue
     #expect(compiled?["sql"]?.stringValue?.contains("EXCLUDE (y)") == true)
     #expect(compiled?["sql"]?.stringValue?.contains("WITH a AS") == true)
+  }
+
+  @Test
+  func lockedProxiedClientRejectedFromTenantCatalogsAndReceivesNoStore() async throws {
+    let backend = MockWebBackend()
+
+    func roundTrip(_ wire: String) throws -> Reply {
+      var pair = [Int32](repeating: -1, count: 2)
+      try #require(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+      let client = pair[0], peer = pair[1]
+      ArisooWebServer.serveClient(peer, using: backend, allowedHosts: ["arisoo.local.example"]) {
+        _ = Darwin.close(peer)
+      }
+      defer { _ = Darwin.close(client) }
+      try Data(wire.utf8).withUnsafeBytes { bytes in
+        let base = try #require(bytes.baseAddress)
+        var sent = 0
+        while sent < bytes.count {
+          let n = Darwin.send(client, base + sent, bytes.count - sent, 0)
+          try #require(n > 0)
+          sent += n
+        }
+      }
+      _ = Darwin.shutdown(client, SHUT_WR)
+      var data = Data()
+      var buf = [UInt8](repeating: 0, count: 8192)
+      while true {
+        let n = Darwin.recv(client, &buf, buf.count, 0)
+        if n <= 0 { break }
+        data.append(contentsOf: buf.prefix(n))
+      }
+      return try Reply(data)
+    }
+
+    let sqlBody = #"{"sql":"SELECT 42","catalog":"lake_principalwater","max_rows":5}"#
+    let compileBody = #"{"sql":"SELECT 1","catalog":"lake_happyfox"}"#
+    let explainBody = #"{"sql":"SELECT 1","catalog":"lake_principalwater","analyze":false}"#
+
+    for wire in [
+      "POST /api/sql HTTP/1.1\r\nHost: arisoo.local.example\r\nX-Forwarded-For: 192.168.1.9\r\nContent-Length: \(sqlBody.utf8.count)\r\n\r\n\(sqlBody)",
+      "POST /api/sql/query HTTP/1.1\r\nHost: arisoo.local.example\r\nX-Forwarded-For: 192.168.1.9\r\nContent-Length: \(sqlBody.utf8.count)\r\n\r\n\(sqlBody)",
+      "POST /api/sql/compile HTTP/1.1\r\nHost: arisoo.local.example\r\nX-Forwarded-For: 192.168.1.9\r\nContent-Length: \(compileBody.utf8.count)\r\n\r\n\(compileBody)",
+      "POST /api/sql/explain HTTP/1.1\r\nHost: arisoo.local.example\r\nX-Forwarded-For: 192.168.1.9\r\nContent-Length: \(explainBody.utf8.count)\r\n\r\n\(explainBody)",
+      "GET /api/catalog?catalog=lake_principalwater HTTP/1.1\r\nHost: arisoo.local.example\r\nX-Forwarded-For: 192.168.1.9\r\n\r\n",
+      "GET /api/schemas?catalog=lake_happyfox HTTP/1.1\r\nHost: arisoo.local.example\r\nX-Forwarded-For: 192.168.1.9\r\n\r\n",
+    ] {
+      let res = try roundTrip(wire)
+      #expect(res.status == 403, "Expected 403 for locked tenant catalog request: \(wire)")
+    }
+
+    // Shared catalog alias ("lake") remains allowed with Cache-Control: no-store.
+    let sharedCat = try roundTrip(
+      "GET /api/catalog?catalog=lake HTTP/1.1\r\nHost: arisoo.local.example\r\nX-Forwarded-For: 192.168.1.9\r\n\r\n"
+    )
+    #expect(sharedCat.status == 200)
+    #expect(sharedCat.headers["cache-control"] == "no-store")
+
+    let semanticResp = try roundTrip(
+      "GET /api/semantic HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    )
+    #expect(semanticResp.status == 200)
+    #expect(semanticResp.headers["cache-control"] == "no-store")
+
+    let unlockedCat = try roundTrip(
+      "GET /api/catalog HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    )
+    #expect(unlockedCat.status == 200)
+    #expect(unlockedCat.headers["cache-control"] == "no-store")
   }
 
   @Test

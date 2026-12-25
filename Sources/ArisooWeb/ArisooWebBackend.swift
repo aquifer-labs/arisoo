@@ -5,6 +5,7 @@ import Foundation
 /// Supplies project data and control-plane operations for the Arisoo web server.
 public protocol ArisooWebBackend: Sendable {
   var projectName: String { get }
+  var sharedCatalogAlias: String { get }
   var executor: any QueryExecutor { get }
   var memoryStore: (any MemoryStoreProvider)? { get }
   var privateMemoryCollections: [String] { get }
@@ -28,10 +29,16 @@ public protocol ArisooWebBackend: Sendable {
   /// Enforces the project's read-only SQL policy and applies the requested row limit.
   func runReadOnlySQL(_ sql: String, maxRows: Int) async throws -> QueryTable
   func runReadOnlySQL(_ sql: String, maxRows: Int, catalog: String?) async throws -> QueryTable
+  func runReadOnlySQL(
+    _ sql: String, maxRows: Int, catalog: String?, allowTenantCatalogs: Bool
+  ) async throws -> QueryTable
 
   /// Returns a structured DuckDB JSON execution plan (`EXPLAIN [ANALYZE] (FORMAT JSON)`).
   func explainSQL(_ sql: String, analyze: Bool) async throws -> JSONValue
   func explainSQL(_ sql: String, analyze: Bool, catalog: String?) async throws -> JSONValue
+  func explainSQL(
+    _ sql: String, analyze: Bool, catalog: String?, allowTenantCatalogs: Bool
+  ) async throws -> JSONValue
 
   // Extended Airflow/Dagster-grade control-plane methods with default implementations
   // so lightweight mocks and existing conformances remain source-compatible.
@@ -43,19 +50,26 @@ public protocol ArisooWebBackend: Sendable {
   func runLogs(runID: String) async throws -> RunLogSnapshot?
   func listAudits() async -> [AuditSpec]
   func listSemanticEntries() async -> [JSONValue]
+  func listSemanticEntries(unlocked: Bool) async -> [JSONValue]
   func runAudits() async throws -> [AuditOutcome]
+  func runAudits(allowTenantCatalogs: Bool) async throws -> [AuditOutcome]
   func planModels() async throws -> [String]
   func applyModels(only: [String]?, startDS: String?, endDS: String?) async throws -> [ModelRunOutcome]
   func proposeModel(
     name: String, kind: String, sql: String, doc: String?
   ) async throws -> ModelProposalReport
   func listCatalogs() async -> [JSONValue]
+  func listCatalogs(allowTenantCatalogs: Bool) async -> [JSONValue]
   func catalogMetadata() async throws -> JSONValue
   func catalogMetadata(
     schema: String?, table: String?, search: String?, includeDetails: Bool?
   ) async throws -> JSONValue
   func catalogMetadata(
     catalog: String?, schema: String?, table: String?, search: String?, includeDetails: Bool?
+  ) async throws -> JSONValue
+  func catalogMetadata(
+    catalog: String?, schema: String?, table: String?, search: String?, includeDetails: Bool?,
+    allowTenantCatalogs: Bool
   ) async throws -> JSONValue
   func listFreshnessSLAs() async throws -> [FreshnessSLARecord]
   func upsertFreshnessSLA(_ record: FreshnessSLARecord) async throws -> FreshnessSLARecord
@@ -78,9 +92,21 @@ public protocol ArisooWebBackend: Sendable {
   func setSecret(name: String, value: String, namespace: String) async throws
   func deleteSecret(name: String, namespace: String) async throws
   func listMCPProfiles() async -> [JSONValue]
+
+  // v0.4.4 LLM Wiki, Pluggable Connectors, and Read-Only Graphify routes
+  func wikiTree(unlocked: Bool) async throws -> JSONValue
+  func wikiPage(path: String, unlocked: Bool) async throws -> JSONValue
+  func wikiGraph(unlocked: Bool) async throws -> JSONValue
+  func wikiLint(unlocked: Bool) async throws -> JSONValue
+  func wikiRebuild() async throws -> JSONValue
+  func listConnectors() async -> JSONValue
+  func connectorAgents(id: String) async throws -> JSONValue
+  func connectorRoutines(id: String, agentID: String?) async throws -> JSONValue
+  func graphifySummary() async throws -> JSONValue
 }
 
 public extension ArisooWebBackend {
+  var sharedCatalogAlias: String { "lake" }
   var memoryStore: (any MemoryStoreProvider)? { nil }
   var privateMemoryCollections: [String] { [] }
   var artesianTelemetryDirectory: URL { ArtesianTelemetryReader.defaultDirectory }
@@ -152,7 +178,22 @@ public extension ArisooWebBackend {
 
   func listSemanticEntries() async -> [JSONValue] { [] }
 
+  func listSemanticEntries(unlocked: Bool) async -> [JSONValue] {
+    let entries = await listSemanticEntries()
+    if unlocked { return entries }
+    return entries.filter { item in
+      guard let obj = item.objectValue else { return false }
+      return obj["tenant"]?.stringValue == "shared"
+        && obj["classification"]?.stringValue == "public"
+    }
+  }
+
   func runAudits() async throws -> [AuditOutcome] { [] }
+
+  func runAudits(allowTenantCatalogs: Bool) async throws -> [AuditOutcome] {
+    guard allowTenantCatalogs else { return [] }
+    return try await runAudits()
+  }
 
   func planModels() async throws -> [String] { [] }
 
@@ -170,6 +211,15 @@ public extension ArisooWebBackend {
 
   func listCatalogs() async -> [JSONValue] { [] }
 
+  func listCatalogs(allowTenantCatalogs: Bool) async -> [JSONValue] {
+    let all = await listCatalogs()
+    if allowTenantCatalogs { return all }
+    return all.filter { item in
+      guard let obj = item.objectValue else { return false }
+      return obj["tenant"]?.stringValue == "shared"
+    }
+  }
+
   func catalogMetadata() async throws -> JSONValue {
     .object(["schemas": .array([])])
   }
@@ -185,6 +235,23 @@ public extension ArisooWebBackend {
   ) async throws -> JSONValue {
     try await catalogMetadata(
       schema: schema, table: table, search: search, includeDetails: includeDetails
+    )
+  }
+
+  func catalogMetadata(
+    catalog: String?, schema: String?, table: String?, search: String?, includeDetails: Bool?,
+    allowTenantCatalogs: Bool
+  ) async throws -> JSONValue {
+    if !allowTenantCatalogs, let catalog, !catalog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      let lower = catalog.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if lower != "shared" && lower != sharedCatalogAlias.lowercased() {
+        throw ArisooError.securityViolation(
+          "Private session is locked. Unlock to inspect tenant catalog '\(catalog)'."
+        )
+      }
+    }
+    return try await catalogMetadata(
+      catalog: catalog, schema: schema, table: table, search: search, includeDetails: includeDetails
     )
   }
 
@@ -208,6 +275,20 @@ public extension ArisooWebBackend {
     try await runReadOnlySQL(sql, maxRows: maxRows)
   }
 
+  func runReadOnlySQL(
+    _ sql: String, maxRows: Int, catalog: String?, allowTenantCatalogs: Bool
+  ) async throws -> QueryTable {
+    if !allowTenantCatalogs, let catalog, !catalog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      let lower = catalog.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if lower != "shared" && lower != sharedCatalogAlias.lowercased() {
+        throw ArisooError.securityViolation(
+          "Private session is locked. Unlock to query tenant catalog '\(catalog)'."
+        )
+      }
+    }
+    return try await runReadOnlySQL(sql, maxRows: maxRows, catalog: catalog)
+  }
+
   func explainSQL(_ sql: String, analyze: Bool) async throws -> JSONValue {
     let prefix = analyze ? "EXPLAIN (ANALYZE, FORMAT JSON) " : "EXPLAIN (FORMAT JSON) "
     let table = try await runReadOnlySQL(prefix + sql, maxRows: 50)
@@ -223,6 +304,20 @@ public extension ArisooWebBackend {
 
   func explainSQL(_ sql: String, analyze: Bool, catalog: String?) async throws -> JSONValue {
     try await explainSQL(sql, analyze: analyze)
+  }
+
+  func explainSQL(
+    _ sql: String, analyze: Bool, catalog: String?, allowTenantCatalogs: Bool
+  ) async throws -> JSONValue {
+    if !allowTenantCatalogs, let catalog, !catalog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      let lower = catalog.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if lower != "shared" && lower != sharedCatalogAlias.lowercased() {
+        throw ArisooError.securityViolation(
+          "Private session is locked. Unlock to explain against tenant catalog '\(catalog)'."
+        )
+      }
+    }
+    return try await explainSQL(sql, analyze: analyze, catalog: catalog)
   }
 
   func listSources() async -> [FederationSource] { [] }
@@ -287,4 +382,46 @@ public extension ArisooWebBackend {
   }
 
   func listMCPProfiles() async -> [JSONValue] { [] }
+
+  func wikiTree(unlocked: Bool) async throws -> JSONValue {
+    .object(["pages": .array([]), "unlocked": .bool(unlocked)])
+  }
+
+  func wikiPage(path: String, unlocked: Bool) async throws -> JSONValue {
+    throw ArisooError.notFound("Wiki page '\(path)' not found.")
+  }
+
+  func wikiGraph(unlocked: Bool) async throws -> JSONValue {
+    .object([
+      "nodes": .array([]),
+      "edges": .array([]),
+      "communities": .array([]),
+      "insights": .object(["hubs": .array([]), "cross_cluster_links": .array([]), "orphans": .array([])]),
+      "unlocked": .bool(unlocked),
+    ])
+  }
+
+  func wikiLint(unlocked: Bool) async throws -> JSONValue {
+    .object(["issues": .array([]), "ok": .bool(true), "unlocked": .bool(unlocked)])
+  }
+
+  func wikiRebuild() async throws -> JSONValue {
+    throw ArisooError.executionFailed("Wiki rebuild is not supported by this backend.")
+  }
+
+  func listConnectors() async -> JSONValue {
+    .object(["connectors": .array([])])
+  }
+
+  func connectorAgents(id: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorRoutines(id: String, agentID: String?) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func graphifySummary() async throws -> JSONValue {
+    .object(["available": .bool(false), "node_count": .integer(0), "edge_count": .integer(0), "communities": .array([])])
+  }
 }

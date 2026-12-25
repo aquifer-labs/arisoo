@@ -8,6 +8,14 @@ extension LiveMCPBackend {
   func semantic(_ operation: SemanticOperation, arguments: [String: JSONValue]) async throws
     -> JSONValue
   {
+    try await semantic(operation, arguments: arguments, proposer: nil)
+  }
+
+  func semantic(
+    _ operation: SemanticOperation,
+    arguments: [String: JSONValue],
+    proposer: String?
+  ) async throws -> JSONValue {
     guard let domain = arguments["domain"]?.stringValue, TenantScope.isValidIdentifier(domain),
       tenant != .tenantTemplate
     else { throw ArisooError.tenantViolation("An authorized domain is required.") }
@@ -57,9 +65,17 @@ extension LiveMCPBackend {
       guard let phase = try IngestUpsert.Phase(rawValue: string("phase")),
         let value = arguments["value"]
       else { throw ArisooError.invalidData("Invalid ingest phase or payload.") }
+      guard let effectiveProposer = proposer?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !effectiveProposer.isEmpty
+      else {
+        throw ArisooError.securityViolation(
+          "An explicit non-empty authenticated proposer is required for ingest upsert."
+        )
+      }
       return try await IngestUpsert.run(
         phase: phase, tenant: tenant.label, domain: domain, key: string("key"), value: value,
-        proposal: arguments["proposal"]?.stringValue, catalog: catalogAlias, engine: engine)
+        proposal: arguments["proposal"]?.stringValue, catalog: catalogAlias, engine: engine,
+        proposer: effectiveProposer)
     case .search, .get, .metric:
       break
     }

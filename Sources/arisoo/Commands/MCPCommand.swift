@@ -142,7 +142,18 @@ enum MCPCommand {
       let host = parts.count == 2 ? parts[0] : config.mcpHost
       let port = parts.count == 2 ? (Int(parts[1]) ?? config.mcpPort) : config.mcpPort
       let token = try secrets.secret(named: "ARISOO_MCP_TOKEN")
-      try await server.runHTTP(host: host, port: port, bearerToken: token)
+      let allowInsecureLoopback = ArisooCLI.hasFlag("--insecure-no-auth", in: args)
+      if !allowInsecureLoopback, (token ?? "").isEmpty {
+        throw ArisooError.invalidConfig(
+          "MCP HTTP transport is fail-closed and requires ARISOO_MCP_TOKEN. Set ARISOO_MCP_TOKEN in Keychain/environment."
+        )
+      }
+      try await server.runHTTP(
+        host: host,
+        port: port,
+        bearerToken: token,
+        requireAuth: !allowInsecureLoopback
+      )
     } else {
       try await server.runStdio()
     }

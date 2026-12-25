@@ -212,7 +212,12 @@ public final class ArisooWebServer: Sendable {
     let clientQueue = DispatchQueue.global(qos: .utility)
     clientQueue.async {
       do {
-        let request = try HTTPRequest.read(from: client, allowedHosts: allowedHosts)
+        let isLoopbackPeer = HTTPRequest.isLoopbackPeer(client)
+        let request = try HTTPRequest.read(
+          from: client,
+          allowedHosts: allowedHosts,
+          isLoopbackPeer: isLoopbackPeer
+        )
         let path = String(request.target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0])
         if path == "/api/memory/stream" {
           Task {
@@ -257,8 +262,48 @@ private struct HTTPRequest {
   let target: String
   let headers: [String: String]
   let body: Data
+  let isLoopbackPeer: Bool
 
-  static func read(from descriptor: Int32, allowedHosts: [String]) throws -> HTTPRequest {
+  static func isLoopbackPeer(_ descriptor: Int32) -> Bool {
+    var storage = sockaddr_storage()
+    var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+    let rc = withUnsafeMutablePointer(to: &storage) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        getpeername(descriptor, $0, &length)
+      }
+    }
+    guard rc == 0 else { return false }
+    switch Int32(storage.ss_family) {
+    case AF_INET:
+      let addr = withUnsafePointer(to: &storage) {
+        $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+      }
+      let hostOrder = UInt32(bigEndian: addr.s_addr)
+      return (hostOrder & 0xFF00_0000) == 0x7F00_0000
+    case AF_INET6:
+      var addr = withUnsafePointer(to: &storage) {
+        $0.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+      }
+      let bytes = withUnsafeBytes(of: &addr) { Array($0) }
+      guard bytes.count == 16 else { return false }
+      let isV6Loopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+      let isMappedV4Loopback = bytes[0..<10].allSatisfy { $0 == 0 }
+        && bytes[10] == 0xFF && bytes[11] == 0xFF && bytes[12] == 127
+      return isV6Loopback || isMappedV4Loopback
+    case AF_UNIX:
+      // Used by in-process socketpair unit tests; caller still enforces strict loopback Host +
+      // absence of proxy headers + valid Origin/Sec-Fetch-Site.
+      return true
+    default:
+      return false
+    }
+  }
+
+  static func read(
+    from descriptor: Int32,
+    allowedHosts: [String],
+    isLoopbackPeer: Bool = false
+  ) throws -> HTTPRequest {
     let maxHeaderBytes = 16 * 1024
     let maxBodyBytes = 1024 * 1024
     let delimiter = Data([13, 10, 13, 10])
@@ -345,7 +390,8 @@ private struct HTTPRequest {
     while bytes.count < bodyEnd { try receive(upTo: bodyEnd - bytes.count) }
     return HTTPRequest(
       method: method, target: String(requestLine[1]), headers: headers,
-      body: bytes[headerEnd.upperBound..<bodyEnd]
+      body: bytes[headerEnd.upperBound..<bodyEnd],
+      isLoopbackPeer: isLoopbackPeer
     )
   }
 
@@ -410,13 +456,62 @@ private struct HTTPRequest {
         return try await .json(backend.health())
       case "/api/semantic":
         try require("GET")
-        return try await .json(backend.listSemanticEntries())
+        let unlocked = await hasPrivateAccess(using: backend)
+        let entries = await backend.listSemanticEntries(unlocked: unlocked)
+        // Defense-in-depth: even if a custom backend ignores `unlocked`, NEVER leak non-public
+        // or tenant-scoped semantic metadata to locked/unauthenticated callers or PWA cache.
+        let safeEntries = unlocked ? entries : entries.filter { item in
+          guard let obj = item.objectValue else { return false }
+          return obj["tenant"]?.stringValue == "shared"
+            && obj["classification"]?.stringValue == "public"
+        }
+        var resp = try HTTPResponse.json(safeEntries)
+        resp.cacheControl = "no-store"
+        return resp
+      case "/api/wiki/tree":
+        try require("GET")
+        let unlocked = await hasPrivateAccess(using: backend)
+        return try await .json(backend.wikiTree(unlocked: unlocked))
+      case "/api/wiki/page":
+        try require("GET")
+        guard let pagePath = queryItems.first(where: { $0.name == "path" })?.value,
+          !pagePath.isEmpty
+        else { throw HTTPFailure.badRequest("Expected path query parameter.") }
+        let unlocked = await hasPrivateAccess(using: backend)
+        return try await .json(backend.wikiPage(path: pagePath, unlocked: unlocked))
+      case "/api/wiki/graph":
+        try require("GET")
+        let unlocked = await hasPrivateAccess(using: backend)
+        return try await .json(backend.wikiGraph(unlocked: unlocked))
+      case "/api/wiki/lint":
+        try require("GET")
+        let unlocked = await hasPrivateAccess(using: backend)
+        return try await .json(backend.wikiLint(unlocked: unlocked))
+      case "/api/wiki/rebuild":
+        try require("POST")
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to rebuild wiki.")
+        }
+        return try await .json(backend.wikiRebuild())
+      case "/api/connectors":
+        try require("GET")
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to inspect connectors.")
+        }
+        return try await .json(backend.listConnectors())
+      case "/api/graphify/summary":
+        try require("GET")
+        return try await .json(backend.graphifySummary())
       case "/api/system":
         try require("GET")
         return try await .json(backend.systemInfo())
       case "/api/catalog", "/api/schemas":
         try require("GET")
+        let unlocked = await hasPrivateAccess(using: backend)
         let catalog = queryItems.first { $0.name == "catalog" }?.value
+        if !unlocked, !Self.isAllowedLockedCatalog(catalog, sharedAlias: backend.sharedCatalogAlias) {
+          throw HTTPFailure(403, "Private session is locked. Unlock to inspect tenant catalogs.")
+        }
         let schema = queryItems.first { $0.name == "schema" }?.value
         let table = queryItems.first { $0.name == "table" }?.value
         let search = queryItems.first { $0.name == "search" }?.value
@@ -426,13 +521,16 @@ private struct HTTPRequest {
         }
         var payload = try await backend.catalogMetadata(
           catalog: catalog, schema: schema, table: table, search: search,
-          includeDetails: level.map { $0 == "1" }
+          includeDetails: level.map { $0 == "1" },
+          allowTenantCatalogs: unlocked
         )
         if case .object(var dict) = payload, dict["catalogs"] == nil {
-          dict["catalogs"] = .array(await backend.listCatalogs())
+          dict["catalogs"] = .array(await backend.listCatalogs(allowTenantCatalogs: unlocked))
           payload = .object(dict)
         }
-        return try .json(payload)
+        var resp = try HTTPResponse.json(payload)
+        resp.cacheControl = "no-store"
+        return resp
       case "/api/mcp/profiles":
         try require("GET")
         return try await .json(backend.listMCPProfiles())
@@ -730,7 +828,8 @@ private struct HTTPRequest {
         return try await .json(backend.listAudits())
       case "/api/audits/run":
         try require("POST")
-        return try await .json(backend.runAudits())
+        let unlocked = await hasPrivateAccess(using: backend)
+        return try await .json(backend.runAudits(allowTenantCatalogs: unlocked))
       case "/api/lineage":
         try require("GET")
         return try await .json(backend.lineageGraph())
@@ -764,18 +863,27 @@ private struct HTTPRequest {
         return try await .json(backend.listTenants())
       case "/api/sql/compile":
         try require("POST")
+        let unlocked = await hasPrivateAccess(using: backend)
         guard let query = try? JSONDecoder().decode(SQLRequest.self, from: body),
           !query.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { throw HTTPFailure.badRequest("Expected SQL string.") }
+        if !unlocked, !Self.isAllowedLockedCatalog(query.catalog, sharedAlias: backend.sharedCatalogAlias) {
+          throw HTTPFailure(403, "Private session is locked. Unlock to compile against tenant catalogs.")
+        }
         return try .json(backend.compileSQL(query.sql, params: query.params ?? [:]))
       case "/api/sql/explain":
         try require("POST")
+        let unlocked = await hasPrivateAccess(using: backend)
         guard let req = try? JSONDecoder().decode(ExplainRequest.self, from: body),
           !req.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { throw HTTPFailure.badRequest("Expected SQL string.") }
+        if !unlocked, !Self.isAllowedLockedCatalog(req.catalog, sharedAlias: backend.sharedCatalogAlias) {
+          throw HTTPFailure(403, "Private session is locked. Unlock to explain against tenant catalogs.")
+        }
         let compiled = try ArisooSQLCompiler.compile(req.sql, params: req.params ?? [:])
         var result = try await backend.explainSQL(
-          compiled.sql, analyze: req.analyze ?? false, catalog: req.catalog
+          compiled.sql, analyze: req.analyze ?? false, catalog: req.catalog,
+          allowTenantCatalogs: unlocked
         )
         if case .object(var dict) = result, !compiled.usedFeatures.isEmpty {
           dict["compiledSql"] = .string(compiled.sql)
@@ -784,13 +892,18 @@ private struct HTTPRequest {
         return try .json(result)
       case "/api/sql", "/api/sql/query":
         try require("POST")
+        let unlocked = await hasPrivateAccess(using: backend)
         guard let query = try? JSONDecoder().decode(SQLRequest.self, from: body),
           !query.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
           (query.maxRows ?? 100) > 0
         else { throw HTTPFailure.badRequest("Expected SQL and a positive max_rows.") }
+        if !unlocked, !Self.isAllowedLockedCatalog(query.catalog, sharedAlias: backend.sharedCatalogAlias) {
+          throw HTTPFailure(403, "Private session is locked. Unlock to query tenant catalogs.")
+        }
         let compiled = try ArisooSQLCompiler.compile(query.sql, params: query.params ?? [:])
         let table = try await backend.runReadOnlySQL(
-          compiled.sql, maxRows: query.maxRows ?? 100, catalog: query.catalog
+          compiled.sql, maxRows: query.maxRows ?? 100, catalog: query.catalog,
+          allowTenantCatalogs: unlocked
         )
         return try .json(SQLResult(
           table: table,
@@ -886,6 +999,9 @@ private struct HTTPRequest {
         return resp
       case "/api/secrets":
         if method == "GET" {
+          guard await hasPrivateAccess(using: backend) else {
+            throw HTTPFailure(403, "Private session is locked. Unlock to list secrets.")
+          }
           return try await .json(backend.listSecrets())
         }
         try require("POST")
@@ -912,6 +1028,24 @@ private struct HTTPRequest {
         return try .json(JSONValue.object(["ok": .bool(true)]))
       default:
         let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+        if segments.count == 5, segments[1] == "api", segments[2] == "connectors",
+          let connectorID = segments[3].removingPercentEncoding, !connectorID.isEmpty,
+          !connectorID.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        {
+          try require("GET")
+          guard await hasPrivateAccess(using: backend) else {
+            throw HTTPFailure(403, "Private session is locked. Unlock to inspect connectors.")
+          }
+          switch segments[4] {
+          case "agents":
+            return try await .json(backend.connectorAgents(id: connectorID))
+          case "routines":
+            let agentID = queryItems.first { $0.name == "agent_id" }?.value
+            return try await .json(backend.connectorRoutines(id: connectorID, agentID: agentID))
+          default:
+            throw HTTPFailure(404, "Route not found.")
+          }
+        }
         if segments.count == 5, segments[1] == "api", segments[2] == "runs", segments[4] == "logs",
           let runID = segments[3].removingPercentEncoding, !runID.isEmpty,
           !runID.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
@@ -1116,16 +1250,48 @@ private struct HTTPRequest {
     }
   }
 
+  private var isTrustedLocalLoopbackRequest: Bool {
+    guard isLoopbackPeer else { return false }
+    // Any reverse-proxy header disqualifies implicit local loopback trust.
+    let proxyHeaders = [
+      "x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-host", "x-forwarded-proto",
+    ]
+    if proxyHeaders.contains(where: { headers[$0] != nil }) { return false }
+    guard let host = headers["host"]?.lowercased(), !host.isEmpty else { return false }
+    let portStart = host.first == "["
+      ? host.firstIndex(of: "]").map { host.index(after: $0) }
+      : host.firstIndex(of: ":")
+    let hostname = String(host[..<(portStart ?? host.endIndex)])
+    guard ["localhost", "127.0.0.1", "[::1]"].contains(hostname) else { return false }
+    if let origin = headers["origin"]?.lowercased(),
+      origin != "http://\(host)" && origin != "https://\(host)"
+    {
+      return false
+    }
+    if let fetchSite = headers["sec-fetch-site"]?.lowercased(),
+      !["same-origin", "same-site", "none"].contains(fetchSite)
+    {
+      return false
+    }
+    return true
+  }
+
+  private static func isAllowedLockedCatalog(_ requested: String?, sharedAlias: String) -> Bool {
+    guard let trimmed = requested?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !trimmed.isEmpty
+    else { return true }
+    let lower = trimmed.lowercased()
+    return lower == "shared" || lower == sharedAlias.lowercased()
+  }
+
   private func hasPrivateAccess(using backend: any ArisooWebBackend) async -> Bool {
-    let isProxied = headers["x-forwarded-for"] != nil
-    if !isProxied { return true }
     if let cookie = cookieValue(named: "arisoo_mem_session"),
       let key = await backend.memorySessionSigningKey(),
       Self.verifySessionCookie(cookie, key: key)
     {
       return true
     }
-    return false
+    return isTrustedLocalLoopbackRequest
   }
 
   private func memoryAccess(
@@ -1182,7 +1348,7 @@ private struct HTTPRequest {
   }
 
   private static let faviconSVG = #"""
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Arisoo"><defs><linearGradient id="as-tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="64"><stop offset="0%" stop-color="#FCFDFE"/><stop offset="100%" stop-color="#EBF0F6"/></linearGradient><linearGradient id="as-cobalt" gradientUnits="userSpaceOnUse" x1="0" y1="14" x2="0" y2="40"><stop offset="0%" stop-color="#2260C4"/><stop offset="55%" stop-color="#1D56B8"/><stop offset="100%" stop-color="#0047A0"/></linearGradient><radialGradient id="as-crimson" cx="38%" cy="32%" r="68%"><stop offset="0%" stop-color="#E24856"/><stop offset="65%" stop-color="#CD2E3A"/><stop offset="100%" stop-color="#A61F2A"/></radialGradient><radialGradient id="as-obsidian" cx="38%" cy="32%" r="68%"><stop offset="0%" stop-color="#383E4A"/><stop offset="65%" stop-color="#1C1F26"/><stop offset="100%" stop-color="#101217"/></radialGradient></defs><rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="url(#as-tile)" stroke="#1C1F26" stroke-opacity="0.10" stroke-width="1"/><path d="M18.6 35.4 L27.0 21.0 C29.1 17.4 34.9 17.4 37.0 21.0 L45.4 35.4" fill="none" stroke="url(#as-cobalt)" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/><line x1="22.4" y1="31.2" x2="41.6" y2="31.2" stroke="url(#as-cobalt)" stroke-width="5.8" stroke-linecap="round"/><circle cx="17.8" cy="45.2" r="3.9" fill="url(#as-obsidian)"/><circle cx="32" cy="45.2" r="3.9" fill="url(#as-crimson)"/><circle cx="46.2" cy="45.2" r="3.9" fill="url(#as-obsidian)"/></svg>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Arisoo"><defs><linearGradient id="as-tile" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FCFDFE"/><stop offset="100%" stop-color="#EBF0F6"/></linearGradient><linearGradient id="as-c1" x1="10" y1="10" x2="48" y2="36" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2F6FD4"/><stop offset="55%" stop-color="#1D56B8"/><stop offset="100%" stop-color="#0047A0"/></linearGradient><linearGradient id="as-c2" x1="12" y1="30" x2="54" y2="54" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2463C7"/><stop offset="55%" stop-color="#1650B0"/><stop offset="100%" stop-color="#003E8F"/></linearGradient><linearGradient id="as-cr" x1="34" y1="10" x2="54" y2="18" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#E04352"/><stop offset="100%" stop-color="#CD2E3A"/></linearGradient><clipPath id="as-clip"><rect x="10" y="10" width="44" height="44" rx="12.5"/></clipPath></defs><rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="url(#as-tile)" stroke="#1C1F26" stroke-opacity="0.10" stroke-width="1"/><g clip-path="url(#as-clip)"><path d="M9 9 L30.0 9 L30.0 16.4 C30.0 19.8 32.8 22.6 36.2 22.6 L55 22.6 L55 31.8 C46.2 31.2 41.8 24.2 32.4 24.2 C22.2 24.2 17.8 35.2 9 36.4 Z" fill="url(#as-c1)"/><path d="M9 45.0 C19.4 43.8 23.6 32.4 33.2 32.4 C42.2 32.4 46.8 38.6 55 39.2 L55 55 L9 55 Z" fill="url(#as-c2)"/><path d="M34.4 10 L54 10 L54 18.2 L36.6 18.2 C35.38 18.2 34.4 17.22 34.4 16.0 Z" fill="url(#as-cr)"/></g></svg>
     """#
 }
 

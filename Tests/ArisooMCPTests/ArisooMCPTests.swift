@@ -288,8 +288,17 @@ struct ArisooMCPTests {
     let author = ["arisoo_propose_model", "arisoo_apply_model", "arisoo_execute_write", "arisoo_trigger"]
     let semantic = ["arisoo_semantic_search", "arisoo_semantic_get", "arisoo_metric_query",
       "arisoo_rag_search"]
+    let wikiRead = [
+      "arisoo_wiki_search", "arisoo_wiki_read", "arisoo_wiki_lint", "arisoo_graphify_context",
+    ]
+    let ingestAuthor = ["arisoo_ingest_document", "arisoo_ingest_event"]
     #expect(names == (mode == .readOnly
-      ? discovery + semantic : discovery + semantic + author + ["arisoo_ingest_upsert"]))
+      ? discovery + semantic + wikiRead
+      : discovery + semantic + author + ["arisoo_ingest_upsert"] + ingestAuthor + wikiRead))
+    #expect(!names.contains("arisoo_connector_list"))
+    #expect(!names.contains("arisoo_connector_inspect"))
+    #expect(!names.contains("arisoo_connector_routine_update"))
+    #expect(!names.contains("arisoo_ingest_approve"))
     let query = try #require(tools.first { $0.objectValue?["name"] == .string("arisoo_query") })
     let properties = query.objectValue?["inputSchema"]?.objectValue?["properties"]?.objectValue
     #expect(properties?["max_rows"]?.objectValue?["default"] == .integer(50))
@@ -417,6 +426,23 @@ struct ArisooMCPTests {
       }
       try await group.waitForAll()
     }
+  }
+
+  @Test
+  func httpFailsClosedWithoutBearerTokenByDefault() async throws {
+    var descriptors = [Int32](repeating: -1, count: 2)
+    try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0)
+    let remote = descriptors[0]
+    let local = descriptors[1]
+    let server = ArisooMCPServer(backend: TestBackend())
+    async let served: Void = {
+      defer { close(local) }
+      try await server.serveHTTP(local, authorization: nil) // default requireAuth: true
+    }()
+    let fixture = HTTPFixture(401, bearer: nil)
+    let response = try await testIO { try exchange(fixture.request, on: remote) }
+    try await served
+    try verifyHTTP(response, fixture)
   }
 
   @Test

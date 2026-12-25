@@ -239,7 +239,7 @@ struct DualEraMCPTests {
 
     async let served: Void = {
       defer { close(local) }
-      try? await server.serveHTTP(local, authorization: nil)
+      try? await server.serveHTTP(local, authorization: nil, requireAuth: false)
     }()
 
     let body = #"{"jsonrpc":"2.0","id":50,"method":"server/discover"}"#

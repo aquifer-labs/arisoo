@@ -30,6 +30,7 @@ let package = Package(
     .library(name: "ArisooSQL", targets: ["ArisooSQL"]),
     .library(name: "ArisooOrchestrator", targets: ["ArisooOrchestrator"]),
     .library(name: "ArisooPolyglot", targets: ["ArisooPolyglot"]),
+    .library(name: "ArisooConnectors", targets: ["ArisooConnectors"]),
     .library(name: "ArisooMCP", targets: ["ArisooMCP"]),
     .library(name: "ArisooWeb", targets: ["ArisooWeb"]),
     .library(name: "ArisooApple", targets: ["ArisooApple"]),
@@ -61,13 +62,18 @@ let package = Package(
       linkerSettings: [.linkedLibrary("sqlite3")]
     ),
     .target(
+      name: "ArisooConnectors",
+      dependencies: ["ArisooCore"],
+      linkerSettings: [.linkedLibrary("sqlite3")]
+    ),
+    .target(
       name: "ArisooMCP",
-      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator"],
+      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator", "ArisooConnectors"],
       swiftSettings: duckdbSwiftSettings
     ),
     .target(
       name: "ArisooWeb",
-      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator"],
+      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator", "ArisooConnectors"],
       swiftSettings: duckdbSwiftSettings
     ),
     .target(
@@ -83,6 +89,7 @@ let package = Package(
         "ArisooSQL",
         "ArisooOrchestrator",
         "ArisooPolyglot",
+        "ArisooConnectors",
         "ArisooMCP",
         "ArisooWeb",
       ],
@@ -114,7 +121,7 @@ let package = Package(
     ),
     .testTarget(
       name: "ArisooMCPTests",
-      dependencies: ["ArisooMCP", "ArisooSQL", "ArisooOrchestrator", "ArisooEngine", "ArisooCore"],
+      dependencies: ["ArisooMCP", "ArisooSQL", "ArisooOrchestrator", "ArisooEngine", "ArisooCore", "ArisooConnectors"],
       swiftSettings: duckdbSwiftSettings
     ),
     .testTarget(
@@ -126,7 +133,7 @@ let package = Package(
       name: "ArisooCLITests",
       dependencies: [
         "arisoo", "ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooMCP", "ArisooWeb",
-        "ArisooOrchestrator",
+        "ArisooOrchestrator", "ArisooConnectors",
       ],
       swiftSettings: duckdbSwiftSettings
     ),
