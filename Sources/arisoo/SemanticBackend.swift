@@ -139,6 +139,8 @@ extension LiveMCPBackend {
         "metric": .string(id), "tenant": .string(tenant.label), "domain": .string(domain),
         "sql_sha256": .string(entry.sqlSHA256 ?? ""), "row_count": .integer(Int64(result.returnedRows)),
         "truncated": .bool(result.truncated),
+        "attestation": .string("unattested_local_execution"),
+        "attested": .bool(false),
       ]),
     ])
   }
