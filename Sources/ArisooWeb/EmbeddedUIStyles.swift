@@ -2295,7 +2295,7 @@ enum EmbeddedUIStyles {
       display: flex;
       align-items: center;
       flex-wrap: wrap;
-      gap: 6px;
+      gap: 8px 10px;
       flex: 1 1 auto;
       min-width: 0;
       max-width: 100%;
@@ -2314,8 +2314,8 @@ enum EmbeddedUIStyles {
     }
     .mem-comm-overlay {
       position: absolute;
-      inset: 58px 12px 58px 12px;
-      z-index: 16;
+      inset: 58px 12px 12px 12px;
+      z-index: 25;
       overflow-y: auto;
       padding: 14px;
       border-radius: var(--radius-panel);
@@ -2339,6 +2339,8 @@ enum EmbeddedUIStyles {
       gap: 10px;
     }
     .mem-comm-card {
+      min-width: 0;
+      overflow: hidden;
       padding: 12px;
       border-radius: var(--radius-node);
       background: var(--surface-sunken);
@@ -2358,9 +2360,11 @@ enum EmbeddedUIStyles {
       font-size: 11px;
       color: var(--ink-3);
       font-family: var(--font-mono);
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
-    .mem-comm-title { font-size: 13.5px; font-weight: 650; color: var(--ink); line-height: 1.3; }
-    .mem-comm-summary { font-size: 12px; color: var(--ink-2); line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+    .mem-comm-title { font-size: 13.5px; font-weight: 650; color: var(--ink); line-height: 1.3; overflow-wrap: anywhere; word-break: break-word; }
+    .mem-comm-summary { font-size: 12px; color: var(--ink-2); line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; word-break: break-word; }
     .mem-card-actions {
       display: flex;
       align-items: center;
@@ -3485,8 +3489,16 @@ enum EmbeddedUIStyles {
       .mem-graph-footer { position: relative; left: auto; right: auto; bottom: auto; margin: 0 8px 8px; flex-direction: column; align-items: stretch; gap: 6px; }
       .mem-graph-footer .graph-hud { align-self: flex-end; }
       .mem-graph-footer .graph-note { font-size: 11px; padding: 2px 8px; align-self: flex-start; }
-      .mem-header-row-2 { gap: 6px; }
-      .mem-header-right { margin-left: 0; width: 100%; justify-content: space-between; }
+      .mem-header-row-2 {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        gap: 6px;
+      }
+      .mem-header-row-2::-webkit-scrollbar { display: none; }
+      .mem-header-group { flex-wrap: nowrap; flex: 0 0 auto; }
+      .mem-header-right { margin-left: 0; width: auto; flex: 0 0 auto; }
       .obs-view-seg { width: auto; flex-wrap: nowrap !important; overflow-x: auto !important; }
       .obs-view-seg .cap-btn { min-height: 34px; height: 34px; padding: 0 12px; font-size: 12.5px; }
       .mem-card-actions .btn { min-height: 36px; height: 36px; padding: 0 12px; font-size: 12.5px; }
@@ -3519,7 +3531,14 @@ enum EmbeddedUIStyles {
       .mem-list-wrap { flex: 0 0 auto; width: 100%; min-width: 0; }
       .mem-cards { overflow-y: visible; padding-right: 0; }
       .mem-head { flex-direction: column; align-items: flex-start; gap: 2px; }
-      .mem-lock-bar { flex-wrap: wrap; }
+      .mem-lock-bar {
+        flex-wrap: nowrap;
+        padding: 6px 10px;
+        gap: 8px;
+        font-size: 12px;
+      }
+      .mem-lock-bar > span { flex: 1 1 auto; min-width: 0; }
+      .mem-lock-bar > button { flex: 0 0 auto; }
       .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 
       .pwa-stack { padding: 4px 0; }
@@ -3905,6 +3924,7 @@ enum EmbeddedUIStyles {
       padding-right: 4px;
     }
     .ob-row {
+      flex: 0 0 auto;
       width: 100%;
       text-align: left;
       padding: 12px 14px;
@@ -4054,5 +4074,42 @@ enum EmbeddedUIStyles {
     }
     .ob-stat-v { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--ink); }
     .ob-stat-l { font-size: 12px; color: var(--ink-2); }
+
+    @media (max-width: 760px) {
+      .ob-workspace { flex-direction: column; height: auto; flex: 0 0 auto; }
+      .ob-sidebar, .ob-reader { display: none; }
+      .ob-center { flex: 0 0 auto; width: 100%; }
+      .ob-list { flex: 0 0 auto; overflow-y: visible; padding-right: 0; }
+      .ob-mobile-bar {
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+        width: 100%;
+      }
+      .ob-mobile-inst-lb {
+        width: 100%;
+        flex: 0 0 auto;
+      }
+      .ob-mobile-inst-lb .lb-btn {
+        min-height: 40px;
+        height: 40px;
+        width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .ob-mobile-views {
+        width: 100%;
+        flex: 0 0 auto;
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+      .ob-row {
+        flex: 0 0 auto;
+        min-height: 44px;
+        padding: 12px;
+      }
+    }
     """#
 }

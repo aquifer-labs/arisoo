@@ -62,7 +62,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     cliCommand: String? = nil,
     allowedOrigins: [String] = [],
     allowLoopbackHTTP: Bool = false,
-    timeoutSeconds: TimeInterval = 5,
+    timeoutSeconds: TimeInterval = 20,
     cacheTTL: TimeInterval = QdrantMemoryStore.defaultCacheTTL,
     session: URLSession? = nil
   ) {
@@ -72,9 +72,10 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     self.apiKeyFile = apiKeyFile
     self.cliCommand = cliCommand
     self.cacheTTL = cacheTTL
-    self.telemetryCache = TTLMemoryCache(ttl: cacheTTL)
+    let heavyTTL = max(cacheTTL, 60)
+    self.telemetryCache = TTLMemoryCache(ttl: heavyTTL)
     self.workItemsCache = TTLMemoryCache(ttl: cacheTTL)
-    self.facetsCache = TTLMemoryCache(ttl: cacheTTL)
+    self.facetsCache = TTLMemoryCache(ttl: heavyTTL)
     self.communitiesCache = TTLMemoryCache(ttl: cacheTTL)
     self.urlPolicy = WorkItemURLValidator.Policy(
       allowedOrigins: allowedOrigins,
@@ -115,52 +116,79 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let wantTrim = filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
     let wantState = filter.state.lowercased()
     let perColFetch = max(filter.limit + filter.offset + 20, 80)
-    var collected: [MemoryEntry] = []
-    var totalEstimate = 0
-    var usedTextFallback = false
 
-    for collection in targetCols {
-      let qFilter = Self.buildQdrantFilter(
-        namespace: filter.namespace,
-        tag: filter.tag,
-        recordKind: filter.recordKind,
-        state: filter.state,
-        textQuery: wantTrim.isEmpty ? nil : wantTrim
-      )
-      var points: [JSONValue] = []
-      do {
-        points = try await scrollMemoryPoints(
-          collection: collection,
-          filter: qFilter,
-          limit: perColFetch,
-          apiKey: apiKey
-        )
-        if wantTrim.isEmpty {
-          totalEstimate += try await countMemoryPoints(
-            collection: collection, filter: qFilter, apiKey: apiKey
+    struct ColQueryResult: Sendable {
+      let collection: String
+      let points: [JSONValue]
+      let totalEstimate: Int
+      let usedTextFallback: Bool
+    }
+
+    let results: [ColQueryResult] = try await withThrowingTaskGroup(
+      of: ColQueryResult.self
+    ) { group in
+      for collection in targetCols {
+        group.addTask { [self] in
+          let qFilter = Self.buildQdrantFilter(
+            namespace: filter.namespace,
+            tag: filter.tag,
+            recordKind: filter.recordKind,
+            state: filter.state,
+            textQuery: wantTrim.isEmpty ? nil : wantTrim
+          )
+          var points: [JSONValue] = []
+          var colTotal = 0
+          var fallback = false
+          do {
+            async let scrolled = self.scrollMemoryPoints(
+              collection: collection,
+              filter: qFilter,
+              limit: perColFetch,
+              apiKey: apiKey
+            )
+            if wantTrim.isEmpty {
+              async let counted = self.countMemoryPoints(
+                collection: collection, filter: qFilter, apiKey: apiKey
+              )
+              points = try await scrolled
+              colTotal = try await counted
+            } else {
+              points = try await scrolled
+            }
+          } catch {
+            // Fallback when Qdrant rejects match.text (missing text index) or complex filter.
+            guard !wantTrim.isEmpty else { throw error }
+            fallback = true
+            let baseFilter = Self.buildQdrantFilter(
+              namespace: filter.namespace,
+              tag: filter.tag,
+              recordKind: filter.recordKind,
+              state: filter.state,
+              textQuery: nil
+            )
+            points = try await self.scrollMemoryPoints(
+              collection: collection,
+              filter: baseFilter,
+              limit: max(perColFetch, 500),
+              apiKey: apiKey
+            )
+          }
+          return ColQueryResult(
+            collection: collection, points: points, totalEstimate: colTotal, usedTextFallback: fallback
           )
         }
-      } catch {
-        // Fallback when Qdrant rejects match.text (missing text index) or complex filter.
-        guard !wantTrim.isEmpty else { throw error }
-        usedTextFallback = true
-        let baseFilter = Self.buildQdrantFilter(
-          namespace: filter.namespace,
-          tag: filter.tag,
-          recordKind: filter.recordKind,
-          state: filter.state,
-          textQuery: nil
-        )
-        points = try await scrollMemoryPoints(
-          collection: collection,
-          filter: baseFilter,
-          limit: max(perColFetch, 500),
-          apiKey: apiKey
-        )
       }
+      var out: [ColQueryResult] = []
+      for try await r in group { out.append(r) }
+      return out
+    }
 
-      for point in points {
-        guard let (entry, rawID) = decodePoint(point, collection: collection) else { continue }
+    var collected: [MemoryEntry] = []
+    var totalEstimate = 0
+    for r in results {
+      totalEstimate += r.totalEstimate
+      for point in r.points {
+        guard let (entry, rawID) = decodePoint(point, collection: r.collection) else { continue }
         let entryState = (entry.state ?? (entry.archived ? "archived" : "active")).lowercased()
         switch wantState {
         case "active":
@@ -172,16 +200,16 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         default:
           break
         }
-        if usedTextFallback || !wantTrim.isEmpty {
+        if r.usedTextFallback || !wantTrim.isEmpty {
           let hit = ([entry.title, entry.content, entry.namespace] + entry.tags).contains {
             $0.localizedCaseInsensitiveContains(wantTrim)
           }
-          if !wantTrim.isEmpty && usedTextFallback && !hit {
+          if !wantTrim.isEmpty && r.usedTextFallback && !hit {
             continue
           }
         }
-        cache[CacheKey(collection: collection, id: entry.id)] = PointRef(
-          collection: collection, pointID: rawID, entry: entry
+        cache[CacheKey(collection: r.collection, id: entry.id)] = PointRef(
+          collection: r.collection, pointID: rawID, entry: entry
         )
         collected.append(entry)
       }
@@ -1266,7 +1294,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     filter: JSONValue,
     apiKey: String?
   ) async throws -> Int {
-    let body = JSONValue.object(["filter": filter, "exact": .bool(true)])
+    let body = JSONValue.object(["filter": filter, "exact": .bool(false)])
     let data = try await sendJSON(
       method: "POST",
       path: "collections/\(encodePath(collection))/points/count",
@@ -1323,6 +1351,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let state = (rawState?.isEmpty == false ? rawState : nil) ?? (isArchived ? "archived" : "active")
     let metaObj = payload["metadata"]?.objectValue
     let title = payload["title"]?.stringValue
+      ?? metaObj?["heading"]?.stringValue
       ?? metaObj?["title"]?.stringValue
       ?? Self.deriveTitle(from: content, fallback: collection)
     let id = Self.uuid(for: Self.idString(rawID))

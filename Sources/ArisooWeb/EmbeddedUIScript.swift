@@ -1129,7 +1129,6 @@ enum EmbeddedUIScript {
         const renderLatestCell = (latestR) => {
           if (!latestR) return el('span', 'idle', 'dim');
           const wrap = el('span'); wrap.style.display = 'inline-flex'; wrap.style.alignItems = 'center'; wrap.style.gap = '6px';
-          if (latestR.status === 'running') wrap.append(el('span', null, 'live-dot run'));
           wrap.append(stInline(latestR.status));
           return wrap;
         };
@@ -8525,9 +8524,22 @@ enum EmbeddedUIScript {
           rt.triggers.forEach(tr => {
             const c = el('div', null, 'conn-item');
             const humanSched = obFormatSchedule({ schedule: tr.scheduleJSON, timezone: rt.timezone });
+            let nextLabel = '';
+            if (rt.active && tr.nextRunAt) {
+              const deltaMs = new Date(tr.nextRunAt).getTime() - Date.now();
+              if (Number.isFinite(deltaMs) && deltaMs > 0) {
+                const totalMin = Math.max(1, Math.round(deltaMs / 60000));
+                const d = Math.floor(totalMin / 1440);
+                const h = Math.floor((totalMin % 1440) / 60);
+                const m = totalMin % 60;
+                if (d > 0) nextLabel = ` · next in ${d}d ${h}h`;
+                else if (h > 0) nextLabel = ` · next in ${h}h ${m}m`;
+                else nextLabel = ` · next in ${m}m`;
+              }
+            }
             c.append(
               el('div', tr.triggerID || 'trigger', 'conn-item-head'),
-              el('div', `${humanSched}${tr.nextRunAt ? ' · next ' + relTime(tr.nextRunAt) : ''}`, 'conn-item-meta')
+              el('div', `${humanSched}${nextLabel}`, 'conn-item-meta')
             );
             wrap.append(c);
           });
