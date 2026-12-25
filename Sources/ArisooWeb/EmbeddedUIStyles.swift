@@ -95,6 +95,7 @@ enum EmbeddedUIStyles {
       --at-tier-t2-fg: #0F766E; --at-tier-t2-bg: #CCFBF1; --at-tier-t2-stroke: #5EEAD4;
       --at-tier-t3-fg: #1D4ED8; --at-tier-t3-bg: #DBEAFE; --at-tier-t3-stroke: #93C5FD;
       --at-tier-t4-fg: #475569; --at-tier-t4-bg: #F1F5F9; --at-tier-t4-stroke: #CBD5E1;
+      --at-tier-t4-dot-opacity: 0.75; /* #475569@0.75 on #F1F5F9 -> #727D8D = 3.81:1 (on #FAFBFD = 3.96:1) */
       --at-status-human-fg: #166534; --at-status-human-bg: #DCFCE7;
       --at-status-machine-fg: #0369A1; --at-status-machine-bg: #E0F2FE;
       --at-status-unverified-fg: #92400E; --at-status-unverified-bg: #FEF3C7;
@@ -168,6 +169,7 @@ enum EmbeddedUIStyles {
       --at-tier-t2-fg: #5EEAD4; --at-tier-t2-bg: #0C3331; --at-tier-t2-stroke: #0D9488;
       --at-tier-t3-fg: #93C5FD; --at-tier-t3-bg: #172554; --at-tier-t3-stroke: #3B82F6;
       --at-tier-t4-fg: #94A3B8; --at-tier-t4-bg: #18212B; --at-tier-t4-stroke: #334155;
+      --at-tier-t4-dot-opacity: 0.75; /* #94A3B8@0.75 on #18212B -> #758295 = 4.17:1 (on #0B1117 = 4.61:1) */
       --at-status-human-fg: #86EFAC; --at-status-human-bg: #0E2D1C;
       --at-status-machine-fg: #7DD3FC; --at-status-machine-bg: #0C2D42;
       --at-status-unverified-fg: #FCD34D; --at-status-unverified-bg: #332208;
@@ -225,6 +227,24 @@ enum EmbeddedUIStyles {
         --syn-str: #86EFAC;
         --syn-num: #FCD34D;
         --syn-com: #8E93A4;
+
+        /* Artesian Observatory v2 design tokens (Dark — WCAG 2.2 AAA) */
+        --at-cerulean: #38BDF8;
+        --at-cerulean-text: #38BDF8;
+        --at-teal: #2DD4BF;
+        --at-teal-text: #2DD4BF;
+        --at-tier-t0-fg: #CBD5E1; --at-tier-t0-bg: #1E293B; --at-tier-t0-stroke: #475569;
+        --at-tier-t1-fg: #7DD3FC; --at-tier-t1-bg: #0C2D42; --at-tier-t1-stroke: #0284C7;
+        --at-tier-t2-fg: #5EEAD4; --at-tier-t2-bg: #0C3331; --at-tier-t2-stroke: #0D9488;
+        --at-tier-t3-fg: #93C5FD; --at-tier-t3-bg: #172554; --at-tier-t3-stroke: #3B82F6;
+        --at-tier-t4-fg: #94A3B8; --at-tier-t4-bg: #18212B; --at-tier-t4-stroke: #334155;
+        --at-tier-t4-dot-opacity: 0.75;
+        --at-status-human-fg: #86EFAC; --at-status-human-bg: #0E2D1C;
+        --at-status-machine-fg: #7DD3FC; --at-status-machine-bg: #0C2D42;
+        --at-status-unverified-fg: #FCD34D; --at-status-unverified-bg: #332208;
+        --at-status-stale-fg: #FDBA74; --at-status-stale-bg: #361A0A;
+        --at-status-contradicts-fg: #FCA5A5; --at-status-contradicts-bg: #3B1215;
+        --at-status-immutable-fg: #A5B4FC; --at-status-immutable-bg: #1E1B4B;
       }
     }
 
@@ -3297,7 +3317,8 @@ enum EmbeddedUIStyles {
     .obs-tier-pill.t1 { color: var(--at-tier-t1-fg); background: var(--at-tier-t1-bg); }
     .obs-tier-pill.t2 { color: var(--at-tier-t2-fg); background: var(--at-tier-t2-bg); }
     .obs-tier-pill.t3 { color: var(--at-tier-t3-fg); background: var(--at-tier-t3-bg); }
-    .obs-tier-pill.t4 { color: var(--at-tier-t4-fg); background: var(--at-tier-t4-bg); opacity: 0.85; }
+    .obs-tier-pill.t4 { color: var(--at-tier-t4-fg); background: var(--at-tier-t4-bg); }
+    .at-tier-dot-t4 { opacity: var(--at-tier-t4-dot-opacity); }
     .obs-status-chip {
       display: inline-flex; align-items: center; gap: 4px;
       font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 6px;
