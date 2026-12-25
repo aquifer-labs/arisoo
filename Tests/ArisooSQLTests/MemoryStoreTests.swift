@@ -274,6 +274,24 @@ struct MemoryStoreTests {
   }
 
   @Test
+  func graphSuppressesGhostEntityStubsForOffPageNodeTargets() {
+    let source = MemoryEntry(
+      namespace: "homelab/arisoo",
+      title: "Source",
+      content: "Links to an off-page memory node and an external project entity.",
+      collection: "homelab",
+      relations: [
+        MemoryRelation(subject: "node:source", predicate: "extends", object: "node:offpage-hash-123"),
+        MemoryRelation(subject: "node:source", predicate: "part_of", object: "project:macray"),
+      ]
+    )
+    let graph = MemoryGraphBuilder.build(entries: [source], limit: 20)
+    #expect(!graph.nodes.contains { $0.id.hasPrefix("ent:node:") })
+    #expect(graph.nodes.contains { $0.id == "ent:project:macray" && $0.kind == "entity" })
+    #expect(graph.edges.contains { $0.to == "ent:project:macray" && $0.label == "part_of" })
+  }
+
+  @Test
   func artesianTelemetryParsingAndEvictionRedaction() {
     let validSavings = Data(#"""
       {

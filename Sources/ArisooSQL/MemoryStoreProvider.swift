@@ -1085,7 +1085,9 @@ public enum MemoryGraphBuilder {
         if let target = resolveRelationTarget(rel, byNodeID: byNodeID, byID: byID) {
           addEdge(from: from, to: target, kind: "relation", label: rel.predicate)
         } else if !rel.object.isEmpty {
-          let label = String(rel.object.prefix(42))
+          let trimmedObj = rel.object.trimmingCharacters(in: .whitespacesAndNewlines)
+          if trimmedObj.lowercased().hasPrefix("node:") { continue }
+          let label = String(trimmedObj.prefix(42))
           let entKey = "ent:" + label.lowercased()
           if nodes[entKey] == nil, extraCount < maxExtras {
             extraCount += 1
