@@ -47,6 +47,8 @@ struct ChildProcess {
     started: ContinuousClock.Instant,
     timeout: Double,
     tailCapacity: Int,
+    onStdout: ((ArraySlice<UInt8>) -> Void)? = nil,
+    onStderr: ((ArraySlice<UInt8>) -> Void)? = nil,
     isCancelled: () -> Bool
   ) throws -> Capture {
     var reaped = false
@@ -116,9 +118,11 @@ struct ChildProcess {
           let bytes = buffer.prefix(count)
           if index == 0 {
             Self.append(bytes, to: &stdoutTail, capacity: tailCapacity)
+            onStdout?(bytes)
             lastLine.append(bytes)
           } else {
             Self.append(bytes, to: &stderrTail, capacity: tailCapacity)
+            onStderr?(bytes)
           }
         } else if count == 0 {
           descriptors[index].fd = -1

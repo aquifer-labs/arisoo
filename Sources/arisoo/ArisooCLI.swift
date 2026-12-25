@@ -32,7 +32,9 @@ struct ArisooCLI {
       case "run":
         try await runJobs(args: rest)
       case "mcp":
-        try await runMCP(args: rest)
+        try await MCPCommand.run(args: rest)
+      case "plugin":
+        try PluginCommand.run(args: rest)
       case "ui":
         try await runUI(args: rest)
       case "daemon":
@@ -106,7 +108,8 @@ struct ArisooCLI {
         arisoo init [dir]
         arisoo run <job-id|--all> [--config path]
         arisoo sql <plan|apply|audit|drift|freshness|lineage|query> [--config path] [--tenant id] [--schemas a,b] [sql|model]
-        arisoo mcp [--stdio | --http host:port] [--config path] [--tenant id] [--mode readonly|author] [--allow-shared-write]
+        arisoo mcp [--stdio | --http host:port] [--profile name] [--config path] [--tenant id] [--mode readonly|author] [--allow-shared-write]
+        arisoo plugin <install|status|uninstall> [--harness agy|claude|codex|pi|openbot|all] [--profile name] [--config path] [--dry-run] [--json]
         arisoo ui [--bind host:port] [--config path]
         arisoo daemon [--config path]
         arisoo maintenance [--delete-threshold 0.25] [--expire-days 2] [--config path]
@@ -161,12 +164,12 @@ struct ArisooCLI {
     }
   }
 
-  private static func flag(_ name: String, in args: [String]) -> String? {
+  static func flag(_ name: String, in args: [String]) -> String? {
     guard let idx = args.firstIndex(of: name), idx + 1 < args.count else { return nil }
     return args[idx + 1]
   }
 
-  private static func hasFlag(_ name: String, in args: [String]) -> Bool {
+  static func hasFlag(_ name: String, in args: [String]) -> Bool {
     args.contains(name)
   }
 
@@ -179,7 +182,7 @@ struct ArisooCLI {
       ?? "arisoo.toml"
   }
 
-  private static func loadConfig(from args: [String]) throws -> ArisooConfig {
+  static func loadConfig(from args: [String]) throws -> ArisooConfig {
     try ArisooConfig.load(from: defaultConfigPath(from: args))
   }
 
@@ -556,73 +559,6 @@ struct ArisooCLI {
       print("\(run.status.rawValue)\t\(run.jobID)\t\(run.summary ?? run.errorDetail ?? "")")
       if run.status == .failed || run.status == .timedOut { exit(1) }
     }
-  }
-
-  private static func runMCP(args: [String]) async throws {
-    let config = try loadConfig(from: args)
-    let rawTenant = flag("--tenant", in: args) ?? "shared"
-    let tenant = try TenantScope(raw: rawTenant)
-    let mode = MCPMode(rawValue: flag("--mode", in: args) ?? "readonly") ?? .readOnly
-    let allowSharedWrite = hasFlag("--allow-shared-write", in: args)
-    let isReadOnly = (mode == .readOnly)
-
-    let catalogAlias: String
-    var deniedPrefixes: [String] = []
-    if case .tenant(let id) = tenant {
-      guard let tenantCfg = config.tenants[id] else {
-        throw ArisooError.tenantViolation("Unknown tenant '\(id)'.")
-      }
-      catalogAlias = tenantCfg.catalogAlias
-      deniedPrefixes = config.tenants.values
-        .filter { $0.id != id }
-        .map { $0.catalogAlias }
-    } else {
-      catalogAlias = config.lake.alias
-    }
-
-    let engine = try makeEngine(
-      config: config,
-      tenant: tenant,
-      readOnly: isReadOnly,
-      sandbox: true,
-      poolSize: 2,
-      includeFederation: true
-    )
-    let backend = LiveMCPBackend(
-      config: config,
-      tenant: tenant,
-      executor: engine,
-      scheduler: nil,
-      catalogAlias: catalogAlias,
-      stateDir: config.lake.stateDirectory,
-      allowSharedWrite: allowSharedWrite
-    )
-    let sharedAllowedSchemas: [String]
-    if case .tenant(let tid) = tenant {
-      sharedAllowedSchemas = config.tenants[tid]?.sharedAllowedSchemas ?? []
-    } else {
-      sharedAllowedSchemas = []
-    }
-    let server = ArisooMCPServer(
-      backend: backend,
-      mode: mode,
-      deniedCatalogPrefixes: deniedPrefixes,
-      tenantCatalogAlias: catalogAlias,
-      sharedCatalogAlias: config.lake.alias,
-      sharedAllowedSchemas: sharedAllowedSchemas,
-      compatLegacyTools: hasFlag("--compat-ducklake-ro", in: args),
-      allowSharedWrite: allowSharedWrite
-    )
-
-    if let httpBind = flag("--http", in: args) {
-      let parts = httpBind.split(separator: ":", maxSplits: 1).map(String.init)
-      let host = parts.count == 2 ? parts[0] : config.mcpHost
-      let port = parts.count == 2 ? (Int(parts[1]) ?? config.mcpPort) : config.mcpPort
-      try await server.runHTTP(host: host, port: port, bearerToken: ProcessInfo.processInfo.environment["ARISOO_MCP_TOKEN"])
-    } else {
-      try await server.runStdio()
-    }
-    await engine.close()
   }
 
   private static func runUI(args: [String]) async throws {

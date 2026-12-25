@@ -19,13 +19,31 @@ public struct PolyglotRunner: Sendable {
     context: JobContext,
     secrets: any SecretProvider
   ) async throws -> JobExecutionResult {
+    try await run(spec, context: context, secrets: secrets, onStdout: nil, onStderr: nil)
+  }
+
+  /// Executes one job, optionally streaming sanitized stdout/stderr chunks as they arrive.
+  public func run(
+    _ spec: JobSpec,
+    context: JobContext,
+    secrets: any SecretProvider,
+    onStdout: (@Sendable (String) -> Void)?,
+    onStderr: (@Sendable (String) -> Void)?
+  ) async throws -> JobExecutionResult {
     let cancellation = Cancellation()
     let qos: DispatchQoS.QoSClass = spec.pool.qosClass == .background ? .background : .utility
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
         DispatchQueue.global(qos: qos).async {
           continuation.resume(with: Result {
-            try execute(spec, context: context, secrets: secrets, cancellation: cancellation)
+            try execute(
+              spec,
+              context: context,
+              secrets: secrets,
+              cancellation: cancellation,
+              onStdout: onStdout,
+              onStderr: onStderr
+            )
           })
         }
       }
@@ -38,7 +56,9 @@ public struct PolyglotRunner: Sendable {
     _ spec: JobSpec,
     context: JobContext,
     secrets: any SecretProvider,
-    cancellation: Cancellation
+    cancellation: Cancellation,
+    onStdout: (@Sendable (String) -> Void)?,
+    onStderr: (@Sendable (String) -> Void)?
   ) throws -> JobExecutionResult {
     guard !cancellation.isCancelled else { throw CancellationError() }
     guard spec.timeoutSeconds.isFinite, spec.timeoutSeconds > 0 else {
@@ -94,6 +114,18 @@ public struct PolyglotRunner: Sendable {
       started: started,
       timeout: spec.timeoutSeconds,
       tailCapacity: Self.tailLimit + redactor.overlap,
+      onStdout: onStdout.map { handler in
+        { chunk in
+          let text = redactor.clean(String(decoding: chunk, as: UTF8.self))
+          if !text.isEmpty { handler(text) }
+        }
+      },
+      onStderr: onStderr.map { handler in
+        { chunk in
+          let text = redactor.clean(String(decoding: chunk, as: UTF8.self))
+          if !text.isEmpty { handler(text) }
+        }
+      },
       isCancelled: { cancellation.isCancelled }
     )
 

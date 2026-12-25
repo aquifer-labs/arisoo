@@ -1,0 +1,20 @@
+{
+  "name": "arisoo",
+  "version": "0.4.2",
+  "description": "Unified RBAC-scoped DuckLake/DuckDB lakehouse MCP server and skill bundle.",
+  "author": {
+    "name": "arisoo contributors"
+  },
+  "homepage": "https://github.com/principalwater/arisoo",
+  "repository": "https://github.com/principalwater/arisoo",
+  "license": "MIT",
+  "keywords": [
+    "arisoo",
+    "ducklake",
+    "duckdb",
+    "mcp",
+    "lakehouse",
+    "rbac"
+  ],
+  "skills": "./skills"
+}

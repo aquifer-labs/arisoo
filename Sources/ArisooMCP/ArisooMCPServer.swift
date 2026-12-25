@@ -92,6 +92,7 @@ public struct ArisooMCPServer: Sendable {
 
   public let mode: MCPMode
   public let compatLegacyTools: Bool
+  public let profile: MCPAccessProfile?
   private let backend: any ArisooMCPBackend
   private let deniedCatalogPrefixes: [String]
   private let tenantCatalogAlias: String?
@@ -110,19 +111,41 @@ public struct ArisooMCPServer: Sendable {
     sharedAllowedSchemas: [String] = [],
     compatLegacyTools: Bool = false,
     allowSharedWrite: Bool = false,
+    profile: MCPAccessProfile? = nil,
     skills: [MCPSkill] = ArisooMCPServer.defaultSkills,
     taskStore: MCPTaskStore = MCPTaskStore()
   ) {
     self.backend = backend
-    self.mode = mode
+    self.profile = profile
+    if let profile {
+      self.mode = profile.mode.allowsAuthorTools ? .author : .readOnly
+      self.compatLegacyTools = compatLegacyTools || profile.compatDucklakeRO
+      self.allowSharedWrite = allowSharedWrite || profile.allowSharedWrite
+    } else {
+      self.mode = mode
+      self.compatLegacyTools = compatLegacyTools
+      self.allowSharedWrite = allowSharedWrite
+    }
     self.deniedCatalogPrefixes = deniedCatalogPrefixes
     self.tenantCatalogAlias = tenantCatalogAlias
     self.sharedCatalogAlias = sharedCatalogAlias
     self.sharedAllowedSchemas = sharedAllowedSchemas
-    self.compatLegacyTools = compatLegacyTools
-    self.allowSharedWrite = allowSharedWrite
     self.skills = skills
     self.taskStore = taskStore
+  }
+
+  private var effectiveDefaultCatalog: String {
+    if case .tenant = backend.tenant, let tenantCatalogAlias {
+      return tenantCatalogAlias
+    }
+    return sharedCatalogAlias
+  }
+
+  private func allowsTool(name: String, canonical: Tool) -> Bool {
+    if let profile {
+      return profile.allowsTool(name) && profile.allowsTool(canonical.rawValue)
+    }
+    return mode == .author || !canonical.requiresAuthor
   }
 
   /// Handles a UTF-8 JSON-RPC frame, returning nil for notifications and client responses.
@@ -350,9 +373,16 @@ public struct ArisooMCPServer: Sendable {
     case "ping":
       result = .object([:])
     case "tools/list":
-      var defs = Tool.allCases.filter { mode == .author || !$0.requiresAuthor }.map(\.definition)
+      var defs = Tool.allCases.filter { allowsTool(name: $0.rawValue, canonical: $0) }.map(\.definition)
       if compatLegacyTools {
-        defs.append(contentsOf: Self.legacyToolDefinitions)
+        for def in Self.legacyToolDefinitions {
+          guard let aliasName = def.objectValue?["name"]?.stringValue,
+            let canonicalName = MCPAccessProfile.legacyToolAliases[aliasName],
+            let canonical = Tool(rawValue: canonicalName),
+            allowsTool(name: aliasName, canonical: canonical)
+          else { continue }
+          defs.append(def)
+        }
       }
       result = .object(["tools": .array(defs)])
     case "tools/call":
@@ -370,7 +400,14 @@ public struct ArisooMCPServer: Sendable {
       guard let (tool, rawArgs) = resolved else {
         return Self.rpcError(-32602, "Unknown tool.", id: id)
       }
-      if mode == .readOnly, tool.requiresAuthor {
+      if let profile, !allowsTool(name: name, canonical: tool) {
+        return Self.rpcError(
+          -32003,
+          "Forbidden (403): Tool '\(name)' is denied by MCP profile '\(profile.name)' (securityViolation).",
+          id: id
+        )
+      }
+      if profile == nil, mode == .readOnly, tool.requiresAuthor {
         if tool == .executeWrite {
           return Self.rpcError(-32602, "Tool requires author mode.", id: id)
         }
@@ -404,7 +441,7 @@ public struct ArisooMCPServer: Sendable {
       guard level == nil || level == 0 || (level == 1 && table?.isEmpty == false) else {
         throw ArisooError.invalidData("Catalog level must be 0 or 1. Level 1 requires table.")
       }
-      return try await backend.catalog(
+      let rawCatalog = try await backend.catalog(
         schema: args.value("schema", as: \.stringValue),
         table: table,
         search: args.value("search", as: \.stringValue),
@@ -413,6 +450,14 @@ public struct ArisooMCPServer: Sendable {
         includeFreshness: level.map { $0 == 1 }
           ?? args.value("include_freshness", as: \.boolValue) ?? (table != nil)
       )
+      if let profile {
+        return SQLScopeGuard.filterCatalogOutput(
+          rawCatalog,
+          profile: profile,
+          defaultCatalog: effectiveDefaultCatalog
+        )
+      }
+      return rawCatalog
     case .query:
       let rawSQL = try args.requiredString("sql")
       let compiled = try ArisooSQLCompiler.compile(rawSQL)
@@ -424,6 +469,13 @@ public struct ArisooMCPServer: Sendable {
         sharedCatalogAlias: sharedCatalogAlias,
         sharedAllowedSchemas: sharedAllowedSchemas
       )
+      if let profile {
+        try SQLScopeGuard.validateReadSQL(
+          compiled.sql,
+          profile: profile,
+          defaultCatalog: effectiveDefaultCatalog
+        )
+      }
       let formatName = try args.value("format", as: \.stringValue) ?? OutputFormat.tsv.rawValue
       guard let format = OutputFormat(rawValue: formatName) else {
         throw ArisooError.invalidData("Unknown query format.")
@@ -469,10 +521,63 @@ public struct ArisooMCPServer: Sendable {
       guard let operation = SemanticOperation(rawValue: tool.rawValue) else {
         throw ArisooError.invalidData("Invalid semantic operation.")
       }
+      if let profile {
+        let domain = try args.requiredString("domain")
+        try SQLScopeGuard.validateDomain(domain, profile: profile)
+        if tool == .ingestUpsert, !profile.mode.allowsWrites {
+          throw ArisooError.securityViolation(
+            "Ingest upsert is forbidden under readonly profile '\(profile.name)'."
+          )
+        }
+        if tool == .metricQuery, profile.hasScopeRestrictions {
+          let metricID = try args.requiredString("id")
+          let detail = try await backend.semantic(
+            .get,
+            arguments: ["domain": .string(domain), "id": .string(metricID), "level": .integer(2)]
+          )
+          guard let metricSQL = detail.objectValue?["sql"]?.stringValue else {
+            throw ArisooError.securityViolation(
+              "Could not verify metric SQL against MCP profile '\(profile.name)'."
+            )
+          }
+          try SQLScopeGuard.validateReadSQL(
+            metricSQL,
+            profile: profile,
+            defaultCatalog: effectiveDefaultCatalog
+          )
+        }
+      }
       return try await backend.semantic(operation, arguments: args.values).jsonString()
     case .proposeModel, .applyModel:
       let name = try args.requiredString("name")
       let sql = try args.requiredString("sql")
+      if let profile {
+        guard profile.mode.allowsAuthorTools else {
+          throw ArisooError.securityViolation(
+            "Model authoring requires author or admin mode (profile '\(profile.name)' is \(profile.mode.rawValue))."
+          )
+        }
+        if profile.hasScopeRestrictions {
+          let parts = name.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+          if let ref = SQLRelationReference(parts: parts),
+            !profile.allowsTable(
+              catalog: ref.catalog ?? effectiveDefaultCatalog,
+              schema: ref.schema,
+              table: ref.table
+            )
+          {
+            throw ArisooError.securityViolation(
+              "Model '\(name)' is outside MCP profile '\(profile.name)' scope."
+            )
+          }
+        }
+        let compiled = try ArisooSQLCompiler.compile(sql)
+        try SQLScopeGuard.validateReadSQL(
+          compiled.sql,
+          profile: profile,
+          defaultCatalog: effectiveDefaultCatalog
+        )
+      }
       let kind = try args.value("kind", as: \.stringValue)
       guard kind == nil || kind.flatMap(ModelKind.init(rawValue:)) != nil else {
         throw ArisooError.invalidData("Unknown model kind.")
@@ -489,7 +594,7 @@ public struct ArisooMCPServer: Sendable {
       let sql = try args.requiredString("sql")
       let dryRun = try args.value("dry_run", as: \.boolValue) ?? false
       let reason = try args.requiredString("reason")
-      try SQLWriteGuard.validate(
+      let validated = try SQLWriteGuard.validate(
         sql,
         deniedCatalogPrefixes: deniedCatalogPrefixes,
         tenant: tenant,
@@ -497,8 +602,21 @@ public struct ArisooMCPServer: Sendable {
         sharedCatalogAlias: sharedCatalogAlias,
         allowSharedWrite: allowSharedWrite
       )
+      if let profile {
+        try SQLScopeGuard.validateWriteSQL(
+          sql,
+          profile: profile,
+          defaultCatalog: effectiveDefaultCatalog,
+          validatedVerb: validated.verb
+        )
+      }
       return try await backend.executeWrite(sql: sql, dryRun: dryRun, reason: reason).jsonString()
     case .trigger:
+      if let profile, !profile.mode.allowsAuthorTools {
+        throw ArisooError.securityViolation(
+          "Job triggering requires author or admin mode (profile '\(profile.name)' is \(profile.mode.rawValue))."
+        )
+      }
       let record = try await backend.triggerJob(jobID: args.requiredString("job_id"))
       return try JSONValue.from(record).jsonString()
     }

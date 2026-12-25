@@ -203,7 +203,12 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     return MemoryFacets(
       total: total,
       collections: colBuckets.sorted { $0.value < $1.value },
-      namespaces: toBuckets(nsMap, limit: 120),
+      namespaces: toBuckets(nsMap, limit: 120).map {
+        MemoryFacetBucket(
+          value: $0.value, count: $0.count,
+          displayValue: MemoryNamespaceFormatter.display($0.value)
+        )
+      },
       tags: toBuckets(tagMap, limit: 60),
       recordKinds: toBuckets(kindMap, limit: 20),
       states: toBuckets(stateMap, limit: 10)
@@ -471,7 +476,9 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     return MemoryGraphBuilder.build(
       entries: page.items,
       focusID: req.focusID,
+      focusHops: req.focusHops,
       includeSharedTags: req.includeSharedTags,
+      includeClusters: req.includeClusters,
       limit: req.limit
     )
   }

@@ -4,6 +4,65 @@ import Dispatch
 import Foundation
 import Synchronization
 
+/// Redacts credentials from DuckDB diagnostics while preserving actionable SQL error details.
+public enum DuckDBErrorSanitizer {
+  private static let rules: [(regex: NSRegularExpression, template: String)] = {
+    let defs: [(String, String)] = [
+      // URI credentials: postgres://user:pass@host/db
+      (#"(?i)([a-z][a-z0-9+.-]*://[^/\s:@'"]+:)[^@/\s'"]+@"#, "$1[REDACTED]@"),
+      // Key/value credentials: password=..., secret: ..., token='...', PGPASSWORD=...
+      (
+        #"(?i)\b(password|passwd|pgpassword|secret|token|api_key|apikey|access_key_id|secret_access_key|secret_key|access_key|client_secret)\s*([=:])\s*('(?:''|[^'])*'|"(?:""|[^"])*"|[^\s,;)]+)"#,
+        "$1$2[REDACTED]"
+      ),
+      // DuckDB SQL clause credentials: PASSWORD '...', TOKEN '...'
+      (
+        #"(?i)\b(password|passwd|pgpassword|token|api_key|apikey|access_key_id|secret_access_key|client_secret)\s+('(?:''|[^'])*'|"(?:""|[^"])*")(?=\s|,|\)|;|$)"#,
+        "$1 '[REDACTED]'"
+      ),
+      // Bearer tokens
+      (#"(?i)\b(bearer)\s+[A-Za-z0-9\-._~+/]+=*"#, "$1 [REDACTED]"),
+    ]
+    return defs.compactMap { pattern, template in
+      (try? NSRegularExpression(pattern: pattern)).map { ($0, template) }
+    }
+  }()
+
+  private static let secretLiteralRegex = try? NSRegularExpression(
+    pattern: #"(?i)\b(?:password|passwd|pgpassword|token|api_key|apikey|access_key_id|secret_access_key|client_secret)\s*(?:=|\s)\s*'((?:''|[^'])*)'"#
+  )
+
+  /// Extracts quoted literal credential values from startup SQL statements for extra scrubbing.
+  public static func extractSecretLiterals(from statements: [String]) -> [String] {
+    guard let regex = secretLiteralRegex else { return [] }
+    var secrets: Set<String> = []
+    for sql in statements {
+      let ns = sql as NSString
+      let range = NSRange(location: 0, length: ns.length)
+      for match in regex.matches(in: sql, range: range) where match.numberOfRanges >= 2 {
+        let raw = ns.substring(with: match.range(at: 1))
+        let unescaped = raw.replacing("''", with: "'")
+        if !unescaped.isEmpty { secrets.insert(unescaped) }
+        if !raw.isEmpty { secrets.insert(raw) }
+      }
+    }
+    return secrets.sorted { $0.utf8.count > $1.utf8.count }
+  }
+
+  /// Sanitizes a DuckDB error message, redacting credentials while keeping error types and line info.
+  public static func sanitize(_ message: String, additionalSecrets: [String] = []) -> String {
+    var result = message
+    for secret in additionalSecrets where !secret.isEmpty {
+      result = result.replacing(secret, with: "[REDACTED]")
+    }
+    for (regex, template) in rules {
+      let range = NSRange(result.startIndex..., in: result)
+      result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: template)
+    }
+    return result
+  }
+}
+
 /// Owns the DuckDB database. Each connection retains its database until it disconnects.
 public final class DuckDBDatabase: @unchecked Sendable {
   // DuckDB supports connecting to the same database from multiple threads.
@@ -45,13 +104,13 @@ public final class DuckDBDatabase: @unchecked Sendable {
   }
 
   /// Opens an independent session on this database.
-  public func connect() throws -> DuckDBConnection {
+  public func connect(redactedSecrets: [String] = []) throws -> DuckDBConnection {
     var connection: duckdb_connection?
     guard duckdb_connect(handle, &connection) == DuckDBSuccess, let connection else {
       duckdb_disconnect(&connection)
       throw ArisooError.databaseError("Could not open a DuckDB connection.")
     }
-    return DuckDBConnection(database: self, connection: connection)
+    return DuckDBConnection(database: self, connection: connection, redactedSecrets: redactedSecrets)
   }
 }
 
@@ -60,10 +119,16 @@ public final class DuckDBConnection: @unchecked Sendable {
   private let database: DuckDBDatabase
   private let handle: duckdb_connection
   private let statementLock = NSLock()
+  private let redactedSecrets: [String]
 
-  fileprivate init(database: DuckDBDatabase, connection: duckdb_connection) {
+  fileprivate init(
+    database: DuckDBDatabase,
+    connection: duckdb_connection,
+    redactedSecrets: [String] = []
+  ) {
     self.database = database
     handle = connection
+    self.redactedSecrets = redactedSecrets
   }
 
   deinit {
@@ -227,7 +292,7 @@ public final class DuckDBConnection: @unchecked Sendable {
         var result = duckdb_result()
         defer { duckdb_destroy_result(&result) }
         guard duckdb_query(handle, sql, &result) == DuckDBSuccess else {
-          throw resultError(&result, showDiagnostics: false)
+          throw resultError(&result, showDiagnostics: true)
         }
       }
 
@@ -343,7 +408,10 @@ public final class DuckDBConnection: @unchecked Sendable {
     showDiagnostics: Bool
   ) -> ArisooError {
     let details = showDiagnostics ? message.map { String(cString: $0) } : nil
-    return .databaseError(details ?? "DuckDB could not prepare the statement.")
+    let sanitized = details.map {
+      DuckDBErrorSanitizer.sanitize($0, additionalSecrets: redactedSecrets)
+    }
+    return .databaseError(sanitized ?? "DuckDB could not prepare the statement.")
   }
 
   private func resultError(
@@ -351,7 +419,11 @@ public final class DuckDBConnection: @unchecked Sendable {
     showDiagnostics: Bool
   ) -> ArisooError {
     let details = showDiagnostics ? duckdb_result_error(&result).map { String(cString: $0) } : nil
-    if let details { return .databaseError(details) }
+    if let details {
+      return .databaseError(
+        DuckDBErrorSanitizer.sanitize(details, additionalSecrets: redactedSecrets)
+      )
+    }
     let kind = duckdb_result_error_type(&result)
     let category = kind == DUCKDB_ERROR_BINDER ? "Binder Error" : "Error \(kind.rawValue)"
     return .databaseError("DuckDB \(category) while executing the statement.")

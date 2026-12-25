@@ -378,8 +378,9 @@ private struct HTTPRequest {
       case "/api/system":
         try require("GET")
         return try await .json(backend.systemInfo())
-      case "/api/catalog":
+      case "/api/catalog", "/api/schemas":
         try require("GET")
+        let catalog = queryItems.first { $0.name == "catalog" }?.value
         let schema = queryItems.first { $0.name == "schema" }?.value
         let table = queryItems.first { $0.name == "table" }?.value
         let search = queryItems.first { $0.name == "search" }?.value
@@ -387,8 +388,33 @@ private struct HTTPRequest {
         guard level == nil || level == "0" || (level == "1" && table?.isEmpty == false) else {
           throw HTTPFailure.badRequest("Catalog level must be 0 or 1. Level 1 requires table.")
         }
-        return try await .json(backend.catalogMetadata(
-          schema: schema, table: table, search: search, includeDetails: level.map { $0 == "1" }))
+        var payload = try await backend.catalogMetadata(
+          catalog: catalog, schema: schema, table: table, search: search,
+          includeDetails: level.map { $0 == "1" }
+        )
+        if case .object(var dict) = payload, dict["catalogs"] == nil {
+          dict["catalogs"] = .array(await backend.listCatalogs())
+          payload = .object(dict)
+        }
+        return try .json(payload)
+      case "/api/mcp/profiles":
+        try require("GET")
+        return try await .json(backend.listMCPProfiles())
+      case "/api/memory/status":
+        try require("GET")
+        let priv = backend.privateMemoryCollections
+        let unlocked = await hasPrivateAccess(using: backend)
+        let configured = backend.memoryStore?.configuredCollections ?? []
+        let hint = await backend.memoryUnlockHint()
+        var obj: [String: JSONValue] = [
+          "available": .bool(backend.memoryStore != nil),
+          "unlocked": .bool(priv.isEmpty ? true : unlocked),
+          "collections": .array(configured.map(JSONValue.string)),
+          "privateCollections": .array(priv.map(JSONValue.string)),
+          "lockedCollections": .array((priv.isEmpty || unlocked ? [] : priv).map(JSONValue.string)),
+        ]
+        if let hint { obj["unlock_hint"] = hint }
+        return try .json(JSONValue.object(obj))
       case "/api/memory":
         try require("GET")
         guard let memory = backend.memoryStore else {
@@ -480,11 +506,17 @@ private struct HTTPRequest {
         let ns = queryItems.first { $0.name == "namespace" }?.value
         let q = queryItems.first { $0.name == "q" }?.value ?? ""
         let focus = queryItems.first { $0.name == "focus" }?.value.flatMap(UUID.init(uuidString:))
+        let hops = queryItems.first { $0.name == "hops" }?.value.flatMap(Self.decimal) ?? 1
         let sharedTags = queryItems.first { $0.name == "shared_tags" }?.value == "1"
+        let clustersParam = queryItems.first { $0.name == "clusters" }?.value
+        let includeClusters: Bool? = clustersParam.flatMap {
+          $0 == "1" ? true : ($0 == "0" ? false : nil)
+        }
         let limit = queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 80
         return try await .json(memory.graph(MemoryGraphRequest(
           collections: scopedCols, namespace: ns, query: q, focusID: focus,
-          includeSharedTags: sharedTags, limit: limit
+          focusHops: hops, includeSharedTags: sharedTags, includeClusters: includeClusters,
+          limit: limit
         )))
       case "/api/memory/store":
         try require("POST")
@@ -531,14 +563,17 @@ private struct HTTPRequest {
         let exp = Int(Date().timeIntervalSince1970) + 86_400
         let cookieVal = Self.signSessionCookie(exp: exp, key: key)
         let secureFlag = headers["x-forwarded-proto"]?.lowercased() == "https" ? "; Secure" : ""
-        let setCookie = "arisoo_mem_session=\(cookieVal); HttpOnly; SameSite=Strict; Path=/api/memory; Max-Age=86400\(secureFlag)"
+        let setCookie = "arisoo_mem_session=\(cookieVal); HttpOnly; SameSite=Strict; Path=/api; Max-Age=86400\(secureFlag)"
         var resp = try HTTPResponse.json(JSONValue.object(["unlocked": .bool(true)]))
-        resp.setCookie = setCookie
+        resp.setCookies = [setCookie]
         return resp
       case "/api/memory/lock":
         try require("POST")
         var resp = try HTTPResponse.json(JSONValue.object(["unlocked": .bool(false)]))
-        resp.setCookie = "arisoo_mem_session=; HttpOnly; SameSite=Strict; Path=/api/memory; Max-Age=0"
+        resp.setCookies = [
+          "arisoo_mem_session=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0",
+          "arisoo_mem_session=; HttpOnly; SameSite=Strict; Path=/api/memory; Max-Age=0",
+        ]
         return resp
       case "/api/sources":
         try require("GET")
@@ -608,6 +643,28 @@ private struct HTTPRequest {
       case "/api/freshness":
         try require("GET")
         return try await .json(backend.freshness())
+      case "/api/freshness/slas":
+        if method == "GET" {
+          return try await .json(backend.listFreshnessSLAs())
+        }
+        try require("POST")
+        guard let req = try? JSONDecoder().decode(FreshnessSLAUpdateRequest.self, from: body)
+        else { throw HTTPFailure.badRequest("Invalid freshness SLA payload.") }
+        let source = req.source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty else {
+          throw HTTPFailure.badRequest("Freshness SLA source is required.")
+        }
+        let disabled = (req.disabled ?? false) || req.maxAgeMinutes == nil || (req.maxAgeMinutes ?? 0) <= 0
+        let trimmedJob = req.job?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNote = req.note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let record = FreshnessSLARecord(
+          source: source,
+          job: trimmedJob.flatMap { $0.isEmpty ? nil : $0 },
+          maxAgeMinutes: disabled ? 0 : (req.maxAgeMinutes ?? 0),
+          slaDisabled: disabled,
+          note: trimmedNote.flatMap { $0.isEmpty ? nil : $0 }
+        )
+        return try await .json(backend.upsertFreshnessSLA(record))
       case "/api/tenants":
         try require("GET")
         return try await .json(backend.listTenants())
@@ -623,23 +680,28 @@ private struct HTTPRequest {
           !req.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { throw HTTPFailure.badRequest("Expected SQL string.") }
         let compiled = try ArisooSQLCompiler.compile(req.sql, params: req.params ?? [:])
-        var result = try await backend.explainSQL(compiled.sql, analyze: req.analyze ?? false)
+        var result = try await backend.explainSQL(
+          compiled.sql, analyze: req.analyze ?? false, catalog: req.catalog
+        )
         if case .object(var dict) = result, !compiled.usedFeatures.isEmpty {
           dict["compiledSql"] = .string(compiled.sql)
           result = .object(dict)
         }
         return try .json(result)
-      case "/api/sql":
+      case "/api/sql", "/api/sql/query":
         try require("POST")
         guard let query = try? JSONDecoder().decode(SQLRequest.self, from: body),
           !query.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
           (query.maxRows ?? 100) > 0
         else { throw HTTPFailure.badRequest("Expected SQL and a positive max_rows.") }
         let compiled = try ArisooSQLCompiler.compile(query.sql, params: query.params ?? [:])
-        let table = try await backend.runReadOnlySQL(compiled.sql, maxRows: query.maxRows ?? 100)
+        let table = try await backend.runReadOnlySQL(
+          compiled.sql, maxRows: query.maxRows ?? 100, catalog: query.catalog
+        )
         return try .json(SQLResult(
           table: table,
-          compiledSql: compiled.usedFeatures.isEmpty ? nil : compiled.sql
+          compiledSql: compiled.usedFeatures.isEmpty ? nil : compiled.sql,
+          catalog: query.catalog
         ))
       case "/api/ops/maintenance":
         try require("POST")
@@ -703,12 +765,39 @@ private struct HTTPRequest {
         return try .json(JSONValue.object(["ok": .bool(true)]))
       case "/api/secrets/namespaces":
         try require("GET")
-        return try await .json(backend.secretNamespaces())
+        let namespaces = await backend.secretNamespaces()
+        let hint = await backend.memoryUnlockHint()
+        var obj: [String: JSONValue] = [
+          "namespaces": .array(namespaces.map(JSONValue.string)),
+        ]
+        if let hint { obj["unlock_hint"] = hint }
+        return try .json(JSONValue.object(obj))
+      case "/api/secrets/reveal":
+        try require("POST")
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to reveal secrets.")
+        }
+        guard let req = try? JSONDecoder().decode(SecretRevealRequest.self, from: body),
+          !req.name.isEmpty
+        else { throw HTTPFailure.badRequest("Expected secret name.") }
+        let defaultNS = await backend.secretNamespaces().first ?? SecretNamespaceSpec.defaultArisoo.id
+        let ns = req.namespace ?? defaultNS
+        let value = try await backend.revealSecret(name: req.name, namespace: ns)
+        var resp = try HTTPResponse.json(JSONValue.object([
+          "name": .string(req.name),
+          "namespace": .string(ns),
+          "value": .string(value),
+        ]))
+        resp.cacheControl = "no-store"
+        return resp
       case "/api/secrets":
         if method == "GET" {
           return try await .json(backend.listSecrets())
         }
         try require("POST")
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to modify secrets.")
+        }
         guard let req = try? JSONDecoder().decode(SecretSetRequest.self, from: body),
           !req.name.isEmpty, !req.value.isEmpty
         else { throw HTTPFailure.badRequest("Expected secret name and value.") }
@@ -718,6 +807,9 @@ private struct HTTPRequest {
         return try .json(JSONValue.object(["ok": .bool(true), "name": .string(req.name), "namespace": .string(ns)]))
       case "/api/secrets/delete":
         try require("POST")
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to delete secrets.")
+        }
         guard let req = try? JSONDecoder().decode(SecretDeleteRequest.self, from: body), !req.name.isEmpty else {
           throw HTTPFailure.badRequest("Expected secret name.")
         }
@@ -726,6 +818,16 @@ private struct HTTPRequest {
         return try .json(JSONValue.object(["ok": .bool(true)]))
       default:
         let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+        if segments.count == 5, segments[1] == "api", segments[2] == "runs", segments[4] == "logs",
+          let runID = segments[3].removingPercentEncoding, !runID.isEmpty,
+          !runID.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        {
+          try require("GET")
+          guard let logs = try await backend.runLogs(runID: runID) else {
+            throw HTTPFailure(404, "Run not found.")
+          }
+          return try .json(logs)
+        }
         guard segments.count == 5, segments[1] == "api", segments[2] == "jobs",
           let id = segments[3].removingPercentEncoding, !id.isEmpty,
           !id.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
@@ -735,10 +837,8 @@ private struct HTTPRequest {
         case "trigger":
           let req = body.isEmpty ? TriggerRequest()
             : (try? JSONDecoder().decode(TriggerRequest.self, from: body)) ?? TriggerRequest()
-          if let params = req.params, !params.isEmpty {
-            return try await .json(backend.triggerJob(id: id, params: params))
-          }
-          return try await .json(backend.triggerJob(id: id))
+          let run = try await backend.triggerJobAsync(id: id, params: req.params ?? [:])
+          return try .json(TriggerJobResponse(run: run))
         case "toggle":
           guard let req = try? JSONDecoder().decode(ToggleRequest.self, from: body) else {
             throw HTTPFailure.badRequest("Expected {\"enabled\": true|false}.")
@@ -779,6 +879,18 @@ private struct HTTPRequest {
     }
   }
 
+  private func hasPrivateAccess(using backend: any ArisooWebBackend) async -> Bool {
+    let isProxied = headers["x-forwarded-for"] != nil
+    if !isProxied { return true }
+    if let cookie = cookieValue(named: "arisoo_mem_session"),
+      let key = await backend.memorySessionSigningKey(),
+      Self.verifySessionCookie(cookie, key: key)
+    {
+      return true
+    }
+    return false
+  }
+
   private func memoryAccess(
     using backend: any ArisooWebBackend, store: any MemoryStoreProvider
   ) async -> MemoryAccess {
@@ -786,14 +898,7 @@ private struct HTTPRequest {
     guard !priv.isEmpty else {
       return MemoryAccess(unlocked: true, allowed: nil, locked: [])
     }
-    let isProxied = headers["x-forwarded-for"] != nil
-    if !isProxied {
-      return MemoryAccess(unlocked: true, allowed: nil, locked: [])
-    }
-    if let cookie = cookieValue(named: "arisoo_mem_session"),
-      let key = await backend.memorySessionSigningKey(),
-      Self.verifySessionCookie(cookie, key: key)
-    {
+    if await hasPrivateAccess(using: backend) {
       return MemoryAccess(unlocked: true, allowed: nil, locked: [])
     }
     let all = store.configuredCollections
@@ -840,7 +945,7 @@ private struct HTTPRequest {
   }
 
   private static let faviconSVG = #"""
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Arisoo logo"><defs><linearGradient id="at" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#EAE6F6"/></linearGradient><linearGradient id="ag" x1="0.15" y1="0.05" x2="0.88" y2="0.95"><stop offset="0%" stop-color="#B9A6FF"/><stop offset="48%" stop-color="#7555EE"/><stop offset="100%" stop-color="#4829BC"/></linearGradient><linearGradient id="ar" x1="0" y1="0.8" x2="1" y2="0.2"><stop offset="0%" stop-color="#227CE6"/><stop offset="55%" stop-color="#54D3FF"/><stop offset="100%" stop-color="#1E8AE0"/></linearGradient><linearGradient id="al" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#B4FAD9"/><stop offset="52%" stop-color="#3BC88E"/><stop offset="100%" stop-color="#16835A"/></linearGradient></defs><rect x="2" y="2" width="44" height="44" rx="11" fill="url(#at)" stroke="#D6CFF0" stroke-width="1"/><path d="M24 16.2c-3.4-3-10.2-2.6-12.5 2.8-2.3 5.4-.7 13.4 3.7 18 2.4 2.6 5.2 3 7.3 2 1-.4 2-.4 3 0 2.1 1 4.9.6 7.3-2 4.4-4.6 6-12.6 3.7-18-2.3-5.4-9.1-5.8-12.5-2.8z" fill="url(#ag)"/><path d="M11 27.6L37 19.8c.5.7.2 2-1.2 2.6L12.8 29.2c-1.3.3-2.1-.6-1.8-1.6z" fill="#FAF8FF" opacity="0.96"/><path d="M15.4 18.6c.4-1.8 2.6-3.1 4.9-2.8-1.6.6-3.2 1.8-3.8 3.6z" fill="#FFFFFF" opacity="0.58"/><path d="M11.6 29.5c-.4 2.4 1.3 4.5 5 4 4-.5 6.4-5.4 10.9-7.1 3.3-1.3 6.7-1.4 8.3-2.8.6 1.5-.1 3.5-2 4.2-2.3.8-4.7 0-7.3 1.2-3.8 1.7-5.6 6.2-10.1 6.5-3.6.2-5.5-2.2-5.2-4.8z" fill="url(#ar)"/><path d="M24.6 13.6c-.4-3.4 1.4-6 4.4-7 .4 3.4-1.2 6.2-4.4 7z" fill="url(#al)"/></svg>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Arisoo"><defs><linearGradient id="arisoo-tile" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FDFDFE"/><stop offset="100%" stop-color="#ECEEF3"/></linearGradient><linearGradient id="arisoo-arch" x1="32" y1="16" x2="32" y2="36" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7C6BF5"/><stop offset="100%" stop-color="#5B5BD6"/></linearGradient><linearGradient id="arisoo-wave" x1="23" y1="27" x2="41" y2="33" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#AEB6C4"/><stop offset="50%" stop-color="#929BAA"/><stop offset="100%" stop-color="#747E8E"/></linearGradient><radialGradient id="arisoo-orb" cx="35%" cy="30%" r="72%"><stop offset="0%" stop-color="#D4D9E2"/><stop offset="60%" stop-color="#98A0AD"/><stop offset="100%" stop-color="#6F7785"/></radialGradient><filter id="arisoo-drop" x="-15%" y="-15%" width="130%" height="140%"><feDropShadow dx="0" dy="1.1" stdDeviation="1.0" flood-color="#1E2336" flood-opacity="0.16"/></filter><filter id="arisoo-tile-shadow" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="1.2" stdDeviation="1.3" flood-color="#101320" flood-opacity="0.12"/></filter></defs><rect x="6" y="6" width="52" height="52" rx="12" fill="url(#arisoo-tile)" stroke="#DCE0E8" stroke-width="0.75" filter="url(#arisoo-tile-shadow)"/><g filter="url(#arisoo-drop)"><path d="M 23.60 30.40 C 27.00 28.10 29.70 28.10 32.00 30.40 C 34.30 32.70 37.00 32.70 40.40 30.40" stroke="url(#arisoo-wave)" stroke-width="3.25" stroke-linecap="round"/><path d="M 22.00 33.40 L 28.852 21.053 A 3.60 3.60 0 0 1 35.148 21.053 L 42.00 33.40" stroke="url(#arisoo-arch)" stroke-width="5.15" stroke-linecap="round" stroke-linejoin="round"/></g><circle cx="20.5" cy="43.1" r="2.75" fill="url(#arisoo-orb)"/><circle cx="32.0" cy="43.1" r="2.75" fill="url(#arisoo-orb)"/><circle cx="43.5" cy="43.1" r="2.75" fill="url(#arisoo-orb)"/></svg>
     """#
 }
 
@@ -883,11 +988,13 @@ private struct SQLRequest: Decodable {
   let sql: String
   let maxRows: Int?
   let params: [String: String]?
+  let catalog: String?
 
   enum CodingKeys: String, CodingKey {
     case sql
     case maxRows = "max_rows"
     case params
+    case catalog
   }
 }
 
@@ -895,6 +1002,60 @@ private struct ExplainRequest: Decodable {
   let sql: String
   let analyze: Bool?
   let params: [String: String]?
+  let catalog: String?
+}
+
+private struct FreshnessSLAUpdateRequest: Decodable {
+  let source: String
+  let job: String?
+  let maxAgeMinutes: Int?
+  let disabled: Bool?
+  let note: String?
+
+  enum CodingKeys: String, CodingKey {
+    case source, job, disabled, note
+    case maxAgeMinutes = "max_age_minutes"
+    case maxAgeMinutesCamel = "maxAgeMinutes"
+  }
+
+  init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    source = try c.decode(String.self, forKey: .source)
+    job = try c.decodeIfPresent(String.self, forKey: .job)
+    disabled = try c.decodeIfPresent(Bool.self, forKey: .disabled)
+    note = try c.decodeIfPresent(String.self, forKey: .note)
+    maxAgeMinutes = try c.decodeIfPresent(Int.self, forKey: .maxAgeMinutes)
+      ?? c.decodeIfPresent(Int.self, forKey: .maxAgeMinutesCamel)
+  }
+}
+
+private struct TriggerJobResponse: Encodable {
+  let run: JobRunRecord
+
+  enum CodingKeys: String, CodingKey {
+    case runID = "run_id"
+    case jobID = "job_id"
+    case status
+    case startedAt = "started_at"
+    case runIDCamel = "runID"
+    case jobIDCamel = "jobID"
+    case startedAtCamel = "startedAt"
+    case pool, trigger, attempt
+  }
+
+  func encode(to encoder: any Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(run.runID, forKey: .runID)
+    try c.encode(run.jobID, forKey: .jobID)
+    try c.encode(run.status.rawValue, forKey: .status)
+    try c.encode(run.startedAt, forKey: .startedAt)
+    try c.encode(run.runID, forKey: .runIDCamel)
+    try c.encode(run.jobID, forKey: .jobIDCamel)
+    try c.encode(run.startedAt, forKey: .startedAtCamel)
+    try c.encode(run.pool.rawValue, forKey: .pool)
+    try c.encode(run.trigger, forKey: .trigger)
+    try c.encode(run.attempt, forKey: .attempt)
+  }
 }
 
 private struct TriggerRequest: Decodable {
@@ -948,6 +1109,11 @@ private struct KeyRequest: Decodable {
   let key: String
 }
 
+private struct SecretRevealRequest: Decodable {
+  let name: String
+  var namespace: String? = nil
+}
+
 private struct SecretSetRequest: Decodable {
   let name: String
   let value: String
@@ -962,9 +1128,10 @@ private struct SecretDeleteRequest: Decodable {
 private struct SQLResult: Encodable {
   let table: QueryTable
   let compiledSql: String?
+  let catalog: String?
 
   enum CodingKeys: String, CodingKey {
-    case columns, rows, truncated, returnedRows, elapsedMs, estimatedBytes, compiledSql
+    case columns, rows, truncated, returnedRows, elapsedMs, estimatedBytes, compiledSql, catalog
   }
 
   func encode(to encoder: any Encoder) throws {
@@ -976,6 +1143,7 @@ private struct SQLResult: Encodable {
     try values.encode(table.elapsedMs, forKey: .elapsedMs)
     try values.encode(table.estimatedBytes, forKey: .estimatedBytes)
     try values.encodeIfPresent(compiledSql, forKey: .compiledSql)
+    try values.encodeIfPresent(catalog, forKey: .catalog)
   }
 }
 
@@ -1005,7 +1173,7 @@ private struct HTTPResponse {
   var contentType = "application/json; charset=utf-8"
   let body: Data
   var allow: String?
-  var setCookie: String?
+  var setCookies: [String] = []
   var cacheControl = "no-store"
   var serviceWorkerAllowed: String?
 
@@ -1062,7 +1230,7 @@ private struct HTTPResponse {
     head += "Connection: close\r\nCache-Control: \(cacheControl)\r\nX-Content-Type-Options: nosniff\r\n"
     if let serviceWorkerAllowed { head += "Service-Worker-Allowed: \(serviceWorkerAllowed)\r\n" }
     if let allow { head += "Allow: \(allow)\r\n" }
-    if let setCookie { head += "Set-Cookie: \(setCookie)\r\n" }
+    for cookie in setCookies { head += "Set-Cookie: \(cookie)\r\n" }
     if contentType.hasPrefix("text/html") {
       head += "Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline'; "
       head += "style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "

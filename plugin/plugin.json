@@ -1,0 +1,19 @@
+{
+  "name": "arisoo",
+  "displayName": "Arisoo",
+  "version": "0.4.2",
+  "description": "Unified RBAC-scoped DuckLake/DuckDB lakehouse MCP server, semantic query guide, and multi-harness plugin.",
+  "author": {
+    "name": "arisoo contributors"
+  },
+  "homepage": "https://github.com/principalwater/arisoo",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/principalwater/arisoo.git"
+  },
+  "suggestedPrompts": [
+    "List available tables and freshness status in the Arisoo lakehouse using arisoo_catalog.",
+    "Query recent data with a bounded read-only SQL statement using arisoo_query.",
+    "Inspect upstream and downstream lineage for a mart model using arisoo_lineage."
+  ]
+}

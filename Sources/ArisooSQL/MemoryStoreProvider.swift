@@ -2,6 +2,49 @@ import ArisooCore
 import Darwin
 import Foundation
 
+/// Normalizes internal Qdrant namespace paths for human-friendly UI display
+/// while preserving raw `namespace` for exact Qdrant filtering.
+public enum MemoryNamespaceFormatter {
+  public static func display(_ raw: String, collection: String? = nil) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return raw }
+    let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    if parts.count >= 4 && parts[0] == "homelab" && parts[1] == "shared" && parts[2] == "personal" {
+      return (["homelab"] + parts[3...]).joined(separator: "/")
+    }
+    if parts.count >= 4 && parts[0] == "bots" && parts[2] == "personal" {
+      return ([parts[0], parts[1]] + parts[3...]).joined(separator: "/")
+    }
+    if parts.count >= 4 && parts[0] == "personal" && parts[2] == "personal" {
+      return ([parts[0], parts[1]] + parts[3...]).joined(separator: "/")
+    }
+    if parts.count >= 5 && parts[0] == "personal" && parts[2] == "work" {
+      return trimmed
+    }
+    return trimmed
+  }
+
+  public static func cluster(for raw: String, collection: String? = nil) -> (key: String, label: String) {
+    let shown = display(raw, collection: collection)
+    let parts = shown.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    guard !parts.isEmpty else {
+      let fallback = collection?.isEmpty == false ? collection! : "general"
+      return ("ns:\(fallback)", fallback)
+    }
+    let label: String
+    if parts.count >= 4 && parts[0] == "personal" && parts[2] == "work" {
+      label = parts.prefix(4).joined(separator: "/")
+    } else if parts.count >= 3 && parts[0] == "bots" {
+      label = parts.prefix(3).joined(separator: "/")
+    } else if parts.count >= 2 {
+      label = parts.prefix(2).joined(separator: "/")
+    } else {
+      label = parts[0]
+    }
+    return ("ns:\(label)", label)
+  }
+}
+
 /// A typed relation triple attached to a memory entry.
 public struct MemoryRelation: Sendable, Codable, Equatable {
   public var subject: String
@@ -85,6 +128,10 @@ public struct MemoryEntry: Sendable, Codable {
     self.relations = relations
   }
 
+  public var displayNamespace: String {
+    MemoryNamespaceFormatter.display(namespace, collection: collection)
+  }
+
   enum CodingKeys: String, CodingKey {
     case id, namespace, title, content, revision, archived, collection, tags, tier, scope, relations
     case evidenceRef = "evidence_ref"
@@ -93,6 +140,29 @@ public struct MemoryEntry: Sendable, Codable {
     case accessCount = "access_count"
     case nodeID = "node_id"
     case supersedesID = "supersedes_id"
+    case displayNamespace = "display_namespace"
+  }
+
+  public func encode(to encoder: any Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(id, forKey: .id)
+    try c.encode(namespace, forKey: .namespace)
+    try c.encode(displayNamespace, forKey: .displayNamespace)
+    try c.encode(title, forKey: .title)
+    try c.encode(content, forKey: .content)
+    try c.encodeIfPresent(evidenceRef, forKey: .evidenceRef)
+    try c.encode(revision, forKey: .revision)
+    try c.encode(archived, forKey: .archived)
+    try c.encodeIfPresent(collection, forKey: .collection)
+    try c.encode(tags, forKey: .tags)
+    try c.encodeIfPresent(recordKind, forKey: .recordKind)
+    try c.encodeIfPresent(tier, forKey: .tier)
+    try c.encodeIfPresent(scope, forKey: .scope)
+    try c.encodeIfPresent(createdAt, forKey: .createdAt)
+    try c.encodeIfPresent(accessCount, forKey: .accessCount)
+    try c.encodeIfPresent(nodeID, forKey: .nodeID)
+    try c.encodeIfPresent(supersedesID, forKey: .supersedesID)
+    try c.encode(relations, forKey: .relations)
   }
 
   public init(from decoder: any Decoder) throws {
@@ -173,10 +243,17 @@ public struct MemorySearchPage: Sendable, Codable {
 public struct MemoryFacetBucket: Sendable, Codable, Equatable {
   public var value: String
   public var count: Int
+  public var displayValue: String?
 
-  public init(value: String, count: Int) {
+  public init(value: String, count: Int, displayValue: String? = nil) {
     self.value = value
     self.count = count
+    self.displayValue = displayValue
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case value, count
+    case displayValue = "display_value"
   }
 }
 
@@ -377,7 +454,9 @@ public struct MemoryGraphRequest: Sendable, Codable {
   public var namespace: String?
   public var query: String
   public var focusID: UUID?
+  public var focusHops: Int
   public var includeSharedTags: Bool
+  public var includeClusters: Bool?
   public var limit: Int
 
   public init(
@@ -385,61 +464,89 @@ public struct MemoryGraphRequest: Sendable, Codable {
     namespace: String? = nil,
     query: String = "",
     focusID: UUID? = nil,
+    focusHops: Int = 1,
     includeSharedTags: Bool = false,
+    includeClusters: Bool? = nil,
     limit: Int = 80
   ) {
     self.collections = collections
     self.namespace = namespace
     self.query = query
     self.focusID = focusID
+    self.focusHops = max(1, min(focusHops, 2))
     self.includeSharedTags = includeSharedTags
-    self.limit = max(10, min(limit, 120))
+    self.includeClusters = includeClusters
+    self.limit = max(1, min(limit, 160))
+  }
+}
+
+public struct MemoryGraphCluster: Sendable, Codable, Equatable {
+  public var key: String
+  public var label: String
+  public var count: Int
+
+  public init(key: String, label: String, count: Int) {
+    self.key = key
+    self.label = label
+    self.count = count
   }
 }
 
 public struct MemoryGraphNode: Sendable, Codable, Equatable {
   public var id: String
-  public var kind: String  // "memory", "evidence", "entity"
+  public var kind: String  // "memory", "evidence", "entity", "cluster"
   public var label: String
   public var namespace: String?
+  public var displayNamespace: String?
   public var collection: String?
   public var recordKind: String?
   public var archived: Bool
   public var tags: [String]
   public var degree: Int
+  public var clusterKey: String?
+  public var clusterLabel: String?
 
   public init(
     id: String,
     kind: String,
     label: String,
     namespace: String? = nil,
+    displayNamespace: String? = nil,
     collection: String? = nil,
     recordKind: String? = nil,
     archived: Bool = false,
     tags: [String] = [],
-    degree: Int = 0
+    degree: Int = 0,
+    clusterKey: String? = nil,
+    clusterLabel: String? = nil
   ) {
     self.id = id
     self.kind = kind
     self.label = label
     self.namespace = namespace
+    self.displayNamespace = displayNamespace
     self.collection = collection
     self.recordKind = recordKind
     self.archived = archived
     self.tags = tags
     self.degree = degree
+    self.clusterKey = clusterKey
+    self.clusterLabel = clusterLabel
   }
 
   enum CodingKeys: String, CodingKey {
     case id, kind, label, namespace, collection, archived, tags, degree
+    case displayNamespace = "display_namespace"
     case recordKind = "record_kind"
+    case clusterKey = "cluster_key"
+    case clusterLabel = "cluster_label"
   }
 }
 
 public struct MemoryGraphEdge: Sendable, Codable, Equatable {
   public var from: String
   public var to: String
-  public var kind: String  // "supersedes", "revision_of", "relation", "evidence", "shared_tag"
+  public var kind: String  // "supersedes", "revision_of", "relation", "evidence", "shared_tag", "cluster"
   public var label: String
 
   public init(from: String, to: String, kind: String, label: String) {
@@ -453,12 +560,25 @@ public struct MemoryGraphEdge: Sendable, Codable, Equatable {
 public struct MemoryGraph: Sendable, Codable {
   public var nodes: [MemoryGraphNode]
   public var edges: [MemoryGraphEdge]
+  public var clusters: [MemoryGraphCluster]
   public var totalMemories: Int
+  public var autoSharedTags: Bool
+  public var autoClusters: Bool
 
-  public init(nodes: [MemoryGraphNode], edges: [MemoryGraphEdge], totalMemories: Int) {
+  public init(
+    nodes: [MemoryGraphNode],
+    edges: [MemoryGraphEdge],
+    clusters: [MemoryGraphCluster] = [],
+    totalMemories: Int,
+    autoSharedTags: Bool = false,
+    autoClusters: Bool = false
+  ) {
     self.nodes = nodes
     self.edges = edges
+    self.clusters = clusters
     self.totalMemories = totalMemories
+    self.autoSharedTags = autoSharedTags
+    self.autoClusters = autoClusters
   }
 }
 
@@ -531,7 +651,12 @@ public extension MemoryStoreProvider {
     return MemoryFacets(
       total: page.total,
       collections: buckets(colCounts),
-      namespaces: buckets(nsCounts, limit: 120),
+      namespaces: buckets(nsCounts, limit: 120).map {
+        MemoryFacetBucket(
+          value: $0.value, count: $0.count,
+          displayValue: MemoryNamespaceFormatter.display($0.value)
+        )
+      },
       tags: buckets(tagCounts, limit: 60),
       recordKinds: buckets(kindCounts),
       states: buckets(stateCounts)
@@ -579,7 +704,9 @@ public extension MemoryStoreProvider {
     return MemoryGraphBuilder.build(
       entries: page.items,
       focusID: req.focusID,
+      focusHops: req.focusHops,
       includeSharedTags: req.includeSharedTags,
+      includeClusters: req.includeClusters,
       limit: req.limit
     )
   }
@@ -590,28 +717,43 @@ public enum MemoryGraphBuilder {
   public static func build(
     entries: [MemoryEntry],
     focusID: UUID? = nil,
+    focusHops: Int = 1,
     includeSharedTags: Bool = false,
+    includeClusters: Bool? = nil,
     limit: Int = 80
   ) -> MemoryGraph {
-    let capped = Array(entries.prefix(max(10, min(limit, 120))))
+    let effectiveLimit = max(1, min(limit, 160))
+    let capped = Array(entries.prefix(effectiveLimit))
+    guard !capped.isEmpty else {
+      return MemoryGraph(nodes: [], edges: [], clusters: [], totalMemories: 0)
+    }
+
     var nodes: [String: MemoryGraphNode] = [:]
     var edges: [MemoryGraphEdge] = []
     var seenEdges = Set<String>()
     var byID: [String: String] = [:]
     var byNodeID: [String: String] = [:]
+    var clusterCounts: [String: (label: String, members: [String])] = [:]
+
     for entry in capped {
       let key = entry.id.uuidString
       byID[key] = key
       if let nid = entry.nodeID, !nid.isEmpty { byNodeID[nid] = key }
+      let dispNS = MemoryNamespaceFormatter.display(entry.namespace, collection: entry.collection)
+      let cluster = MemoryNamespaceFormatter.cluster(for: entry.namespace, collection: entry.collection)
+      clusterCounts[cluster.key, default: (label: cluster.label, members: [])].members.append(key)
       nodes[key] = MemoryGraphNode(
         id: key,
         kind: "memory",
         label: entry.title,
         namespace: entry.namespace,
+        displayNamespace: dispNS,
         collection: entry.collection,
         recordKind: entry.recordKind,
         archived: entry.archived,
-        tags: entry.tags
+        tags: entry.tags,
+        clusterKey: cluster.key,
+        clusterLabel: cluster.label
       )
     }
 
@@ -623,7 +765,7 @@ public enum MemoryGraphBuilder {
     }
 
     var extraCount = 0
-    let maxExtras = 36
+    let maxExtras = 40
     for entry in capped {
       let from = entry.id.uuidString
       if let sup = entry.supersedesID, !sup.isEmpty {
@@ -660,34 +802,98 @@ public enum MemoryGraphBuilder {
       }
     }
 
-    if includeSharedTags {
+    let explicitEdgeCount = edges.count
+    let autoSharedTags = !includeSharedTags && explicitEdgeCount == 0
+    let shouldEmitSharedTags = includeSharedTags || autoSharedTags
+
+    if shouldEmitSharedTags {
       var byTag: [String: [String]] = [:]
       for entry in capped {
-        for tag in entry.tags where !tag.isEmpty {
-          byTag[tag, default: []].append(entry.id.uuidString)
+        let entryKey = entry.id.uuidString
+        for rawTag in Set(entry.tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        where !rawTag.isEmpty {
+          byTag[rawTag, default: []].append(entryKey)
         }
       }
+      let maxTagShareCount = capped.count >= 5 ? Int(floor(Double(capped.count) * 0.40)) : capped.count
+      let maxTagDegreePerNode = 4
+      let maxTotalTagEdges = 80
+      var tagDegree: [String: Int] = [:]
       var tagEdges = 0
-      for (tag, ids) in byTag.sorted(by: { $0.value.count < $1.value.count }) {
-        guard ids.count >= 2, ids.count <= 8 else { continue }
+
+      // Sort rarest tags first for higher-signal edges.
+      let sortedTags = byTag.sorted {
+        if $0.value.count != $1.value.count { return $0.value.count < $1.value.count }
+        return $0.key < $1.key
+      }
+      for (tag, rawIDs) in sortedTags {
+        let ids = rawIDs.sorted()
+        guard ids.count >= 2, ids.count <= max(2, maxTagShareCount) else { continue }
         for i in 0..<(ids.count - 1) {
-          addEdge(from: ids[i], to: ids[i + 1], kind: "shared_tag", label: "#" + tag)
-          tagEdges += 1
-          if tagEdges >= 48 { break }
+          let a = ids[i]
+          let b = ids[i + 1]
+          guard tagDegree[a, default: 0] < maxTagDegreePerNode,
+            tagDegree[b, default: 0] < maxTagDegreePerNode
+          else { continue }
+          let prev = edges.count
+          addEdge(from: a, to: b, kind: "shared_tag", label: "#" + tag)
+          if edges.count > prev {
+            tagDegree[a, default: 0] += 1
+            tagDegree[b, default: 0] += 1
+            tagEdges += 1
+            if tagEdges >= maxTotalTagEdges { break }
+          }
         }
-        if tagEdges >= 48 { break }
+        if tagEdges >= maxTotalTagEdges { break }
+      }
+    }
+
+    let autoClusters = (includeClusters == nil) && explicitEdgeCount == 0
+    let shouldEmitClusterEdges = includeClusters ?? autoClusters
+    if shouldEmitClusterEdges {
+      for (clusterKey, info) in clusterCounts.sorted(by: { $0.key < $1.key })
+      where info.members.count >= 2 {
+        let hubID = "cluster:" + clusterKey
+        if nodes[hubID] == nil {
+          nodes[hubID] = MemoryGraphNode(
+            id: hubID,
+            kind: "cluster",
+            label: info.label,
+            clusterKey: clusterKey,
+            clusterLabel: info.label
+          )
+        }
+        for member in info.members {
+          addEdge(from: member, to: hubID, kind: "cluster", label: info.label)
+        }
       }
     }
 
     if let focusID {
       let fKey = focusID.uuidString
-      var keep = Set<String>([fKey])
-      for edge in edges where edge.from == fKey || edge.to == fKey {
-        keep.insert(edge.from)
-        keep.insert(edge.to)
+      if nodes[fKey] != nil {
+        let maxHops = max(1, min(focusHops, 2))
+        var adj: [String: Set<String>] = [:]
+        for edge in edges {
+          adj[edge.from, default: []].insert(edge.to)
+          adj[edge.to, default: []].insert(edge.from)
+        }
+        var keep = Set<String>([fKey])
+        var frontier = Set<String>([fKey])
+        for _ in 0..<maxHops {
+          var nextFrontier = Set<String>()
+          for node in frontier {
+            for nbr in adj[node, default: []] where !keep.contains(nbr) {
+              keep.insert(nbr)
+              nextFrontier.insert(nbr)
+            }
+          }
+          frontier = nextFrontier
+          if frontier.isEmpty { break }
+        }
+        edges = edges.filter { keep.contains($0.from) && keep.contains($0.to) }
+        nodes = nodes.filter { keep.contains($0.key) }
       }
-      edges = edges.filter { keep.contains($0.from) && keep.contains($0.to) }
-      nodes = nodes.filter { keep.contains($0.key) }
     }
 
     var deg: [String: Int] = [:]
@@ -701,7 +907,24 @@ public enum MemoryGraphBuilder {
       return copy
     }.sorted { $0.degree != $1.degree ? $0.degree > $1.degree : $0.id < $1.id }
 
-    return MemoryGraph(nodes: finalNodes, edges: edges, totalMemories: capped.count)
+    var finalClusterCounts: [String: (label: String, count: Int)] = [:]
+    for node in finalNodes where node.kind == "memory" {
+      if let ck = node.clusterKey, let cl = node.clusterLabel {
+        finalClusterCounts[ck] = (label: cl, count: (finalClusterCounts[ck]?.count ?? 0) + 1)
+      }
+    }
+    let clusters = finalClusterCounts.map {
+      MemoryGraphCluster(key: $0.key, label: $0.value.label, count: $0.value.count)
+    }.sorted { $0.count != $1.count ? $0.count > $1.count : $0.label < $1.label }
+
+    return MemoryGraph(
+      nodes: finalNodes,
+      edges: edges,
+      clusters: clusters,
+      totalMemories: capped.count,
+      autoSharedTags: autoSharedTags,
+      autoClusters: autoClusters
+    )
   }
 
   public static func neighbors(

@@ -29,6 +29,7 @@ public actor Scheduler {
   private let locksDir: URL
   private let outputsDir: URL
   private let ledger: RunLedger
+  public nonisolated let liveLogs: LiveRunLogBuffer
   private let secrets: any SecretProvider
   private let sqlHandler: SQLHandler?
   private let runner: PolyglotRunner
@@ -38,6 +39,7 @@ public actor Scheduler {
   private var dagMetadata: [String: DAGMetadata] = [:]
   private var taskToDAG: [String: String] = [:]
   private var runs: [String: Task<JobRunRecord, any Error>] = [:]
+  private var activeRecords: [String: JobRunRecord] = [:]
   private var slots: [PoolName: Int] = [:]
   private var waiting: [PoolName: [CheckedContinuation<Void, any Error>]] = [:]
   private var nextTicks: [String: Date] = [:]
@@ -58,6 +60,7 @@ public actor Scheduler {
     sqlHandler: SQLHandler? = nil,
     poolConcurrency: [PoolName: Int] = [:],
     runner: PolyglotRunner = PolyglotRunner(),
+    liveLogs: LiveRunLogBuffer = LiveRunLogBuffer(),
     onRunFinished: (@Sendable (JobRunRecord, JobSpec) async -> Void)? = nil
   ) throws {
     guard poolConcurrency.values.allSatisfy({ $0 > 0 }) else {
@@ -89,6 +92,7 @@ public actor Scheduler {
       )
     }
     self.ledger = try ledger ?? RunLedger(path: state.appending(path: "runs.sqlite3").path)
+    self.liveLogs = liveLogs
     self.secrets = secrets
     self.sqlHandler = sqlHandler
     self.runner = runner
@@ -275,6 +279,85 @@ public actor Scheduler {
     return try await enqueue(job, trigger: trigger, paramOverrides: paramOverrides).value
   }
 
+  /// Inserts a `running` row immediately and dispatches execution asynchronously.
+  public func triggerAsync(
+    jobID: String,
+    trigger: String = "web",
+    paramOverrides: [String: String] = [:],
+    tenant: String? = nil
+  ) async throws -> JobRunRecord {
+    guard let job = jobs[jobID], tenant == nil || job.spec.tenant == tenant else {
+      throw ArisooError.notFound("Job \(jobID)")
+    }
+    guard !stopping else { throw CancellationError() }
+    if runs[jobID] != nil, let existing = activeRecords[jobID] {
+      return existing
+    }
+    let startedAt = Date.now
+    let runID = UUID().uuidString
+    let initial = JobRunRecord(
+      runID: runID,
+      jobID: job.spec.id,
+      pool: job.spec.pool,
+      trigger: trigger,
+      status: .running,
+      startedAt: startedAt,
+      attempt: 1,
+      tenant: job.spec.tenant
+    )
+    try await ledger.recordStart(initial)
+    liveLogs.register(runID: runID, jobID: job.spec.id, startedAt: startedAt)
+    activeRecords[job.spec.id] = initial
+    _ = enqueue(
+      job,
+      trigger: trigger,
+      paramOverrides: paramOverrides,
+      preallocatedRunID: runID,
+      preallocatedStartedAt: startedAt
+    )
+    return initial
+  }
+
+  /// Reads live streaming logs if active, or persisted tail logs from SQLite.
+  public func runLogs(runID: String) async throws -> RunLogSnapshot? {
+    if let live = liveLogs.snapshot(runID: runID), live.live {
+      return live
+    }
+    let persisted = try await ledger.getRun(runID: runID)
+    if let cached = liveLogs.snapshot(runID: runID) {
+      guard let persisted else { return cached }
+      return RunLogSnapshot(
+        runID: persisted.runID,
+        jobID: persisted.jobID,
+        status: persisted.status,
+        startedAt: persisted.startedAt,
+        elapsedMs: persisted.durationMs ?? cached.elapsedMs,
+        exitCode: persisted.exitCode ?? cached.exitCode,
+        stdout: cached.stdout.isEmpty ? (persisted.stdoutTail ?? "") : cached.stdout,
+        stderr: cached.stderr.isEmpty ? (persisted.stderrTail ?? "") : cached.stderr,
+        live: persisted.status == .running,
+        summary: persisted.summary ?? cached.summary,
+        errorDetail: persisted.errorDetail ?? cached.errorDetail
+      )
+    }
+    guard let persisted else { return nil }
+    let elapsedMs = persisted.durationMs
+      ?? max(0, Date.now.timeIntervalSince(persisted.startedAt) * 1000.0)
+    return RunLogSnapshot(
+      runID: persisted.runID,
+      jobID: persisted.jobID,
+      status: persisted.status,
+      startedAt: persisted.startedAt,
+      elapsedMs: elapsedMs,
+      exitCode: persisted.exitCode,
+      stdout: persisted.stdoutTail ?? "",
+      stderr: persisted.stderrTail ?? "",
+      live: persisted.status == .running,
+      summary: persisted.summary,
+      errorDetail: persisted.errorDetail
+    )
+  }
+
   /// Triggers enabled jobs in dependency order and skips jobs whose prerequisites fail.
   public func triggerAll() async -> [JobRunRecord] {
     let generation = stopGeneration
@@ -406,7 +489,9 @@ public actor Scheduler {
     _ job: Job,
     trigger: String,
     skipReason: String? = nil,
-    paramOverrides: [String: String] = [:]
+    paramOverrides: [String: String] = [:],
+    preallocatedRunID: String? = nil,
+    preallocatedStartedAt: Date? = nil
   ) -> Task<JobRunRecord, any Error> {
     let id = job.spec.id
     if let run = runs[id] { return run }
@@ -414,9 +499,15 @@ public actor Scheduler {
     let run = Task(priority: priority) {
       defer { complete(job) }
       if let skipReason {
-        return try await skipped(job.spec, trigger: trigger, reason: skipReason)
+        return try await skipped(
+          job.spec, trigger: trigger, reason: skipReason,
+          runID: preallocatedRunID, startedAt: preallocatedStartedAt
+        )
       }
-      return try await execute(job, trigger: trigger, paramOverrides: paramOverrides)
+      return try await execute(
+        job, trigger: trigger, paramOverrides: paramOverrides,
+        preallocatedRunID: preallocatedRunID, preallocatedStartedAt: preallocatedStartedAt
+      )
     }
     runs[id] = run
     return run
@@ -424,6 +515,7 @@ public actor Scheduler {
 
   private func complete(_ job: Job) {
     runs.removeValue(forKey: job.spec.id)
+    activeRecords.removeValue(forKey: job.spec.id)
     if catchUp.remove(job.spec.id) != nil && started && !stopping {
       _ = enqueue(job, trigger: "schedule")
     }
@@ -452,21 +544,34 @@ public actor Scheduler {
   private func execute(
     _ job: Job,
     trigger: String,
-    paramOverrides: [String: String] = [:]
+    paramOverrides: [String: String] = [:],
+    preallocatedRunID: String? = nil,
+    preallocatedStartedAt: Date? = nil
   ) async throws -> JobRunRecord {
     let spec = job.spec
-    guard spec.enabled else { return try await skipped(spec, trigger: trigger, reason: "Disabled") }
+    guard spec.enabled else {
+      return try await skipped(
+        spec, trigger: trigger, reason: "Disabled",
+        runID: preallocatedRunID, startedAt: preallocatedStartedAt
+      )
+    }
     try await acquire(spec.pool)
     defer { release(spec.pool) }
     try Task.checkCancellation()
     guard let lock = try lockJob(spec.id) else {
-      return try await skipped(spec, trigger: trigger, reason: "Job lock is held")
+      return try await skipped(
+        spec, trigger: trigger, reason: "Job lock is held",
+        runID: preallocatedRunID, startedAt: preallocatedStartedAt
+      )
     }
     defer { close(lock) }
     if spec.pool == .heavy, let minimum = spec.minFreeMemoryMB,
       MemoryHeadroom.availableMemoryMB() < minimum
     {
-      return try await skipped(spec, trigger: trigger, reason: "Insufficient free memory")
+      return try await skipped(
+        spec, trigger: trigger, reason: "Insufficient free memory",
+        runID: preallocatedRunID, startedAt: preallocatedStartedAt
+      )
     }
 
     var attempt = 1
@@ -475,11 +580,24 @@ public actor Scheduler {
       : spec.params.merging(paramOverrides) { _, override in override }
     while true {
       try Task.checkCancellation()
-      let startedAt = Date.now
+      let usePreallocated = (attempt == 1 && preallocatedRunID != nil)
+      let startedAt = usePreallocated ? (preallocatedStartedAt ?? Date.now) : Date.now
       let started = ContinuousClock.now
-      let runID = UUID().uuidString
+      let runID = usePreallocated ? (preallocatedRunID ?? UUID().uuidString) : UUID().uuidString
       let dagID = taskToDAG[spec.id] ?? (spec.id.split(separator: "/").first.map(String.init) ?? spec.id)
       let ledgerRef = ledger
+      let logsRef = liveLogs
+      if !usePreallocated {
+        logsRef.register(runID: runID, jobID: spec.id, startedAt: startedAt)
+      }
+      let startRecord = JobRunRecord(
+        runID: runID, jobID: spec.id, pool: spec.pool, trigger: trigger,
+        status: .running, startedAt: startedAt, attempt: attempt, tenant: spec.tenant
+      )
+      activeRecords[spec.id] = startRecord
+      if !usePreallocated {
+        try await ledger.recordStart(startRecord)
+      }
       let context = JobContext(
         jobID: spec.id,
         runID: runID,
@@ -496,19 +614,18 @@ public actor Scheduler {
         },
         xcomPull: { taskID, key in
           try await ledgerRef.pullXCom(dagID: dagID, runID: nil, taskID: taskID, key: key)
-        }
+        },
+        onStdout: { text in logsRef.appendStdout(runID: runID, text: text) },
+        onStderr: { text in logsRef.appendStderr(runID: runID, text: text) }
       )
-      try await ledger.recordStart(JobRunRecord(
-        runID: runID, jobID: spec.id, pool: spec.pool, trigger: trigger,
-        status: .running, startedAt: startedAt, attempt: attempt, tenant: spec.tenant
-      ))
       var status: JobRunStatus
       var result: JobExecutionResult?
       var detail: String?
       do {
         try Task.checkCancellation()
         result = try await Self.run(
-          job, context: context, secrets: secrets, sqlHandler: sqlHandler, runner: runner
+          job, context: context, secrets: secrets, sqlHandler: sqlHandler,
+          runner: runner, liveLogs: logsRef
         )
         status = result?.ok == true ? .succeeded : .failed
         detail = result?.errorDetail
@@ -527,14 +644,33 @@ public actor Scheduler {
       }
 
       let elapsed = started.duration(to: .now).components
+      let finishedAt = Date.now
+      let finalStdoutTail = result.flatMap { $0.stdoutTail.isEmpty ? nil : $0.stdoutTail }
+      let finalStderrTail = result.flatMap { $0.stderrTail.isEmpty ? nil : $0.stderrTail }
       let record = JobRunRecord(
         runID: runID, jobID: spec.id, pool: spec.pool, trigger: trigger,
-        status: status, startedAt: startedAt, finishedAt: .now,
+        status: status, startedAt: startedAt, finishedAt: finishedAt,
         durationMs: Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15,
         attempt: attempt, exitCode: result?.exitCode, summary: result?.summary, errorDetail: detail,
-        stdoutTail: result.flatMap { $0.stdoutTail.isEmpty ? nil : $0.stdoutTail },
-        stderrTail: result.flatMap { $0.stderrTail.isEmpty ? nil : $0.stderrTail },
+        stdoutTail: finalStdoutTail ?? {
+          let s = logsRef.snapshot(runID: runID)?.stdout ?? ""
+          return s.isEmpty ? nil : s
+        }(),
+        stderrTail: finalStderrTail ?? {
+          let s = logsRef.snapshot(runID: runID)?.stderr ?? ""
+          return s.isEmpty ? nil : s
+        }(),
         tenant: spec.tenant
+      )
+      logsRef.finish(
+        runID: runID,
+        status: status,
+        finishedAt: finishedAt,
+        exitCode: result?.exitCode,
+        stdoutTail: finalStdoutTail,
+        stderrTail: finalStderrTail,
+        summary: result?.summary,
+        errorDetail: detail
       )
       try await ledger.recordFinish(record)
       if let onRunFinished {
@@ -558,11 +694,19 @@ public actor Scheduler {
     context: JobContext,
     secrets: any SecretProvider,
     sqlHandler: SQLHandler?,
-    runner: PolyglotRunner
+    runner: PolyglotRunner,
+    liveLogs: LiveRunLogBuffer
   ) async throws -> JobExecutionResult {
     let spec = job.spec
     guard spec.kind == .swift || spec.kind == .sql else {
-      return try await runner.run(spec, context: context, secrets: secrets)
+      let runID = context.runID
+      return try await runner.run(
+        spec,
+        context: context,
+        secrets: secrets,
+        onStdout: { text in liveLogs.appendStdout(runID: runID, text: text) },
+        onStderr: { text in liveLogs.appendStderr(runID: runID, text: text) }
+      )
     }
     // In-process handlers must cooperate with cancellation before their pool slot can be reused.
     return try await withThrowingTaskGroup(of: JobExecutionResult.self) { group in
@@ -587,14 +731,19 @@ public actor Scheduler {
   }
 
   private func skipped(
-    _ spec: JobSpec, trigger: String, reason: String
+    _ spec: JobSpec, trigger: String, reason: String,
+    runID: String? = nil, startedAt: Date? = nil
   ) async throws -> JobRunRecord {
     let now = Date.now
+    let id = runID ?? UUID().uuidString
     let record = JobRunRecord(
-      runID: UUID().uuidString, jobID: spec.id, pool: spec.pool, trigger: trigger,
-      status: .skipped, startedAt: now, finishedAt: now, durationMs: 0, summary: reason,
+      runID: id, jobID: spec.id, pool: spec.pool, trigger: trigger,
+      status: .skipped, startedAt: startedAt ?? now, finishedAt: now, durationMs: 0, summary: reason,
       tenant: spec.tenant
     )
+    if runID != nil {
+      liveLogs.finish(runID: id, status: .skipped, finishedAt: now, summary: reason)
+    }
     try await ledger.recordFinish(record)
     return record
   }

@@ -45,6 +45,14 @@ public actor RunLedger {
         description TEXT,
         updated_at REAL NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS freshness_slas (
+        source TEXT NOT NULL PRIMARY KEY,
+        job TEXT,
+        max_age_minutes INTEGER,
+        disabled INTEGER NOT NULL DEFAULT 0,
+        note TEXT,
+        updated_at REAL NOT NULL
+      );
       """)
     try database.execute("BEGIN IMMEDIATE")
     do {
@@ -141,6 +149,93 @@ public actor RunLedger {
   /// Returns the most recent attempt for one job.
   public func lastRun(for jobID: String) throws -> JobRunRecord? {
     try recentRuns(jobID: jobID, limit: 1).first
+  }
+
+  /// Looks up a single job attempt by `run_id`.
+  public func getRun(runID: String) throws -> JobRunRecord? {
+    try database.statement("""
+      SELECT run_id, job_id, pool, trigger, status, started_at, finished_at,
+        duration_ms, attempt, exit_code, summary, error_detail, stdout_tail, stderr_tail, tenant
+      FROM job_runs WHERE run_id = ? LIMIT 1
+      """, bindings: [.text(runID)]) { statement in
+      guard try database.step(statement) == SQLITE_ROW else { return nil }
+      guard let foundID = Self.text(statement, 0), let jobID = Self.text(statement, 1),
+        let pool = Self.text(statement, 2).flatMap(PoolName.init(rawValue:)),
+        let trigger = Self.text(statement, 3),
+        let status = Self.text(statement, 4).flatMap(JobRunStatus.init(rawValue:))
+      else { throw ArisooError.invalidData("Invalid job run in ledger") }
+      return JobRunRecord(
+        runID: foundID,
+        jobID: jobID,
+        pool: pool,
+        trigger: trigger,
+        status: status,
+        startedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 5)),
+        finishedAt: Self.real(statement, 6).map(Date.init(timeIntervalSince1970:)),
+        durationMs: Self.real(statement, 7),
+        attempt: Int(sqlite3_column_int64(statement, 8)),
+        exitCode: sqlite3_column_type(statement, 9) == SQLITE_NULL
+          ? nil : sqlite3_column_int(statement, 9),
+        summary: Self.text(statement, 10),
+        errorDetail: Self.text(statement, 11),
+        stdoutTail: Self.text(statement, 12),
+        stderrTail: Self.text(statement, 13),
+        tenant: Self.text(statement, 14)
+      )
+    }
+  }
+
+  /// Lists persisted SQLite fallback freshness SLA overrides.
+  public func listFreshnessSLAs() throws -> [FreshnessSLARecord] {
+    try database.statement("""
+      SELECT source, job, max_age_minutes, disabled, note
+      FROM freshness_slas ORDER BY source ASC
+      """, bindings: []) { statement in
+      var out: [FreshnessSLARecord] = []
+      while try database.step(statement) == SQLITE_ROW {
+        guard let source = Self.text(statement, 0) else { continue }
+        let disabled = sqlite3_column_int64(statement, 3) != 0
+        let rawMaxAge: Int? = sqlite3_column_type(statement, 2) == SQLITE_NULL
+          ? nil : Int(sqlite3_column_int64(statement, 2))
+        let isDisabled = disabled || rawMaxAge == nil || (rawMaxAge ?? 0) <= 0
+        out.append(FreshnessSLARecord(
+          source: source,
+          job: Self.text(statement, 1),
+          maxAgeMinutes: isDisabled ? 0 : (rawMaxAge ?? 0),
+          slaDisabled: isDisabled,
+          note: Self.text(statement, 4)
+        ))
+      }
+      return out
+    }
+  }
+
+  /// Inserts or updates a freshness SLA expectation in SQLite fallback storage.
+  public func upsertFreshnessSLA(_ record: FreshnessSLARecord) throws {
+    let source = record.source.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !source.isEmpty else {
+      throw ArisooError.invalidConfig("Freshness SLA source must not be empty.")
+    }
+    let disabled = record.slaDisabled || record.maxAgeMinutes <= 0
+    try database.statement("""
+      INSERT INTO freshness_slas (source, job, max_age_minutes, disabled, note, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(source) DO UPDATE SET
+        job = excluded.job,
+        max_age_minutes = excluded.max_age_minutes,
+        disabled = excluded.disabled,
+        note = excluded.note,
+        updated_at = excluded.updated_at
+      """, bindings: [
+        .text(source),
+        record.job.map(Value.text) ?? .null,
+        disabled ? .null : .integer(Int64(record.maxAgeMinutes)),
+        .integer(disabled ? 1 : 0),
+        record.note.map(Value.text) ?? .null,
+        .real(Date.now.timeIntervalSince1970),
+      ]) { statement in
+        _ = try database.step(statement)
+      }
   }
 
   /// Transitions orphaned running attempts to failed without skewing duration metrics.

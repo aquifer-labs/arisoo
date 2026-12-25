@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "arisoo": {
+      "command": "/usr/local/bin/arisoo",
+      "args": [
+        "mcp",
+        "--stdio",
+        "--profile",
+        "readonly",
+        "--config",
+        "arisoo.toml"
+      ]
+    }
+  }
+}

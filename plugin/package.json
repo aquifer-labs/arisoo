@@ -1,0 +1,26 @@
+{
+  "name": "arisoo",
+  "version": "0.4.2",
+  "description": "Unified RBAC-scoped DuckLake/DuckDB lakehouse MCP server and Pi extension.",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "arisoo",
+    "ducklake",
+    "duckdb",
+    "mcp"
+  ],
+  "homepage": "https://github.com/principalwater/arisoo",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/principalwater/arisoo.git"
+  },
+  "pi": {
+    "extensions": [
+      "./pi/index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  }
+}

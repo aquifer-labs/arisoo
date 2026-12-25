@@ -13,6 +13,8 @@ public struct JobContext: Sendable, Codable {
   public let outputPath: String
   private let xcomPushHandler: (@Sendable (String, JSONValue) async throws -> Void)?
   private let xcomPullHandler: (@Sendable (String?, String) async throws -> JSONValue?)?
+  private let stdoutLogHandler: (@Sendable (String) -> Void)?
+  private let stderrLogHandler: (@Sendable (String) -> Void)?
 
   public init(
     jobID: String,
@@ -24,7 +26,9 @@ public struct JobContext: Sendable, Codable {
     timestampUTC: String = Date.now.ISO8601Format(),
     outputPath: String,
     xcomPush: (@Sendable (String, JSONValue) async throws -> Void)? = nil,
-    xcomPull: (@Sendable (String?, String) async throws -> JSONValue?)? = nil
+    xcomPull: (@Sendable (String?, String) async throws -> JSONValue?)? = nil,
+    onStdout: (@Sendable (String) -> Void)? = nil,
+    onStderr: (@Sendable (String) -> Void)? = nil
   ) {
     self.jobID = jobID
     self.runID = runID
@@ -36,6 +40,8 @@ public struct JobContext: Sendable, Codable {
     self.outputPath = outputPath
     self.xcomPushHandler = xcomPush
     self.xcomPullHandler = xcomPull
+    self.stdoutLogHandler = onStdout
+    self.stderrLogHandler = onStderr
   }
 
   public init(from decoder: any Decoder) throws {
@@ -50,6 +56,8 @@ public struct JobContext: Sendable, Codable {
     outputPath = try values.decode(String.self, forKey: .outputPath)
     xcomPushHandler = nil
     xcomPullHandler = nil
+    stdoutLogHandler = nil
+    stderrLogHandler = nil
   }
 
   public func encode(to encoder: any Encoder) throws {
@@ -78,6 +86,16 @@ public struct JobContext: Sendable, Codable {
       return nil
     }
     return try await xcomPullHandler(taskID, key)
+  }
+
+  /// Appends an incremental stdout chunk to the active run's live log buffer.
+  public func logStdout(_ text: String) {
+    stdoutLogHandler?(text)
+  }
+
+  /// Appends an incremental stderr chunk to the active run's live log buffer.
+  public func logStderr(_ text: String) {
+    stderrLogHandler?(text)
   }
 
   private enum CodingKeys: String, CodingKey {

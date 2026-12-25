@@ -151,6 +151,7 @@ public struct FreshnessStatus: Sendable, Codable, Equatable {
   public let maxAgeMinutes: Int?
   public let isStale: Bool
   public let detail: String?
+  public let slaDisabled: Bool
 
   public init(
     model: String,
@@ -158,7 +159,8 @@ public struct FreshnessStatus: Sendable, Codable, Equatable {
     ageMinutes: Double?,
     maxAgeMinutes: Int?,
     isStale: Bool,
-    detail: String? = nil
+    detail: String? = nil,
+    slaDisabled: Bool = false
   ) {
     self.model = model
     self.latestTimestamp = latestTimestamp
@@ -166,6 +168,41 @@ public struct FreshnessStatus: Sendable, Codable, Equatable {
     self.maxAgeMinutes = maxAgeMinutes
     self.isStale = isStale
     self.detail = detail
+    self.slaDisabled = slaDisabled
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    model = try container.decode(String.self, forKey: .model)
+    latestTimestamp = try container.decodeIfPresent(String.self, forKey: .latestTimestamp)
+    ageMinutes = try container.decodeIfPresent(Double.self, forKey: .ageMinutes)
+    maxAgeMinutes = try container.decodeIfPresent(Int.self, forKey: .maxAgeMinutes)
+    isStale = try container.decode(Bool.self, forKey: .isStale)
+    detail = try container.decodeIfPresent(String.self, forKey: .detail)
+    slaDisabled = try container.decodeIfPresent(Bool.self, forKey: .slaDisabled) ?? false
+  }
+}
+
+/// Configurable freshness SLA expectation persisted in DuckLake or SQLite fallback.
+public struct FreshnessSLARecord: Sendable, Codable, Equatable {
+  public let source: String
+  public let job: String?
+  public let maxAgeMinutes: Int
+  public let slaDisabled: Bool
+  public let note: String?
+
+  public init(
+    source: String,
+    job: String? = nil,
+    maxAgeMinutes: Int,
+    slaDisabled: Bool = false,
+    note: String? = nil
+  ) {
+    self.source = source
+    self.job = job
+    self.maxAgeMinutes = maxAgeMinutes
+    self.slaDisabled = slaDisabled
+    self.note = note
   }
 }
 

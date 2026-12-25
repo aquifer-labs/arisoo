@@ -270,7 +270,45 @@ struct ArisooEngineTests {
       ))
       Issue.record("An invalid secret was accepted.")
     } catch {
-      #expect(!String(describing: error).contains("example-secret"))
+      let msg = String(describing: error)
+      #expect(!msg.contains("example-secret"))
+      #expect(msg.contains("DuckDB startup statement 1 failed."))
+      #expect(msg.lowercased().contains("secret") || msg.lowercased().contains("nonexistent"))
+    }
+  }
+
+  @Test func sanitizerRedactsCredentialsWhilePreservingDiagnostics() throws {
+    let raw = """
+      Catalog Error: Table with name rag_document_chunk does not exist!
+      LINE 1: SELECT * FROM docs.rag_document_chunk
+      Connection postgres://homelab:s3cr3tPass@127.0.0.1:5433/db failed with password=foo_bar secret='my_secret' token="tok123" PGPASSWORD=envpw
+      CREATE SECRET x (TYPE postgres, PASSWORD 'duck''pw', USER 'homelab')
+      """
+    let clean = DuckDBErrorSanitizer.sanitize(raw, additionalSecrets: ["duck'pw"])
+    #expect(clean.contains("Catalog Error: Table with name rag_document_chunk does not exist!"))
+    #expect(clean.contains("LINE 1: SELECT * FROM docs.rag_document_chunk"))
+    #expect(clean.contains("postgres://homelab:[REDACTED]@127.0.0.1:5433/db"))
+    #expect(clean.contains("USER 'homelab'"))
+    #expect(!clean.contains("s3cr3tPass"))
+    #expect(!clean.contains("foo_bar"))
+    #expect(!clean.contains("my_secret"))
+    #expect(!clean.contains("tok123"))
+    #expect(!clean.contains("envpw"))
+    #expect(!clean.contains("duck''pw"))
+    #expect(!clean.contains("duck'pw"))
+  }
+
+  @Test func diagnosticsRemainActionableWhenPostgresSecretConfigured() async throws {
+    let engine = try ArisooEngine(config: .init(
+      attachStatements: ["CREATE OR REPLACE TEMPORARY SECRET arisoo_pg_test (TYPE postgres, PASSWORD 'top-secret-value')"]
+    ))
+    defer { Task { await engine.close() } }
+    do {
+      _ = try await engine.query("SELECT * FROM docs.nonexistent_table_check LIMIT 10")
+      Issue.record("Expected Catalog Error for missing table.")
+    } catch ArisooError.databaseError(let message) {
+      #expect(message.contains("Catalog Error") || message.contains("does not exist"))
+      #expect(!message.contains("top-secret-value"))
     }
   }
 

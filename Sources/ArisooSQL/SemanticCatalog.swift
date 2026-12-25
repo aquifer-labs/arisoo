@@ -18,11 +18,44 @@ public struct SemanticCatalog: Sendable {
     public let sqlFile: String?
     public let sqlSHA256: String?
     public let parameters: [String]?
+    public let model: String?
 
     enum CodingKeys: String, CodingKey {
-      case id, title, description, tenant, domain, classification, parameters
+      case id, title, description, tenant, domain, classification, parameters, model
       case sqlFile = "sql_file"
       case sqlSHA256 = "sql_sha256"
+    }
+
+    /// Backing `schema.table` (or `catalog.schema.table`) from explicit `model` or `Model: ...` doc note.
+    public var targetModel: String? {
+      if let explicit = model?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+        return explicit
+      }
+      let pattern = #/\bModel:\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){1,2})/#
+      return description.firstMatch(of: pattern).map { String($0.output.1) }
+    }
+
+    /// Emits a valid catalog-qualified preview query for Workbench.
+    public func previewSQL(catalogAlias: String, limit: Int = 100) -> String? {
+      guard let target = targetModel else { return nil }
+      let parts = target.split(separator: ".").map(String.init)
+      let qualifiedParts: [String]
+      if parts.count == 3 {
+        qualifiedParts = parts
+      } else if parts.count == 2 {
+        qualifiedParts = [catalogAlias] + parts
+      } else {
+        return nil
+      }
+      let rendered = qualifiedParts.map(Self.formatIdentifier).joined(separator: ".")
+      return "SELECT * FROM \(rendered) LIMIT \(max(1, limit));"
+    }
+
+    private static func formatIdentifier(_ name: String) -> String {
+      if name.wholeMatch(of: /[A-Za-z_][A-Za-z0-9_]*/) != nil {
+        return name
+      }
+      return "\"\(name.replacing("\"", with: "\"\""))\""
     }
   }
 
@@ -42,8 +75,11 @@ public struct SemanticCatalog: Sendable {
     var identities = Set<[String]>()
     for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
     where ["json", "yaml", "yml"].contains(url.pathExtension.lowercased()) {
-      let attributes = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-      guard url.resolvingSymlinksInPath() == url, attributes.isRegularFile == true,
+      let attributes = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+      let resolved = url.resolvingSymlinksInPath()
+      guard attributes.isSymbolicLink != true,
+        resolved.path.hasPrefix(self.directory.path + "/"),
+        attributes.isRegularFile == true,
         let size = attributes.fileSize, size <= 1024 * 1024
       else { throw ArisooError.invalidConfig("Invalid semantic manifest file.") }
       let data = try Data(contentsOf: url)

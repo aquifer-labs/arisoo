@@ -323,7 +323,10 @@ struct DataFreshnessJob: ArisooJob {
                last_data,
                max_age_minutes,
                round(epoch(now() - last_seen) / 60.0, 1)                         AS age_minutes,
-               coalesce(epoch(now() - last_seen) / 60.0 > max_age_minutes, TRUE) AS is_stale
+               CASE
+                 WHEN max_age_minutes IS NULL OR max_age_minutes <= 0 THEN FALSE
+                 ELSE coalesce(epoch(now() - last_seen) / 60.0 > max_age_minutes, TRUE)
+               END                                                               AS is_stale
         FROM seen
         """
     } else {
@@ -352,7 +355,10 @@ struct DataFreshnessJob: ArisooJob {
                last_data,
                max_age_minutes,
                round(epoch(now() - last_seen) / 60.0, 1)                         AS age_minutes,
-               coalesce(epoch(now() - last_seen) / 60.0 > max_age_minutes, TRUE) AS is_stale
+               CASE
+                 WHEN max_age_minutes IS NULL OR max_age_minutes <= 0 THEN FALSE
+                 ELSE coalesce(epoch(now() - last_seen) / 60.0 > max_age_minutes, TRUE)
+               END                                                               AS is_stale
         FROM seen
         """
     }

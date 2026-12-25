@@ -1,0 +1,36 @@
+{
+  "name": "arisoo",
+  "version": "0.4.2",
+  "description": "Unified RBAC-scoped DuckLake/DuckDB lakehouse MCP server and skill bundle.",
+  "author": {
+    "name": "arisoo contributors"
+  },
+  "homepage": "https://github.com/principalwater/arisoo",
+  "repository": "https://github.com/principalwater/arisoo",
+  "license": "MIT",
+  "keywords": [
+    "arisoo",
+    "ducklake",
+    "duckdb",
+    "mcp",
+    "lakehouse",
+    "rbac"
+  ],
+  "skills": "./skills",
+  "interface": {
+    "displayName": "Arisoo",
+    "shortDescription": "RBAC-scoped DuckLake/DuckDB MCP & lakehouse tools",
+    "longDescription": "Connects Codex to Arisoo via declarative [mcp.profiles.<name>] RBAC rules enforced fail-closed across SQL, catalog discovery, semantic metrics, and evidence search.",
+    "developerName": "arisoo contributors",
+    "category": "Data",
+    "capabilities": [
+      "Instructions"
+    ],
+    "defaultPrompt": [
+      "Discover tables in Arisoo with arisoo_catalog.",
+      "Run a bounded SQL query with arisoo_query.",
+      "Check model freshness with arisoo_freshness."
+    ],
+    "brandColor": "#5B5BD6"
+  }
+}

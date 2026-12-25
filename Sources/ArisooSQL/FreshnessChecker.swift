@@ -41,13 +41,17 @@ public enum FreshnessChecker {
         scopeKeyByName[name] = scopeKey
       }
       if let limit = model.freshnessMaxAgeMinutes {
-        guard limit >= 0 else {
-          throw ArisooError.invalidConfig("Negative freshness threshold for '\(model.name)'.")
-        }
+        let disabled = limit <= 0
+        let normalizedLimit = disabled ? 0 : limit
         let prior = entries[name]
         entries[name] = Expectation(
-          name: model.name, maxAge: limit, observation: prior?.observation,
-          stale: prior?.maxAge == limit ? prior?.stale : nil, detail: prior?.detail)
+          name: model.name,
+          maxAge: normalizedLimit,
+          slaDisabled: disabled,
+          observation: prior?.observation,
+          stale: disabled ? false : (prior?.maxAge == normalizedLimit ? prior?.stale : nil),
+          detail: prior?.detail
+        )
       }
     }
 
@@ -86,11 +90,30 @@ public enum FreshnessChecker {
       }
 
       let age = observation.age ?? observation.timestamp.flatMap { ageMinutes($0, now: now) }
-      let stale = entry.stale ?? age.map { $0 > Double(entry.maxAge) } ?? true
-      let detail = entry.detail ?? (age == nil ? "No usable freshness observation." : nil)
-      observations.append(FreshnessStatus(
-        model: entry.name, latestTimestamp: observation.timestamp, ageMinutes: age,
-        maxAgeMinutes: entry.maxAge, isStale: stale, detail: detail))
+      if entry.slaDisabled {
+        let detail = entry.detail ?? "SLA disabled (job status monitored only)"
+        observations.append(FreshnessStatus(
+          model: entry.name,
+          latestTimestamp: observation.timestamp,
+          ageMinutes: age,
+          maxAgeMinutes: 0,
+          isStale: false,
+          detail: detail,
+          slaDisabled: true
+        ))
+      } else {
+        let stale = entry.stale ?? age.map { $0 > Double(entry.maxAge) } ?? true
+        let detail = entry.detail ?? (age == nil ? "No usable freshness observation." : nil)
+        observations.append(FreshnessStatus(
+          model: entry.name,
+          latestTimestamp: observation.timestamp,
+          ageMinutes: age,
+          maxAgeMinutes: entry.maxAge,
+          isStale: stale,
+          detail: detail,
+          slaDisabled: false
+        ))
+      }
     }
     return observations.sorted {
       if $0.isStale != $1.isStale { return $0.isStale }
@@ -106,6 +129,7 @@ public enum FreshnessChecker {
   private struct Expectation {
     let name: String
     let maxAge: Int
+    let slaDisabled: Bool
     let observation: Observation?
     let stale: Bool?
     let detail: String?
@@ -123,6 +147,7 @@ public enum FreshnessChecker {
       columns.firstIndex(of: "latest_timestamp") ?? columns.firstIndex(of: "last_seen")
     let age = columns.firstIndex(of: "age_minutes")
     let stale = columns.firstIndex(of: "is_stale")
+    let disabledCol = columns.firstIndex(of: "disabled") ?? columns.firstIndex(of: "sla_disabled")
     let detail = columns.firstIndex(of: "detail") ?? columns.firstIndex(of: "note")
     var result: [String: Expectation] = [:]
     for row in table.rows {
@@ -130,21 +155,50 @@ public enum FreshnessChecker {
         guard let index, row.indices.contains(index), row[index] != .null else { return nil }
         return row[index]
       }
-      guard let name = cell(model)?.textRepresentation, !name.isEmpty,
-        let rawLimit = cell(limit)?.textRepresentation, let maxAge = Int(rawLimit), maxAge >= 0
-      else { throw ArisooError.invalidData("Invalid freshness expectation row.") }
+      guard let name = cell(model)?.textRepresentation, !name.isEmpty else {
+        throw ArisooError.invalidData("Invalid freshness expectation row.")
+      }
+      let explicitDisabled: Bool
+      if let dCell = cell(disabledCol) {
+        switch dCell {
+        case .bool(let flag): explicitDisabled = flag
+        case .int64(let num): explicitDisabled = num != 0
+        default:
+          let text = dCell.textRepresentation.lowercased()
+          explicitDisabled = text == "true" || text == "1" || text == "yes"
+        }
+      } else {
+        explicitDisabled = false
+      }
+      let parsedLimit: Int?
+      if let rawCell = cell(limit) {
+        let rawText = rawCell.textRepresentation.trimmingCharacters(in: .whitespaces)
+        if let intVal = Int(rawText) {
+          parsedLimit = intVal
+        } else if let doubleVal = Double(rawText), doubleVal.isFinite {
+          parsedLimit = Int(doubleVal)
+        } else {
+          throw ArisooError.invalidData("Invalid freshness expectation row.")
+        }
+      } else {
+        parsedLimit = nil
+      }
+      let slaDisabled = explicitDisabled || parsedLimit == nil || (parsedLimit ?? 0) <= 0
+      let maxAge = slaDisabled ? 0 : (parsedLimit ?? 0)
       let observation = timestamp != nil || age != nil || stale != nil
         ? Observation(timestamp: cell(timestamp)?.textRepresentation, age: number(cell(age)))
         : nil
       let isStale: Bool?
-      if case .bool(let value) = cell(stale) {
+      if slaDisabled {
+        isStale = false
+      } else if case .bool(let value) = cell(stale) {
         isStale = value
       } else {
         isStale = nil
       }
       let entry = Expectation(
-        name: name, maxAge: maxAge, observation: observation, stale: isStale,
-        detail: cell(detail)?.textRepresentation)
+        name: name, maxAge: maxAge, slaDisabled: slaDisabled, observation: observation,
+        stale: isStale, detail: cell(detail)?.textRepresentation)
       guard result.updateValue(entry, forKey: name.lowercased()) == nil else {
         throw ArisooError.invalidData("Duplicate freshness expectation for '\(name)'.")
       }

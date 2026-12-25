@@ -52,7 +52,49 @@ enum EmbeddedUIScript {
         const d = new Date(iso);
         return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
       };
-      const quoteIdent = v => '"' + String(v).replaceAll('"', '""') + '"';
+      const SQL_RESERVED = new Set([
+        'ALL','ANALYSE','ANALYZE','AND','ANY','ARRAY','AS','ASC','ASYMMETRIC','BOTH','CASE','CAST',
+        'CHECK','COLLATE','COLUMN','CONSTRAINT','CREATE','CROSS','DEFAULT','DEFERRABLE','DESC',
+        'DISTINCT','DO','ELSE','END','EXCEPT','FALSE','FETCH','FOR','FOREIGN','FROM','FULL','GRANT',
+        'GROUP','HAVING','ILIKE','IN','INITIALLY','INNER','INTERSECT','INTO','IS','JOIN','LATERAL',
+        'LEADING','LEFT','LIKE','LIMIT','NATURAL','NOT','NULL','OFFSET','ON','ONLY','OR','ORDER',
+        'OUTER','OVER','PIVOT','PLACING','PRIMARY','QUALIFY','REFERENCES','RETURNING','RIGHT',
+        'SELECT','SESSION_USER','SOME','SYMMETRIC','TABLE','THEN','TO','TRAILING','TRUE','UNION',
+        'UNIQUE','UNPIVOT','USER','USING','VARIADIC','WHEN','WHERE','WINDOW','WITH','EXCLUDE','REPLACE','WITHOUT'
+      ]);
+      const formatSqlIdent = v => {
+        const s = String(v ?? '');
+        if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && !SQL_RESERVED.has(s.toUpperCase())) return s;
+        return '"' + s.replaceAll('"', '""') + '"';
+      };
+      const formatQualifiedIdent = (schema, table) =>
+        schema ? `${formatSqlIdent(schema)}.${formatSqlIdent(table)}` : formatSqlIdent(table);
+      const quoteIdent = formatSqlIdent;
+      async function copyText(text, label = 'Copied') {
+        const s = String(text ?? '');
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(s);
+            toast(label);
+            return true;
+          }
+        } catch (_) {}
+        try {
+          const ta = el('textarea');
+          ta.value = s;
+          ta.style.position = 'fixed';
+          ta.style.left = '-9999px';
+          document.body.append(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+          toast(label);
+          return true;
+        } catch (_) {
+          toast('Copy failed', true);
+          return false;
+        }
+      }
       const statusTone = s => {
         const k = String(s || '').toLowerCase();
         if (['ok', 'healthy', 'succeeded', 'fresh', 'pass', 'available', 'active'].includes(k)) return 'ok';
@@ -319,11 +361,14 @@ enum EmbeddedUIScript {
         dagPan: { x: 24, y: 32 },
         wbTabs: [],
         wbTabIdx: 0,
+        wbCatalog: '',
+        wbCatalogs: [],
         wbLimit: '100',
         wbOut: 'tree',
         wbOpIdx: 0,
         wbFlowFit: false,
         wbQueryResult: null,
+        wbQueryError: null,
         wbExplainResult: null,
         wbDiff: null,
         wbSortCol: -1,
@@ -335,6 +380,10 @@ enum EmbeddedUIScript {
         pipeSelRun: null,
         pipeInspTab: 'logs',
         pipeRunAllConfirm: false,
+        pipeLiveLog: null,
+        pipeLivePollId: null,
+        pipeElapsedId: null,
+        pipePendingJobs: new Set(),
         memView: 'list',
         memState: 'active',
         memCol: '',
@@ -359,13 +408,20 @@ enum EmbeddedUIScript {
         memGraphFocus: null,
         memGraphZoom: 1,
         memGraphPan: { x: 24, y: 24 },
-        memEdgeTypes: { relation: true, supersedes: true, evidence: true, shared_tag: false },
+        memGraphAutoClustered: false,
+        memEdgeTypes: { relation: true, supersedes: true, evidence: true, shared_tag: false, clusters: true },
         memoryRenderSeq: 0,
         compIdx: -1,
         compHits: [],
         setSec: 'tenants',
         opsRenderSeq: 0,
         secConfirmKey: null,
+        secNamespace: '',
+        secSearch: '',
+        secRevealed: new Map(),
+        secTickId: null,
+        unlockHint: null,
+        mcpProfiles: [],
         varConfirmKey: null,
         xcomConfirmKey: null,
         cmdItems: [],
@@ -440,6 +496,7 @@ enum EmbeddedUIScript {
 
         const finish = () => {
           bg.hidden = true;
+          panel.classList.remove('expanded');
           if (cur.borrowedNode && cur.returnMarker && cur.returnMarker.parentNode) {
             cur.borrowedNode.classList.remove('in-sheet');
             if (cur.wasHidden) cur.borrowedNode.hidden = true;
@@ -506,35 +563,97 @@ enum EmbeddedUIScript {
         if (e.target === byId('sheet-bg')) closeSheet();
       });
 
-      // Drag-to-dismiss gesture on #sheet-handle
+      // Drag-to-dismiss AND drag-to-expand gesture on BOTH #sheet-handle-wrap AND .sheet-head (pointer + touch fallback for iOS Safari)
       (() => {
-        const handle = byId('sheet-handle');
         const panel = byId('sheet-panel');
-        if (!handle || !panel) return;
+        const handleWrap = byId('sheet-handle-wrap') || byId('sheet-handle');
+        const head = panel?.querySelector('.sheet-head');
+        const targets = [handleWrap, head].filter(Boolean);
+        if (!panel || !targets.length) return;
         let drag = null;
-        handle.addEventListener('pointerdown', e => {
-          if (!sheetState) return;
-          try { handle.setPointerCapture(e.pointerId); } catch (_) {}
-          drag = { startY: e.clientY, startT: performance.now(), dy: 0 };
+        let activeSource = null;
+
+        const isInteractive = t => Boolean(t?.closest?.('button, a, input, select, textarea'));
+        const begin = (clientY, isTouch) => {
+          if (!sheetState) return false;
+          drag = {
+            startY: clientY,
+            lastY: clientY,
+            startT: performance.now(),
+            dy: 0,
+            wasExpanded: panel.classList.contains('expanded'),
+            isTouch,
+          };
           panel.classList.add('dragging');
-        });
-        handle.addEventListener('pointermove', e => {
-          if (!drag) return;
-          drag.dy = Math.max(0, e.clientY - drag.startY);
-          panel.style.transform = `translateY(${drag.dy}px)`;
-        });
-        const finishDrag = () => {
-          if (!drag) return;
-          const elapsed = Math.max(1, performance.now() - drag.startT);
-          const velocity = drag.dy / elapsed;
-          const shouldClose = drag.dy > 110 || velocity > 0.5;
-          drag = null;
-          panel.classList.remove('dragging');
-          if (shouldClose) closeSheet();
-          else panel.style.transform = '';
+          return true;
         };
-        handle.addEventListener('pointerup', finishDrag);
-        handle.addEventListener('pointercancel', finishDrag);
+        const move = clientY => {
+          if (!drag) return;
+          drag.lastY = clientY;
+          const rawDy = clientY - drag.startY;
+          drag.dy = rawDy;
+          if (rawDy >= 0) {
+            panel.style.transform = `translateY(${rawDy}px)`;
+          } else {
+            // Subtle rubber-band pull upward
+            const resist = -Math.min(80, Math.abs(rawDy) * 0.45);
+            panel.style.transform = `translateY(${resist}px)`;
+          }
+        };
+        const finish = () => {
+          if (!drag) return;
+          const d = drag;
+          drag = null;
+          activeSource = null;
+          const elapsed = Math.max(1, performance.now() - d.startT);
+          const vy = d.dy / elapsed;
+          panel.classList.remove('dragging');
+          if (d.dy > 90 || vy > 0.5) {
+            if (d.wasExpanded && d.dy < 220 && vy < 0.85) {
+              panel.classList.remove('expanded');
+              panel.style.transform = '';
+            } else {
+              panel.classList.remove('expanded');
+              closeSheet();
+            }
+          } else if (d.dy < -40 || vy < -0.45) {
+            panel.classList.add('expanded');
+            panel.style.transform = '';
+          } else {
+            panel.style.transform = '';
+          }
+        };
+
+        targets.forEach(node => {
+          node.addEventListener('pointerdown', e => {
+            if (e.pointerType === 'touch') return; // handled by touch events for iOS Safari reliability
+            if (e.pointerType === 'mouse' && e.button !== 0) return;
+            if (node === head && isInteractive(e.target)) return;
+            if (!begin(e.clientY, false)) return;
+            activeSource = 'pointer';
+            try { node.setPointerCapture(e.pointerId); } catch (_) {}
+          });
+          node.addEventListener('pointermove', e => {
+            if (activeSource !== 'pointer' || !drag) return;
+            move(e.clientY);
+          });
+          node.addEventListener('pointerup', () => { if (activeSource === 'pointer') finish(); });
+          node.addEventListener('pointercancel', () => { if (activeSource === 'pointer') finish(); });
+
+          node.addEventListener('touchstart', e => {
+            if (e.touches.length !== 1) return;
+            if (node === head && isInteractive(e.target)) return;
+            if (!begin(e.touches[0].clientY, true)) return;
+            activeSource = 'touch';
+          }, { passive: true });
+          node.addEventListener('touchmove', e => {
+            if (activeSource !== 'touch' || !drag || e.touches.length !== 1) return;
+            e.preventDefault();
+            move(e.touches[0].clientY);
+          }, { passive: false });
+          node.addEventListener('touchend', () => { if (activeSource === 'touch') finish(); });
+          node.addEventListener('touchcancel', () => { if (activeSource === 'touch') finish(); });
+        });
       })();
 
       // Focus trap inside #sheet-panel
@@ -642,6 +761,8 @@ enum EmbeddedUIScript {
 
       function switchSpace(id, load = true) {
         if (!byId('space-' + id)) return;
+        if (id !== 'pipelines') stopPipeLiveTimers();
+        if (id !== 'settings' && state.secTickId) { clearInterval(state.secTickId); state.secTickId = null; }
         if (sheetState) closeSheet(true);
         state.space = id;
         tabEls.forEach(t => {
@@ -661,8 +782,7 @@ enum EmbeddedUIScript {
         const list = el('div', null, 'more-menu-list');
         const items = [
           ['Memory', state.memUnlocked ? 'Browse & search' : 'Locked private store', state.space === 'memory', () => switchSpace('memory'), 'memory'],
-          ['Settings', 'Tenants, secrets & app', state.space === 'settings', () => switchSpace('settings'), 'settings'],
-          ['Appearance & App', 'Theme & PWA status', state.space === 'settings' && state.setSec === 'appearance', () => { state.setSec = 'appearance'; switchSpace('settings'); }, 'appearance'],
+          ['Settings', 'Tenants, access, secrets & app', state.space === 'settings', () => switchSpace('settings'), 'settings'],
           ['Quick Jump', 'Search assets & jobs', false, () => { closeSheet(true); openCmd(); }, null],
           ['Switch Theme', document.documentElement.getAttribute('data-theme') === 'dark' ? 'Use Light' : 'Use Dark', false, () => { byId('theme-toggle')?.click(); closeSheet(); }, null],
         ];
@@ -730,7 +850,13 @@ enum EmbeddedUIScript {
       });
 
       // Helper for compact mobile run strips
-      const codeForRun = st => st === 'succeeded' ? 'ok' : (st === 'failed' || st === 'timed_out') ? 'err' : st === 'running' ? 'run' : 'skip';
+      const codeForRun = st => {
+        const k = String(st || '').toLowerCase();
+        if (k === 'succeeded') return 'ok';
+        if (k === 'failed' || k === 'timed_out' || k === 'error') return 'err';
+        if (k === 'running' || k === 'queued' || k === 'pending') return 'run';
+        return 'skip';
+      };
       function buildCompactStrip(hist, mode = 'cells', slots = 10) {
         const slice = hist.slice(-slots);
         const pad = Array(Math.max(0, slots - slice.length)).fill(null).concat(slice);
@@ -780,32 +906,53 @@ enum EmbeddedUIScript {
 
         const attn = [];
         staleList.slice(0, 4).forEach(f => {
-          attn.push([f.model, 'warn', `Stale SLA: ${Math.round(f.ageMinutes || 0)}m old (limit ${f.maxAgeMinutes || '-'}m)`, 'Inspect', () => {
-            const schema = f.model.includes('.') ? f.model.split('.')[0] : '';
-            state.assetDomain = schema;
-            state.assetSelected = f.model;
-            state.assetSub = 'graph';
-            switchSpace('assets');
-          }]);
+          attn.push({
+            title: f.model,
+            tone: 'warn',
+            sub: `Stale SLA: ${Math.round(f.ageMinutes || 0)}m old (limit ${f.maxAgeMinutes || '-'}m)`,
+            cta: 'Inspect',
+            go: () => {
+              const schema = f.model.includes('.') ? f.model.split('.')[0] : '';
+              state.assetDomain = schema;
+              state.assetSelected = f.model;
+              state.assetSub = 'graph';
+              switchSpace('assets');
+            },
+            sla: f,
+          });
         });
         latestFailed.forEach(r => {
           if (attn.length >= 6) return;
-          attn.push([r.jobID, 'err', `Failed ${relTime(r.startedAt)}`, 'Open Log', () => {
-            state.pipeSelJobId = r.jobID;
-            state.pipeSelRun = r;
-            switchSpace('pipelines');
-          }]);
+          attn.push({
+            title: r.jobID,
+            tone: 'err',
+            sub: `Failed ${relTime(r.startedAt)}`,
+            cta: 'Open Log',
+            go: () => {
+              state.pipeSelJobId = r.jobID;
+              state.pipeSelRun = r;
+              switchSpace('pipelines');
+            },
+            sla: null,
+          });
         });
         const attnHost = byId('home-attn');
         if (!attn.length) {
           attnHost.replaceChildren(el('div', 'All pipelines and freshness SLAs are healthy.', 'attn-row muted'));
         } else {
-          attnHost.replaceChildren(...attn.map(([title, tone, sub, cta, go]) => {
+          attnHost.replaceChildren(...attn.map(item => {
             const card = el('div', null, 'attn-row');
             const left = el('div');
-            left.append(stInline(title, tone), el('div', sub, 'muted'));
-            const btn = el('button', cta, 'btn capsule sm'); btn.type = 'button'; btn.addEventListener('click', go);
-            card.append(left, btn);
+            left.append(stInline(item.title, item.tone), el('div', item.sub, 'muted'));
+            const acts = el('div', null, 'attn-actions');
+            if (item.sla) {
+              const slaBtn = el('button', 'Edit SLA', 'btn capsule sm'); slaBtn.type = 'button';
+              slaBtn.addEventListener('click', () => openSLADrawer(item.sla.model, item.sla));
+              acts.append(slaBtn);
+            }
+            const btn = el('button', item.cta, 'btn capsule sm'); btn.type = 'button'; btn.addEventListener('click', item.go);
+            acts.append(btn);
+            card.append(left, acts);
             return card;
           }));
         }
@@ -1184,14 +1331,17 @@ enum EmbeddedUIScript {
         const insp = byId('asset-inspector');
         if (!m) { emptyBox(insp, 'Semantic Layer', 'Select a metric to inspect its definition.'); return; }
         const kvs = el('div', null, 'kv-rows');
-        [['Title', m.title || m.id], ['Domain', m.domain || '-'], ['Tenant', m.tenant || 'shared'], ['Class', m.classification || 'internal']].forEach(([k, v]) => {
+        [['Title', m.title || m.id], ['Domain', m.domain || '-'], ['Target', m.target_model || '-'], ['Tenant', m.tenant || 'shared'], ['Class', m.classification || 'internal']].forEach(([k, v]) => {
           const r = el('div', null, 'kv-row'); r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono')); kvs.append(r);
         });
         const parts = [el('div', m.id, 'insp-name'), kvs, el('p', m.description || 'No description.', 'muted')];
         if (m.sql_file) parts.push(el('div', 'SQL file: ' + m.sql_file, 'kv-k mono'));
         const foot = el('div', null, 'insp-foot');
         const openWb = el('button', 'Open SQL in Workbench', 'btn prominent sm'); openWb.type = 'button';
-        openWb.addEventListener('click', () => openInWorkbench(`-- Metric: ${m.id}\n-- Source: ${m.sql_file || 'semantic definition'}\nSELECT * FROM ${m.domain || 'marts'}.${m.id.replace(/[^a-zA-Z0-9_]/g, '_')} LIMIT 100;`, m.id + '.sql'));
+        const previewSQL = m.preview_sql || (m.target_model
+          ? `SELECT * FROM ${m.target_model.includes('.') ? formatQualifiedIdent(m.target_model.split('.')[0], m.target_model.split('.').slice(1).join('.')) : formatSqlIdent(m.target_model)} LIMIT 100;`
+          : `-- Metric: ${m.id}\n-- Source: ${m.sql_file || 'semantic definition'}\nSELECT * FROM ${formatQualifiedIdent(m.domain || 'marts', m.id.replace(/[^a-zA-Z0-9_]/g, '_'))} LIMIT 100;`);
+        openWb.addEventListener('click', () => openInWorkbench(previewSQL, m.id + '.sql', m.target_catalog || ''));
         foot.append(openWb);
         parts.push(foot);
         insp.replaceChildren(...parts);
@@ -1213,7 +1363,11 @@ enum EmbeddedUIScript {
         top.append(left);
 
         const kvs = el('div', null, 'kv-rows');
-        [['Layer', a.layer], ['Kind', a.kind], ['Rows', a.rowCount != null ? fmtNum(a.rowCount) : '-'], ['Size', a.sizeMB != null && a.sizeMB > 0 ? a.sizeMB.toFixed(2) + ' MB' : 'Virtual view']].forEach(([k, v]) => {
+        const freshEntry = state.freshness.find(f => String(f.model || '').toLowerCase() === a.id.toLowerCase());
+        const slaText = freshEntry
+          ? (freshEntry.slaDisabled ? 'Disabled' : `${freshEntry.maxAgeMinutes || '-'}m (${freshEntry.isStale ? 'stale' : 'fresh'})`)
+          : 'Not set';
+        [['Layer', a.layer], ['Kind', a.kind], ['Rows', a.rowCount != null ? fmtNum(a.rowCount) : '-'], ['Size', a.sizeMB != null && a.sizeMB > 0 ? a.sizeMB.toFixed(2) + ' MB' : 'Virtual view'], ['Freshness SLA', slaText]].forEach(([k, v]) => {
           const r = el('div', null, 'kv-row'); r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v')); kvs.append(r);
         });
         const hops = el('div', null, 'hop-list');
@@ -1233,13 +1387,86 @@ enum EmbeddedUIScript {
         if (a.doc) parts.push(el('p', a.doc, 'muted'));
         if (a.sql) parts.push(el('div', 'SQL Preview', 'kv-k'), el('pre', a.sql, 'sql-preview'));
         const foot = el('div', null, 'insp-foot');
+        const slaBtn = el('button', 'Edit SLA', 'btn sm'); slaBtn.type = 'button';
+        slaBtn.addEventListener('click', () => openSLADrawer(a.id, freshEntry || null));
         const wb = el('button', 'Open in Workbench', 'btn sm'); wb.type = 'button';
-        wb.addEventListener('click', () => openInWorkbench(a.sql || `SELECT * FROM ${a.id} LIMIT 100;`, a.id));
+        const targetCat = a.catalog || (a.scope && a.scope !== 'shared' ? 'lake_' + a.scope : '');
+        const tableRef = a.id.includes('.') ? formatQualifiedIdent(a.id.split('.')[0], a.id.split('.').slice(1).join('.')) : formatSqlIdent(a.id);
+        wb.addEventListener('click', () => openInWorkbench(a.sql || `SELECT * FROM ${tableRef} LIMIT 100;`, a.id, targetCat));
         const mat = el('button', 'Materialize', 'btn prominent sm'); mat.type = 'button';
         mat.addEventListener('click', () => materializeAsset(a.id));
-        foot.append(wb, mat);
+        foot.append(slaBtn, wb, mat);
         parts.push(foot);
         insp.replaceChildren(...parts);
+      }
+
+      async function openSLADrawer(modelName, current = null) {
+        const f = el('form'); f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '12px';
+        f.append(el('div', modelName, 'insp-name'));
+        let enabledVal = current ? !current.slaDisabled : true;
+        const togRow = el('div', null, 'kv-row');
+        togRow.append(el('span', 'Freshness SLA enabled', 'kv-k'));
+        const togBtn = el('button', null, 'sw' + (enabledVal ? ' on' : '')); togBtn.type = 'button';
+        togBtn.setAttribute('aria-pressed', String(enabledVal));
+        const syncTog = () => {
+          togBtn.className = 'sw' + (enabledVal ? ' on' : '');
+          togBtn.setAttribute('aria-pressed', String(enabledVal));
+          togBtn.replaceChildren(el('span', null, 'sw-track'), el('span', enabledVal ? 'Enabled' : 'Disabled'));
+        };
+        syncTog();
+        togBtn.addEventListener('click', () => { enabledVal = !enabledVal; syncTog(); ageInput.disabled = !enabledVal; });
+        togRow.append(togBtn);
+
+        const ageL = el('label', 'Max age (minutes)', 'field');
+        const ageInput = el('input', null, 'input num');
+        ageInput.type = 'number';
+        ageInput.min = '1';
+        ageInput.step = '1';
+        ageInput.required = true;
+        ageInput.value = String((current?.maxAgeMinutes && current.maxAgeMinutes > 0) ? current.maxAgeMinutes : 120);
+        ageInput.disabled = !enabledVal;
+        ageL.append(ageInput);
+
+        const noteL = el('label', 'Note (optional)', 'field');
+        const noteInput = el('input', null, 'input');
+        noteInput.placeholder = 'e.g. Monthly budget sheet';
+        noteInput.value = current?.note || '';
+        noteL.append(noteInput);
+
+        const errBox = el('div', '', 'mem-unlock-err'); errBox.hidden = true;
+        const sub = el('button', 'Save SLA', 'btn prominent sm'); sub.type = 'submit';
+        f.append(togRow, ageL, noteL, errBox, sub);
+
+        f.addEventListener('submit', async e => {
+          e.preventDefault();
+          sub.disabled = true; errBox.hidden = true;
+          try {
+            const payload = {
+              source: modelName,
+              disabled: !enabledVal,
+              max_age_minutes: enabledVal ? Math.max(1, Number(ageInput.value) || 120) : null,
+              note: noteInput.value.trim() || null,
+            };
+            await api('freshness/slas', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            closeDrawer();
+            toast('Saved SLA for ' + modelName);
+            const [fR, gR] = await Promise.allSettled([api('freshness'), api('lineage')]);
+            if (fR.status === 'fulfilled') state.freshness = fR.value;
+            if (gR.status === 'fulfilled') state.graph = gR.value || { nodes: [], edges: [] };
+            updateRailDots();
+            if (state.space === 'home') renderHome();
+            else if (state.space === 'assets') renderAssets();
+            else if (state.space === 'pipelines') renderPipelines();
+          } catch (err) {
+            errBox.textContent = err.message || 'Failed to save SLA';
+            errBox.hidden = false;
+          } finally { sub.disabled = false; }
+        });
+        openDrawer('Edit Freshness SLA', f);
       }
 
       async function materializeAsset(id) {
@@ -1296,9 +1523,28 @@ enum EmbeddedUIScript {
         { onFit: fitGraph }
       );
 
-      // 3. WORKBENCH (DOM-safe syntax highlighting, zero template injection)
-      const SQL_KW = new Set(['SELECT','FROM','JOIN','LEFT','RIGHT','INNER','OUTER','CROSS','ON','WHERE','AND','OR','NOT','IN','IS','NULL','GROUP','BY','ORDER','DESC','ASC','AS','OVER','PARTITION','LIMIT','OFFSET','WITH','UNION','ALL','DISTINCT','CASE','WHEN','THEN','ELSE','END','HAVING','DECLARE','WITHOUT','CAST','TRUE','FALSE']);
-      const SQL_FN = new Set(['SUM','AVG','COUNT','MAX','MIN','COALESCE','NULLIF','LOWER','UPPER','DATE_TRUNC','EXTRACT']);
+      // 3. WORKBENCH (DOM-safe syntax highlighting, OpenIDEA-style autocomplete, unquoted idents, catalog selector)
+      const SQL_KW = new Set([
+        'SELECT','FROM','JOIN','LEFT','RIGHT','FULL','INNER','OUTER','CROSS','NATURAL','USING','ON',
+        'WHERE','AND','OR','NOT','IN','EXISTS','BETWEEN','LIKE','ILIKE','IS','NULL','GROUP','BY',
+        'ORDER','DESC','ASC','NULLS','FIRST','LAST','AS','OVER','PARTITION','ROWS','RANGE','GROUPS',
+        'LIMIT','OFFSET','FETCH','WITH','RECURSIVE','UNION','INTERSECT','EXCEPT','ALL','DISTINCT',
+        'CASE','WHEN','THEN','ELSE','END','HAVING','QUALIFY','WINDOW','FILTER','LATERAL','VALUES',
+        'EXCLUDE','REPLACE','WITHOUT','DECLARE','CAST','TRY_CAST','TRUE','FALSE','PIVOT','UNPIVOT',
+        'SUMMARIZE','DESCRIBE','SHOW','EXPLAIN','ANALYZE','TABLE','VIEW','CREATE','DROP','ALTER',
+        'INSERT','INTO','UPDATE','SET','DELETE','PRAGMA','ATTACH','DETACH','COPY','TO','FORMAT'
+      ]);
+      const SQL_FN = new Set([
+        'SUM','AVG','COUNT','MAX','MIN','COALESCE','NULLIF','IFNULL','GREATEST','LEAST',
+        'LOWER','UPPER','TRIM','LTRIM','RTRIM','LENGTH','SUBSTRING','CONCAT','CONCAT_WS','SPLIT_PART',
+        'REPLACE','REGEXP_MATCHES','REGEXP_EXTRACT','REGEXP_REPLACE','STARTS_WITH','ENDS_WITH','CONTAINS',
+        'DATE_TRUNC','DATE_DIFF','DATE_PART','DATE_ADD','EXTRACT','STRFTIME','STRPTIME','CURRENT_DATE',
+        'CURRENT_TIMESTAMP','NOW','EPOCH','EPOCH_MS','TO_TIMESTAMP','AGE','LAST_DAY',
+        'ROW_NUMBER','RANK','DENSE_RANK','NTILE','PERCENT_RANK','CUME_DIST','LAG','LEAD','FIRST_VALUE','LAST_VALUE',
+        'STRING_AGG','LIST_AGG','ARRAY_AGG','LIST','UNNEST','STRUCT_PACK','MAP','JSON_EXTRACT','JSON_EXTRACT_STRING',
+        'ROUND','FLOOR','CEIL','ABS','MOD','POWER','SQRT','LOG','LN','MEDIAN','QUANTILE_CONT','STDDEV','VARIANCE',
+        'HASH','MD5','SHA256','UUID','TYPEOF','PRINTF'
+      ]);
       function renderHighlighted(src, pre) {
         const frag = document.createDocumentFragment();
         const re = /(--[^\n]*)|('(?:''|[^'])*')|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
@@ -1338,10 +1584,12 @@ enum EmbeddedUIScript {
       }
       initWbTabs();
       const saveWbTabs = () => localStorage.setItem('arisoo-sql-tabs', JSON.stringify(state.wbTabs));
-      function openInWorkbench(sql, title = 'inspect.sql') {
-        state.wbTabs[state.wbTabIdx].sql = byId('wb-textarea').value || state.wbTabs[state.wbTabIdx].sql;
-        state.wbTabs.push({ title: title.slice(0, 20), sql });
+      function openInWorkbench(sql, title = 'inspect.sql', catalog = '') {
+        const ta = byId('wb-textarea');
+        if (state.wbTabs[state.wbTabIdx] && ta && ta.value) state.wbTabs[state.wbTabIdx].sql = ta.value;
+        state.wbTabs.push({ title: title.slice(0, 24), sql });
         state.wbTabIdx = state.wbTabs.length - 1;
+        if (catalog) state.wbCatalog = catalog;
         saveWbTabs();
         switchSpace('workbench');
       }
@@ -1352,10 +1600,38 @@ enum EmbeddedUIScript {
 
       const colCache = new Map();
       let catTreeReq = 0;
+      function catalogQueryParams(extra = {}) {
+        const qs = new URLSearchParams(extra);
+        if (state.wbCatalog) qs.set('catalog', state.wbCatalog);
+        return qs;
+      }
+      function renderWbCatalogPicker() {
+        const host = byId('wb-catalog-lb');
+        if (!host) return;
+        const primary = state.health?.catalog_alias || 'lake';
+        const derived = [primary];
+        (state.tenants || []).forEach(t => {
+          if (t && t !== 'shared') {
+            const c = t.startsWith('lake_') ? t : 'lake_' + t;
+            if (!derived.includes(c)) derived.push(c);
+          }
+        });
+        const list = state.wbCatalogs.length ? state.wbCatalogs : derived;
+        if (!state.wbCatalog || !list.includes(state.wbCatalog)) {
+          state.wbCatalog = list[0] || primary;
+        }
+        mountListbox(
+          host,
+          list.map(c => ({ value: c, label: c })),
+          state.wbCatalog,
+          v => { state.wbCatalog = v; colCache.clear(); loadWbCatalog(); },
+          'Catalog'
+        );
+      }
       async function fetchCols(schema, table) {
-        const k = schema + '.' + table;
+        const k = (state.wbCatalog || 'default') + ':' + schema + '.' + table;
         if (!colCache.has(k)) {
-          const p = api('catalog?' + new URLSearchParams({ level: '1', schema, table })).then(d => d.schemas?.[0]?.tables?.[0]);
+          const p = api('catalog?' + catalogQueryParams({ level: '1', schema, table })).then(d => d.schemas?.[0]?.tables?.[0]);
           colCache.set(k, p);
           p.catch(() => colCache.delete(k));
         }
@@ -1366,9 +1642,14 @@ enum EmbeddedUIScript {
         const tree = byId('wb-cat-tree');
         const req = ++catTreeReq;
         const needle = byId('wb-cat-search').value.trim();
+        renderWbCatalogPicker();
         try {
-          const data = await api('catalog?' + new URLSearchParams({ level: '0', search: needle }));
+          const data = await api('catalog?' + catalogQueryParams({ level: '0', search: needle }));
           if (req !== catTreeReq) return;
+          if (Array.isArray(data.catalogs) && data.catalogs.length) {
+            state.wbCatalogs = data.catalogs.map(c => typeof c === 'string' ? c : (c.alias || c.name || String(c))).filter(Boolean);
+            renderWbCatalogPicker();
+          }
           if (!needle) state.catalogTree = data.schemas || [];
           const schemas = data.schemas || [];
           if (!schemas.length) { emptyBox(tree, 'No objects', 'No matching tables.'); return; }
@@ -1384,7 +1665,7 @@ enum EmbeddedUIScript {
               const b = el('button', t.name, 'cat-tbl-btn'); b.type = 'button';
               b.addEventListener('click', ev => {
                 ev.preventDefault();
-                byId('wb-textarea').value = `SELECT * FROM ${quoteIdent(s.name)}.${quoteIdent(t.name)} LIMIT 50;`;
+                byId('wb-textarea').value = `SELECT *\nFROM ${formatQualifiedIdent(s.name, t.name)}\nLIMIT 50;`;
                 state.wbTabs[state.wbTabIdx].sql = byId('wb-textarea').value;
                 saveWbTabs(); syncHighlight();
                 if (isCompact() && sheetState?.kind === 'wb-schemas') closeSheet();
@@ -1399,7 +1680,7 @@ enum EmbeddedUIScript {
                   (detObj?.columns || []).forEach(c => {
                     const cb = el('button', `${c.name}: ${c.type}`, 'cat-col'); cb.type = 'button';
                     cb.addEventListener('click', () => {
-                      const ta = byId('wb-textarea'); ta.setRangeText(quoteIdent(c.name), ta.selectionStart, ta.selectionEnd, 'end');
+                      const ta = byId('wb-textarea'); ta.setRangeText(formatSqlIdent(c.name), ta.selectionStart, ta.selectionEnd, 'end');
                       state.wbTabs[state.wbTabIdx].sql = ta.value; saveWbTabs(); syncHighlight();
                       if (isCompact() && sheetState?.kind === 'wb-schemas') closeSheet();
                       else ta.focus();
@@ -1494,8 +1775,20 @@ enum EmbeddedUIScript {
         const body = byId('wb-lower-body');
 
         if (state.wbOut === 'results') {
-          const r = state.wbQueryResult;
           const main = el('div', null, 'wb-lower-main flush');
+          if (state.wbQueryError) {
+            const card = el('div', null, 'wb-error-card');
+            const head = el('div', null, 'wb-error-head');
+            head.append(el('span', 'Query Error'));
+            const copyBtn = el('button', 'Copy Error', 'btn capsule sm'); copyBtn.type = 'button';
+            copyBtn.addEventListener('click', () => copyText(state.wbQueryError, 'Copied error'));
+            head.append(copyBtn);
+            card.append(head, el('pre', state.wbQueryError, 'wb-error-msg'));
+            main.append(card);
+            body.replaceChildren(main);
+            return;
+          }
+          const r = state.wbQueryResult;
           if (!r) { emptyBox(main, 'No query results yet', 'Click Run Query or press Cmd+Enter.'); body.replaceChildren(main); return; }
           let rows = r.rows.slice();
           if (state.wbSortCol >= 0) {
@@ -1657,13 +1950,22 @@ enum EmbeddedUIScript {
         const sql = byId('wb-textarea').value;
         byId('wb-receipt').textContent = 'Running…';
         byId('sql-completions').hidden = true;
+        state.wbQueryError = null;
         try {
-          const res = await api('sql', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sql, max_rows: Number(state.wbLimit) || 100 }) });
+          const payload = { sql, max_rows: Number(state.wbLimit) || 100 };
+          if (state.wbCatalog) payload.catalog = state.wbCatalog;
+          const res = await api('sql', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
           state.wbQueryResult = res; state.wbSortCol = -1; state.wbOut = 'results';
-          const eng = (state.health?.storage_engine || 'ducklake') + '/' + (state.health?.catalog_alias || 'lake');
+          const eng = (state.health?.storage_engine || 'ducklake') + '/' + (state.wbCatalog || state.health?.catalog_alias || 'lake');
           byId('wb-receipt').textContent = `${res.returnedRows} rows · ${fmtDur(res.elapsedMs)} · ${eng}${res.estimatedBytes ? ' · ' + fmtBytes(res.estimatedBytes) : ''}`;
           renderWbLower();
-        } catch (e) { byId('wb-receipt').textContent = e.message; toast(e.message, true); }
+        } catch (e) {
+          state.wbQueryResult = null;
+          state.wbQueryError = e.message || 'Database error';
+          state.wbOut = 'results';
+          byId('wb-receipt').textContent = 'Error';
+          renderWbLower();
+        }
       }
       async function runWbFormat(apply) {
         const sql = byId('wb-textarea').value;
@@ -1681,54 +1983,294 @@ enum EmbeddedUIScript {
         const sql = byId('wb-textarea').value.trim() || 'SELECT table_schema, count(*) AS cnt FROM information_schema.tables GROUP BY 1';
         byId('wb-receipt').textContent = analyze ? 'Analyzing…' : 'Planning…';
         try {
-          const res = await api('sql/explain', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sql, analyze: Boolean(analyze) }) });
+          const payload = { sql, analyze: Boolean(analyze) };
+          if (state.wbCatalog) payload.catalog = state.wbCatalog;
+          const res = await api('sql/explain', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
           state.wbExplainResult = res; state.wbOpIdx = 0; state.wbOut = outMode;
           byId('wb-receipt').textContent = `${analyze ? 'Analyzed' : 'Planned'} in ${fmtDur(res.elapsedMs)}`;
           renderWbLower();
-        } catch (e) { byId('wb-receipt').textContent = e.message; toast(e.message, true); }
+        } catch (e) {
+          state.wbQueryError = e.message || 'Explain error';
+          state.wbOut = 'results';
+          byId('wb-receipt').textContent = 'Error';
+          renderWbLower();
+        }
       }
 
+      // OpenIDEA-style context-aware, caret-positioned SQL autocomplete
+      const SQL_KW_LIST = [...SQL_KW].sort();
+      const SQL_FN_LIST = [...SQL_FN].sort();
       let compTimer;
+      let compColReq = 0;
+
+      function getCaretCoords(ta, pos) {
+        const mirror = byId('wb-caret-mirror');
+        if (!mirror) return { left: 16, top: 36 };
+        const text = ta.value.slice(0, pos);
+        const marker = el('span', '|');
+        mirror.replaceChildren(document.createTextNode(text), marker, document.createTextNode(' '));
+        const left = marker.offsetLeft - ta.scrollLeft;
+        const top = marker.offsetTop - ta.scrollTop + 22;
+        return { left, top };
+      }
+
+      function positionCompPop() {
+        const pop = byId('sql-completions'), ta = byId('wb-textarea'), wrap = byId('wb-code-wrap');
+        if (!pop || !ta || !wrap || pop.hidden) return;
+        const coords = getCaretCoords(ta, ta.selectionStart);
+        const maxLeft = Math.max(8, wrap.clientWidth - Math.min(340, wrap.clientWidth - 16) - 8);
+        const left = Math.max(8, Math.min(maxLeft, coords.left));
+        let top = coords.top;
+        if (top + 220 > wrap.clientHeight && coords.top - 230 > 8) {
+          top = Math.max(8, coords.top - 230);
+        } else {
+          top = Math.max(8, Math.min(wrap.clientHeight - 60, top));
+        }
+        pop.style.left = left + 'px';
+        pop.style.top = top + 'px';
+      }
+
+      function parseTableRefs(sql) {
+        const refs = [];
+        const re = /\b(?:FROM|JOIN)\s+("?(?:[A-Za-z_][\w$]*)"?\.)?("?(?:[A-Za-z_][\w$]*)"?)(?:\s+(?:AS\s+)?([A-Za-z_][\w$]*))?/gi;
+        let m;
+        while ((m = re.exec(sql)) !== null) {
+          const schema = m[1] ? m[1].slice(0, -1).replaceAll('"', '') : '';
+          const table = m[2].replaceAll('"', '');
+          const aliasRaw = m[3] ? m[3].toUpperCase() : '';
+          const alias = (m[3] && !SQL_RESERVED.has(aliasRaw)) ? m[3] : '';
+          refs.push({ schema, table, alias });
+        }
+        return refs;
+      }
+
+      function applyCompletion(item) {
+        const ta = byId('wb-textarea'), pop = byId('sql-completions');
+        if (!ta || !item) return;
+        ta.setRangeText(item.insert, item.end - item.tokLen, item.end, 'end');
+        if (item.cursorOffset) {
+          const p = ta.selectionStart + item.cursorOffset;
+          ta.setSelectionRange(p, p);
+        }
+        state.wbTabs[state.wbTabIdx].sql = ta.value;
+        saveWbTabs();
+        syncHighlight();
+        pop.hidden = true;
+        state.compHits = [];
+        state.compIdx = -1;
+        ta.focus();
+      }
+
       function renderCompPop() {
-        const pop = byId('sql-completions'), ta = byId('wb-textarea');
+        const pop = byId('sql-completions');
         if (!state.compHits.length) { pop.hidden = true; return; }
-        pop.replaceChildren(...state.compHits.map(([lbl, rep, tokLen, end], i) => {
-          const b = el('button', lbl, i === state.compIdx ? 'active' : ''); b.type = 'button';
-          b.addEventListener('click', () => {
-            ta.setRangeText(rep, end - tokLen, end, 'end');
-            state.wbTabs[state.wbTabIdx].sql = ta.value; saveWbTabs(); syncHighlight();
-            pop.hidden = true; state.compHits = []; state.compIdx = -1; ta.focus();
-          });
+        pop.replaceChildren(...state.compHits.map((it, i) => {
+          const b = el('button', null, 'wb-comp-item' + (i === state.compIdx ? ' active' : ''));
+          b.type = 'button';
+          b.setAttribute('role', 'option');
+          b.setAttribute('aria-selected', String(i === state.compIdx));
+          const kind = el('span', it.kind.toUpperCase(), 'comp-kind ' + it.kind);
+          const lbl = el('span', it.label, 'comp-lbl');
+          b.append(kind, lbl);
+          if (it.meta) b.append(el('span', it.meta, 'comp-meta'));
+          b.addEventListener('mousedown', ev => { ev.preventDefault(); applyCompletion(it); });
           return b;
         }));
         pop.hidden = false;
+        positionCompPop();
+        const activeBtn = pop.children[state.compIdx];
+        if (activeBtn && activeBtn.scrollIntoView) activeBtn.scrollIntoView({ block: 'nearest' });
       }
-      function suggestComp() {
+
+      async function suggestComp(force = false) {
         const ta = byId('wb-textarea'), pop = byId('sql-completions');
-        const end = ta.selectionStart, before = ta.value.slice(0, end);
-        const tok = (before.match(/[\w.]*$/) || [''])[0];
-        if (tok.length < 2) { pop.hidden = true; state.compHits = []; state.compIdx = -1; return; }
-        const tokL = tok.toLowerCase();
-        state.compHits = state.catalogTree.flatMap(s => s.tables.filter(t => (s.name + '.' + t.name).toLowerCase().includes(tokL)).map(t => [s.name + '.' + t.name, `${quoteIdent(s.name)}.${quoteIdent(t.name)}`, tok.length, end])).slice(0, 6);
+        const req = ++compColReq;
+        const end = ta.selectionStart;
+        const sql = ta.value;
+        const before = sql.slice(0, end);
+        const tokMatch = before.match(/([A-Za-z0-9_."$]*)$/);
+        const rawTok = tokMatch ? tokMatch[1] : '';
+        if (!force && rawTok.length < 1) { pop.hidden = true; state.compHits = []; state.compIdx = -1; return; }
+
+        const hits = [];
+        const pushUnique = (seen, item) => {
+          const key = item.kind + ':' + item.label.toLowerCase();
+          if (seen.has(key)) return;
+          seen.add(key);
+          hits.push(item);
+        };
+        const seen = new Set();
+
+        const dotIdx = rawTok.lastIndexOf('.');
+        if (dotIdx >= 0) {
+          const prefix = rawTok.slice(0, dotIdx).replaceAll('"', '');
+          const prefixL = prefix.toLowerCase();
+          const after = rawTok.slice(dotIdx + 1).replaceAll('"', '');
+          const afterL = after.toLowerCase();
+          const tokLen = after.length;
+
+          // Case 1: schema. -> tables in schema
+          const schemaObj = state.catalogTree.find(s => s.name.toLowerCase() === prefixL);
+          if (schemaObj) {
+            schemaObj.tables
+              .filter(t => !afterL || t.name.toLowerCase().includes(afterL))
+              .sort((a, b) => Number(b.name.toLowerCase().startsWith(afterL)) - Number(a.name.toLowerCase().startsWith(afterL)) || a.name.localeCompare(b.name))
+              .slice(0, 18)
+              .forEach(t => pushUnique(seen, {
+                kind: 'tbl',
+                label: t.name,
+                meta: schemaObj.name,
+                insert: formatSqlIdent(t.name),
+                tokLen,
+                end,
+              }));
+          }
+
+          // Case 2: table. or alias. -> columns
+          const refs = parseTableRefs(sql);
+          const matchedRef = refs.find(r => r.alias.toLowerCase() === prefixL || r.table.toLowerCase() === prefixL);
+          let colSchema = matchedRef?.schema || '';
+          let colTable = matchedRef?.table || '';
+          if (!colTable) {
+            for (const s of state.catalogTree) {
+              const found = s.tables.find(t => t.name.toLowerCase() === prefixL);
+              if (found) { colSchema = s.name; colTable = found.name; break; }
+            }
+          }
+          if (colTable) {
+            if (!colSchema) {
+              for (const s of state.catalogTree) {
+                if (s.tables.some(t => t.name.toLowerCase() === colTable.toLowerCase())) { colSchema = s.name; break; }
+              }
+            }
+            if (colSchema) {
+              try {
+                const det = await fetchCols(colSchema, colTable);
+                if (req !== compColReq) return;
+                (det?.columns || [])
+                  .filter(c => !afterL || c.name.toLowerCase().includes(afterL))
+                  .slice(0, 20)
+                  .forEach(c => pushUnique(seen, {
+                    kind: 'col',
+                    label: c.name,
+                    meta: c.type,
+                    insert: formatSqlIdent(c.name),
+                    tokLen,
+                    end,
+                  }));
+              } catch (_) {}
+            }
+          }
+
+          state.compHits = hits.slice(0, 20);
+          state.compIdx = state.compHits.length ? 0 : -1;
+          renderCompPop();
+          return;
+        }
+
+        const q = rawTok.toLowerCase();
+        const tokLen = rawTok.length;
+        const clauseBefore = before.slice(0, end - tokLen).trimEnd().toUpperCase();
+        const prevWord = (clauseBefore.match(/([A-Z_]+)$/) || [''])[1];
+        const wantsTable = ['FROM', 'JOIN', 'INTO', 'UPDATE', 'DESCRIBE', 'TABLE', 'SUMMARIZE'].includes(prevWord);
+        const wantsCol = ['SELECT', 'WHERE', 'ON', 'AND', 'OR', 'HAVING', 'SET', 'BY', 'DISTINCT'].includes(prevWord)
+          || /\b(SELECT|WHERE|GROUP\s+BY|ORDER\s+BY|HAVING)\b[^;]*$/i.test(before.slice(0, end - tokLen));
+
+        const score = (name) => {
+          const l = name.toLowerCase();
+          if (!q) return 2;
+          if (l.startsWith(q)) return 3;
+          if (l.includes(q)) return 1;
+          return 0;
+        };
+
+        const addTablesAndSchemas = () => {
+          state.catalogTree.forEach(s => {
+            if (score(s.name) > 0) {
+              pushUnique(seen, { kind: 'schema', label: s.name, meta: `${s.tables.length}`, insert: formatSqlIdent(s.name) + '.', tokLen, end });
+            }
+          });
+          state.catalogTree.forEach(s => {
+            s.tables.forEach(t => {
+              const fq = s.name + '.' + t.name;
+              if (score(t.name) > 0 || (q && fq.toLowerCase().includes(q))) {
+                pushUnique(seen, { kind: 'tbl', label: fq, meta: String(t.type || '').toUpperCase() === 'VIEW' ? 'VIEW' : 'TBL', insert: formatQualifiedIdent(s.name, t.name), tokLen, end });
+              }
+            });
+          });
+        };
+
+        const addColumnsFromRefs = async () => {
+          const refs = parseTableRefs(sql).slice(0, 3);
+          for (const ref of refs) {
+            let sc = ref.schema;
+            if (!sc) {
+              const found = state.catalogTree.find(s => s.tables.some(t => t.name.toLowerCase() === ref.table.toLowerCase()));
+              if (found) sc = found.name;
+            }
+            if (!sc) continue;
+            try {
+              const det = await fetchCols(sc, ref.table);
+              if (req !== compColReq) return;
+              (det?.columns || []).forEach(c => {
+                if (score(c.name) > 0) {
+                  pushUnique(seen, { kind: 'col', label: c.name, meta: ref.alias || ref.table, insert: formatSqlIdent(c.name), tokLen, end });
+                }
+              });
+            } catch (_) {}
+          }
+        };
+
+        const addKeywordsAndFns = () => {
+          SQL_KW_LIST.filter(k => score(k) > 0).sort((a, b) => score(b) - score(a) || a.localeCompare(b)).slice(0, 14)
+            .forEach(k => pushUnique(seen, { kind: 'kw', label: k, meta: '', insert: k, tokLen, end }));
+          SQL_FN_LIST.filter(fn => score(fn) > 0).sort((a, b) => score(b) - score(a) || a.localeCompare(b)).slice(0, 10)
+            .forEach(fn => pushUnique(seen, { kind: 'fn', label: fn.toLowerCase() + '()', meta: 'fn', insert: fn.toLowerCase() + '()', cursorOffset: -1, tokLen, end }));
+        };
+
+        if (wantsTable) {
+          addTablesAndSchemas();
+          addKeywordsAndFns();
+        } else if (wantsCol) {
+          await addColumnsFromRefs();
+          if (req !== compColReq) return;
+          addKeywordsAndFns();
+          addTablesAndSchemas();
+        } else {
+          addKeywordsAndFns();
+          addTablesAndSchemas();
+        }
+
+        // Rank prefix matches first
+        hits.sort((a, b) => {
+          const sa = score(a.label), sb = score(b.label);
+          if (sb !== sa) return sb - sa;
+          return 0;
+        });
+
+        state.compHits = hits.slice(0, 18);
         state.compIdx = state.compHits.length ? 0 : -1;
         renderCompPop();
       }
 
-      byId('wb-textarea').addEventListener('input', () => { state.wbTabs[state.wbTabIdx].sql = byId('wb-textarea').value; saveWbTabs(); syncHighlight(); clearTimeout(compTimer); compTimer = setTimeout(suggestComp, 120); });
-      byId('wb-textarea').addEventListener('scroll', () => { byId('wb-pre').scrollTop = byId('wb-textarea').scrollTop; byId('wb-pre').scrollLeft = byId('wb-textarea').scrollLeft; });
+      byId('wb-textarea').addEventListener('input', () => { state.wbTabs[state.wbTabIdx].sql = byId('wb-textarea').value; saveWbTabs(); syncHighlight(); clearTimeout(compTimer); compTimer = setTimeout(() => suggestComp(false), 60); });
+      byId('wb-textarea').addEventListener('scroll', () => { byId('wb-pre').scrollTop = byId('wb-textarea').scrollTop; byId('wb-pre').scrollLeft = byId('wb-textarea').scrollLeft; positionCompPop(); });
+      byId('wb-textarea').addEventListener('blur', () => { setTimeout(() => { byId('sql-completions').hidden = true; }, 120); });
       byId('wb-textarea').addEventListener('keydown', e => {
         const cmd = e.metaKey || e.ctrlKey;
         const pop = byId('sql-completions');
+        if ((e.ctrlKey && e.code === 'Space') || (cmd && e.shiftKey && e.code === 'Space')) {
+          e.preventDefault();
+          suggestComp(true);
+          return;
+        }
         if (!pop.hidden && state.compHits.length) {
           if (e.key === 'ArrowDown') { e.preventDefault(); state.compIdx = (state.compIdx + 1) % state.compHits.length; renderCompPop(); return; }
           if (e.key === 'ArrowUp') { e.preventDefault(); state.compIdx = (state.compIdx - 1 + state.compHits.length) % state.compHits.length; renderCompPop(); return; }
           if ((e.key === 'Tab' || (e.key === 'Enter' && !cmd)) && state.compIdx >= 0) {
             e.preventDefault();
-            const [, rep, tokLen, end] = state.compHits[state.compIdx];
-            const ta = byId('wb-textarea');
-            ta.setRangeText(rep, end - tokLen, end, 'end');
-            state.wbTabs[state.wbTabIdx].sql = ta.value; saveWbTabs(); syncHighlight();
-            pop.hidden = true; state.compHits = []; state.compIdx = -1; return;
+            applyCompletion(state.compHits[state.compIdx]);
+            return;
           }
         }
         if (e.key === 'Escape') { pop.hidden = true; state.compHits = []; state.compIdx = -1; return; }
@@ -1773,30 +2315,181 @@ enum EmbeddedUIScript {
         const a = el('a'); a.href = url; a.download = 'arisoo-query.csv'; a.click(); URL.revokeObjectURL(url);
       });
 
-      // 4. PIPELINES
+      // 4. PIPELINES (Live trigger pulsing cell + 750ms log streaming + elapsed timer + clickable run cells)
+      const isRunActive = r => Boolean(r && ['running', 'queued', 'pending'].includes(String(r.status || '').toLowerCase()));
+      function stopPipeLiveTimers() {
+        if (state.pipeLivePollId) { clearInterval(state.pipeLivePollId); state.pipeLivePollId = null; }
+        if (state.pipeElapsedId) { clearInterval(state.pipeElapsedId); state.pipeElapsedId = null; }
+      }
+      function updateLiveElapsedUI() {
+        const node = document.getElementById('pipe-live-elapsed');
+        const run = state.pipeSelRun;
+        if (!node || !run || !isRunActive(run)) return;
+        const started = new Date(run.startedAt).getTime();
+        if (Number.isFinite(started)) {
+          node.textContent = fmtDur(Math.max(0, Date.now() - started));
+        }
+      }
+      function startLiveRunPolling(jobId, runObj) {
+        stopPipeLiveTimers();
+        if (!runObj || !runObj.runID) return;
+        const runId = runObj.runID;
+        state.pipeElapsedId = setInterval(updateLiveElapsedUI, 250);
+        const pollOnce = async () => {
+          if (state.space !== 'pipelines' && !(sheetState && sheetState.kind === 'pipe-insp')) {
+            stopPipeLiveTimers();
+            return;
+          }
+          try {
+            const logData = await api('runs/' + encodeURIComponent(runId) + '/logs');
+            if (!state.pipeSelRun || state.pipeSelRun.runID !== runId) {
+              stopPipeLiveTimers();
+              return;
+            }
+            const nextStatus = String(logData.status || state.pipeSelRun.status || '').toLowerCase();
+            state.pipeLiveLog = logData;
+            state.pipeSelRun = Object.assign({}, state.pipeSelRun, {
+              status: nextStatus || state.pipeSelRun.status,
+              durationMs: logData.elapsed_ms ?? logData.durationMs ?? state.pipeSelRun.durationMs,
+              exitCode: logData.exit_code ?? logData.exitCode ?? state.pipeSelRun.exitCode,
+              stdoutTail: logData.stdout ?? logData.stdoutTail ?? state.pipeSelRun.stdoutTail,
+              stderrTail: logData.stderr ?? logData.stderrTail ?? state.pipeSelRun.stderrTail,
+              summary: logData.summary ?? state.pipeSelRun.summary,
+              errorDetail: logData.error_detail ?? logData.errorDetail ?? state.pipeSelRun.errorDetail,
+              finishedAt: logData.finishedAt ?? state.pipeSelRun.finishedAt,
+            });
+            const pre = document.getElementById('pipe-live-log-pre');
+            if (pre) {
+              const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48;
+              renderLogStreamInto(pre, state.pipeSelRun);
+              if (nearBottom) pre.scrollTop = pre.scrollHeight;
+            }
+            updateLiveElapsedUI();
+            if (!isRunActive({ status: nextStatus })) {
+              stopPipeLiveTimers();
+              state.pipePendingJobs.delete(jobId);
+              const [rR, fR] = await Promise.allSettled([api('runs?limit=400'), api('freshness')]);
+              if (rR.status === 'fulfilled') state.runs = rR.value;
+              if (fR.status === 'fulfilled') state.freshness = fR.value;
+              renderPipelines();
+              updateRailDots();
+            }
+          } catch (_) {
+            // Transient poll errors ignored while run executes; fallback refresh runs if needed
+          }
+        };
+        pollOnce();
+        state.pipeLivePollId = setInterval(pollOnce, 750);
+      }
+      function renderLogStreamInto(container, run) {
+        const parts = [];
+        if (run?.summary) parts.push(['out', run.summary]);
+        if (run?.stdoutTail) parts.push(['out', run.stdoutTail]);
+        if (run?.errorDetail) parts.push(['err', run.errorDetail]);
+        if (run?.stderrTail) parts.push(['err', run.stderrTail]);
+        if (!parts.length) {
+          container.replaceChildren(document.createTextNode(isRunActive(run) ? 'Waiting for output…' : '(no output captured)'));
+          return;
+        }
+        const frag = document.createDocumentFragment();
+        parts.forEach(([kind, txt], i) => {
+          if (i > 0) frag.append(document.createTextNode('\n\n'));
+          const span = el('span', txt, kind === 'err' ? 'log-err' : '');
+          frag.append(span);
+        });
+        container.replaceChildren(frag);
+      }
+      async function triggerPipelineJob(job, openerEl = null) {
+        const tempId = 'pending-' + Date.now();
+        const optimisticRun = {
+          runID: tempId,
+          jobID: job.id,
+          pool: job.pool,
+          status: 'running',
+          startedAt: new Date().toISOString(),
+          durationMs: 0,
+          stdoutTail: 'Starting pipeline run…',
+        };
+        state.pipePendingJobs.add(job.id);
+        state.pipeSelJobId = job.id;
+        state.pipeSelRun = optimisticRun;
+        state.pipeInspTab = 'logs';
+        state.runs = [optimisticRun, ...state.runs];
+        renderPipelines();
+        if (isCompact()) {
+          openSheet('Run Inspector', byId('pipe-inspector'), { borrow: true, restoreFocus: openerEl, kind: 'pipe-insp' });
+        }
+        stopPipeLiveTimers();
+        state.pipeElapsedId = setInterval(updateLiveElapsedUI, 250);
+        try {
+          const run = await api('jobs/' + encodeURIComponent(job.id) + '/trigger', { method: 'POST' });
+          state.runs = state.runs.filter(r => r.runID !== tempId);
+          if (run && run.runID) {
+            state.runs = [run, ...state.runs.filter(r => r.runID !== run.runID)];
+            state.pipeSelRun = run;
+          }
+          if (isRunActive(run)) {
+            startLiveRunPolling(job.id, run);
+            renderPipelines();
+          } else {
+            state.pipePendingJobs.delete(job.id);
+            stopPipeLiveTimers();
+            toast(job.id + ': ' + (run?.status || 'done'));
+            loaders.pipelines();
+          }
+        } catch (err) {
+          state.pipePendingJobs.delete(job.id);
+          stopPipeLiveTimers();
+          state.runs = state.runs.filter(r => r.runID !== tempId);
+          state.pipeSelRun = {
+            runID: tempId,
+            jobID: job.id,
+            status: 'failed',
+            startedAt: optimisticRun.startedAt,
+            errorDetail: err.message,
+          };
+          toast(err.message, true);
+          renderPipelines();
+        }
+      }
+
       function renderPipeInspector(byJob) {
         const insp = byId('pipe-inspector');
         const job = state.jobs.find(j => j.id === state.pipeSelJobId);
-        if (!job) { emptyBox(insp, 'Run Inspector', 'Click any pipeline row or card to inspect logs.'); return; }
+        if (!job) { emptyBox(insp, 'Run Inspector', 'Click any pipeline row or run cell to inspect logs.'); return; }
         const run = (state.pipeSelRun && state.pipeSelRun.jobID === job.id) ? state.pipeSelRun : ((byJob.get(job.id) || [])[0] || null);
         const parts = [el('div', job.id, 'insp-name')];
-        if (run) parts.push(stInline(run.status));
+        if (run) {
+          const stRow = el('div'); stRow.style.display = 'flex'; stRow.style.alignItems = 'center'; stRow.style.justifyContent = 'space-between'; stRow.style.gap = '8px';
+          stRow.append(stInline(run.status));
+          if (isRunActive(run)) {
+            const live = el('span', null, 'run-live-meta');
+            const elapsed = el('span', fmtDur(Math.max(0, Date.now() - new Date(run.startedAt).getTime())), 'mono');
+            elapsed.id = 'pipe-live-elapsed';
+            live.append(el('span', 'Live'), elapsed);
+            stRow.append(live);
+          }
+          parts.push(stRow);
+        }
         const kv = el('div', null, 'kv-rows');
-        [['Pool', job.pool || '-'], ['Schedule', job.schedule || 'manual'], ['Duration', run ? fmtDur(run.durationMs) : '-'], ['Started', run?.startedAt ? new Date(run.startedAt).toLocaleString() : '-'], ['Exit code', run?.exitCode == null ? '-' : String(run.exitCode)]].forEach(([k, v]) => {
+        [['Pool', job.pool || '-'], ['Schedule', job.schedule || 'manual'], ['Duration', run ? (isRunActive(run) ? 'running…' : fmtDur(run.durationMs)) : '-'], ['Started', run?.startedAt ? new Date(run.startedAt).toLocaleString() : '-'], ['Exit code', run?.exitCode == null ? '-' : String(run.exitCode)]].forEach(([k, v]) => {
           const r = el('div', null, 'kv-row'); r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono')); kv.append(r);
         });
         parts.push(kv);
         if (run) {
-          const seg = el('div', null, 'capsule-group glass');
+          const seg = el('div', null, 'capsule-group glass seg');
           const pane = el('div');
           const drawSub = sub => {
             state.pipeInspTab = sub;
             seg.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.sub === sub));
             if (sub === 'logs') {
-              const txt = [run.summary, run.errorDetail, run.stdoutTail, run.stderrTail].filter(Boolean).join('\n\n') || '(no output captured)';
-              pane.replaceChildren(el('pre', txt, 'log-lines'));
+              const pre = el('pre', '', 'log-lines');
+              pre.id = 'pipe-live-log-pre';
+              renderLogStreamInto(pre, run);
+              pane.replaceChildren(pre);
             } else if (sub === 'timeline') {
               const items = (byJob.get(job.id) || []).slice(0, 12);
+              if (!items.length) { pane.replaceChildren(el('div', 'No timeline runs yet.', 'muted')); return; }
               const starts = items.map(r => new Date(r.startedAt).getTime());
               const minT = Math.min(...starts), span = Math.max(1000, Math.max(...items.map((r, i) => r.finishedAt ? new Date(r.finishedAt).getTime() : starts[i] + Number(r.durationMs || 500))) - minT);
               const box = el('div');
@@ -1823,16 +2516,16 @@ enum EmbeddedUIScript {
           drawSub(state.pipeInspTab);
         }
         const foot = el('div', null, 'insp-foot');
-        const trigNow = el('button', run?.status === 'failed' ? 'Retry Run' : 'Trigger Now', 'btn prominent sm'); trigNow.type = 'button';
-        trigNow.disabled = job.enabled === false;
-        trigNow.addEventListener('click', async () => {
-          trigNow.disabled = true;
-          try {
-            const r = await api('jobs/' + encodeURIComponent(job.id) + '/trigger', { method: 'POST' });
-            state.pipeSelJobId = job.id; state.pipeSelRun = r;
-            toast(job.id + ': ' + r.status); loaders.pipelines();
-          } catch (e) { toast(e.message, true); } finally { trigNow.disabled = job.enabled === false; }
-        });
+        const matchingFresh = state.freshness.find(f => String(f.model || '').toLowerCase() === job.id.replace('/', '.').toLowerCase());
+        if (matchingFresh) {
+          const slaBtn = el('button', 'Edit SLA', 'btn sm'); slaBtn.type = 'button';
+          slaBtn.addEventListener('click', () => openSLADrawer(matchingFresh.model, matchingFresh));
+          foot.append(slaBtn);
+        }
+        const trigNow = el('button', state.pipePendingJobs.has(job.id) ? 'Running…' : (run?.status === 'failed' ? 'Retry Run' : 'Trigger Now'), 'btn prominent sm');
+        trigNow.type = 'button';
+        trigNow.disabled = job.enabled === false || state.pipePendingJobs.has(job.id);
+        trigNow.addEventListener('click', () => triggerPipelineJob(job, trigNow));
         foot.append(trigNow); parts.push(foot);
         insp.replaceChildren(...parts);
       }
@@ -1929,14 +2622,12 @@ enum EmbeddedUIScript {
           });
           const tdS = tr.insertCell(); tdS.append(strip);
           const tdSw = tr.insertCell(); tdSw.append(makeToggle(j));
-          const trig = el('button', 'Trigger', 'btn capsule sm'); trig.type = 'button'; trig.disabled = j.enabled === false;
-          trig.addEventListener('click', async e => {
-            e.stopPropagation(); trig.disabled = true;
-            try {
-              const run = await api('jobs/' + encodeURIComponent(j.id) + '/trigger', { method: 'POST' });
-              state.pipeSelJobId = j.id; state.pipeSelRun = run;
-              toast(j.id + ': ' + run.status); loaders.pipelines();
-            } catch (err) { toast(err.message, true); } finally { trig.disabled = j.enabled === false; }
+          const trig = el('button', state.pipePendingJobs.has(j.id) ? 'Running…' : 'Trigger', 'btn capsule sm');
+          trig.type = 'button';
+          trig.disabled = j.enabled === false || state.pipePendingJobs.has(j.id);
+          trig.addEventListener('click', e => {
+            e.stopPropagation();
+            triggerPipelineJob(j, trig);
           });
           const tdA = tr.insertCell(); tdA.append(trig);
           tr.replaceChildren(el('td', j.id, 'mono'), el('td', j.pool || '-', 'muted'), el('td', j.schedule || 'manual', 'mono dim'), tdS, tdSw, tdA);
@@ -1966,11 +2657,25 @@ enum EmbeddedUIScript {
         openDrawer('Run All Pipelines', box);
       });
 
-      // 5. MEMORY (Faceted Store + Interactive Relationship Graph + Safe Markdown Reader)
+      // 5. MEMORY (Faceted Store + Per-Collection Namespace Tree + Rich Clustered Graph + Safe Markdown Reader)
       let memTimer;
-      const memNsLabel = ns => {
-        const parts = String(ns).split('/').filter(Boolean);
-        if (parts.length <= 2 || ns.length <= 24) return ns;
+      const cleanDisplayNs = (ns, collection) => {
+        const raw = String(ns || '').trim();
+        if (!raw) return 'general';
+        const parts = raw.split('/').filter(Boolean);
+        const col = String(collection || '').toLowerCase();
+        // Strip leading collection/home/personal wrapper when redundant
+        if (parts.length > 1 && col && parts[0].toLowerCase() === col) parts.shift();
+        if (parts.length > 1 && (parts[0] === 'personal' || parts[0] === 'shared') && (col === 'homelab' || col === 'personal' || col === 'bots')) {
+          parts.shift();
+        }
+        return parts.join('/') || raw;
+      };
+      const memNsLabel = (ns, collection, displayNs) => {
+        const s = displayNs ? String(displayNs) : cleanDisplayNs(ns, collection);
+        if (s.length <= 26) return s;
+        const parts = s.split('/').filter(Boolean);
+        if (parts.length <= 2) return s.slice(0, 25) + '…';
         return '…/' + parts.slice(-2).join('/');
       };
 
@@ -2051,50 +2756,144 @@ enum EmbeddedUIScript {
       function renderMemoryGraph() {
         const mount = byId('mem-graph-mount');
         const g = state.memGraph || { nodes: [], edges: [] };
-        const activeEdges = g.edges.filter(e => state.memEdgeTypes[e.kind] !== false);
-        if (!g.nodes.length) {
+        const focusBtn = byId('mg-focus-btn');
+        if (focusBtn) {
+          focusBtn.hidden = !(state.memSelectedId || state.memGraphFocus);
+          focusBtn.classList.toggle('active', Boolean(state.memGraphFocus));
+          focusBtn.textContent = state.memGraphFocus ? 'Reset Focus' : 'Focus 1-hop';
+        }
+        const activeEdges = (g.edges || []).filter(e => e.kind !== 'cluster' && state.memEdgeTypes[e.kind] !== false);
+        let allMems = (g.nodes || []).filter(n => n.kind === 'memory');
+        // Never leave graph blank when list items exist!
+        if (!allMems.length && state.memItems.length) {
+          allMems = state.memItems.slice(0, 28).map(m => ({
+            id: m.id,
+            kind: 'memory',
+            label: m.title || m.id.slice(0, 8),
+            collection: m.collection || 'default',
+            display_namespace: m.display_namespace || cleanDisplayNs(m.namespace, m.collection),
+            namespace: m.namespace,
+            tags: m.tags || [],
+          }));
+        }
+        if (!allMems.length) {
           emptyBox(mount, 'No memory graph nodes', 'Adjust filters or add a memory entry.');
           byId('mem-graph-note').textContent = '';
           return;
         }
-        const allMems = g.nodes.filter(n => n.kind === 'memory');
-        const mems = state.memGraphFocus ? allMems : allMems.slice(0, 24);
+
+        // Apply 1-hop focus filter if active
+        let mems = allMems;
+        if (state.memGraphFocus) {
+          const hop = new Set([state.memGraphFocus]);
+          activeEdges.forEach(e => {
+            if (e.from === state.memGraphFocus) hop.add(e.to);
+            if (e.to === state.memGraphFocus) hop.add(e.from);
+          });
+          const focused = allMems.filter(m => hop.has(m.id));
+          if (focused.length) mems = focused;
+        } else {
+          mems = allMems.slice(0, 32);
+        }
         const keptIds = new Set(mems.map(m => m.id));
-        const allExtras = g.nodes.filter(n => n.kind !== 'memory');
+        const allExtras = (g.nodes || []).filter(n => n.kind !== 'memory' && n.kind !== 'cluster');
         const extras = allExtras.filter(ex => activeEdges.some(e => (e.from === ex.id && keptIds.has(e.to)) || (e.to === ex.id && keptIds.has(e.from)))).slice(0, 14);
         extras.forEach(ex => keptIds.add(ex.id));
         const visEdges = activeEdges.filter(e => keptIds.has(e.from) && keptIds.has(e.to));
 
-        const nw = 128, nh = 34;
-        const inner = state.memGraphFocus ? mems.filter(m => m.id !== state.memGraphFocus).slice(0, 8) : mems.slice(0, Math.min(8, mems.length));
-        const mid = state.memGraphFocus ? mems.filter(m => m.id !== state.memGraphFocus).slice(8) : mems.slice(inner.length);
-        const rxInner = Math.max(152, (inner.length * (nw + 14)) / (2 * Math.PI));
-        const ryInner = Math.max(96, rxInner * 0.72);
-        const rxMid = Math.max(rxInner + nw + 26, (mid.length * (nw + 14)) / (2 * Math.PI));
-        const ryMid = Math.max(ryInner + nh + 64, rxMid * 0.72);
-        const rxExt = extras.length ? Math.max(rxMid + nw + 26, (extras.length * (nw + 14)) / (2 * Math.PI)) : rxMid;
-        const ryExt = extras.length ? Math.max(ryMid + nh + 64, rxExt * 0.72) : ryMid;
-        const padX = nw / 2 + 24;
-        const padY = nh / 2 + 28;
-        const W = Math.round(rxExt * 2 + padX * 2), H = Math.round(ryExt * 2 + padY * 2);
-        const cx = W / 2, cy = H / 2;
+        const nw = 136, nh = 34;
         const pos = new Map();
-        const placeRing = (arr, rx, ry, offsetAng) => {
-          arr.forEach((n, i) => {
-            const ang = (i / Math.max(1, arr.length)) * Math.PI * 2 - Math.PI / 2 + offsetAng;
-            pos.set(n.id, { x: cx + Math.cos(ang) * rx, y: cy + Math.sin(ang) * ry, n });
+        const clusterBoxes = [];
+        const showClusters = state.memEdgeTypes.clusters !== false && !state.memGraphFocus;
+        let W = 760, H = 520;
+
+        if (showClusters) {
+          // Group nodes by clean namespace cluster frames
+          const groups = new Map();
+          mems.forEach(m => {
+            const nsKey = m.display_namespace || cleanDisplayNs(m.namespace, m.collection);
+            const key = m.cluster_label || ((m.collection ? m.collection + ' / ' : '') + nsKey);
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(m);
           });
-        };
-        if (state.memGraphFocus && mems.some(m => m.id === state.memGraphFocus)) {
-          const center = mems.find(m => m.id === state.memGraphFocus);
-          pos.set(center.id, { x: cx, y: cy, n: center });
-          placeRing(inner, rxInner, ryInner, 0);
-          placeRing(mid, rxMid, ryMid, 0.2);
+          const sortedGroups = [...groups.entries()].sort((a, b) => b[1].length - a[1].length);
+          const padX = 28, padY = 28, innerPad = 14, hdrH = 22, gapX = 12, gapY = 10, clusterGap = 24;
+          const colsCount = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(sortedGroups.length))));
+          let curX = padX, curY = padY, rowMaxH = 0, maxRight = 0;
+
+          sortedGroups.forEach(([label, arr], gi) => {
+            const innerCols = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(arr.length))));
+            const innerRows = Math.ceil(arr.length / innerCols);
+            const bw = innerPad * 2 + innerCols * nw + (innerCols - 1) * gapX;
+            const bh = innerPad * 2 + hdrH + innerRows * nh + (innerRows - 1) * gapY;
+            if (gi > 0 && gi % colsCount === 0) {
+              curX = padX;
+              curY += rowMaxH + clusterGap;
+              rowMaxH = 0;
+            }
+            clusterBoxes.push({ label, x: curX, y: curY, w: bw, h: bh, count: arr.length });
+            arr.forEach((n, idx) => {
+              const r = Math.floor(idx / innerCols);
+              const c = idx % innerCols;
+              pos.set(n.id, {
+                x: curX + innerPad + c * (nw + gapX) + nw / 2,
+                y: curY + innerPad + hdrH + r * (nh + gapY) + nh / 2,
+                n,
+              });
+            });
+            curX += bw + clusterGap;
+            maxRight = Math.max(maxRight, curX);
+            rowMaxH = Math.max(rowMaxH, bh);
+          });
+          if (extras.length) {
+            const exY = curY + rowMaxH + clusterGap;
+            const exCols = Math.max(1, Math.min(5, Math.floor(Math.max(400, maxRight - padX * 2) / (nw + gapX))));
+            const exRows = Math.ceil(extras.length / exCols);
+            const exW = innerPad * 2 + Math.min(extras.length, exCols) * nw + (Math.min(extras.length, exCols) - 1) * gapX;
+            const exH = innerPad * 2 + hdrH + exRows * nh + (exRows - 1) * gapY;
+            clusterBoxes.push({ label: 'Evidence & Entities', x: padX, y: exY, w: exW, h: exH, count: extras.length });
+            extras.forEach((n, idx) => {
+              const r = Math.floor(idx / exCols);
+              const c = idx % exCols;
+              pos.set(n.id, {
+                x: padX + innerPad + c * (nw + gapX) + nw / 2,
+                y: exY + innerPad + hdrH + r * (nh + gapY) + nh / 2,
+                n,
+              });
+            });
+            maxRight = Math.max(maxRight, padX + exW + clusterGap);
+            rowMaxH = exY + exH - curY;
+          }
+          W = Math.max(520, Math.round(maxRight + padX - clusterGap));
+          H = Math.max(360, Math.round(curY + rowMaxH + padY));
         } else {
-          placeRing(inner, inner.length <= 1 ? 0 : rxInner, inner.length <= 1 ? 0 : ryInner, 0);
-          placeRing(mid, rxMid, ryMid, 0.2);
+          const inner = state.memGraphFocus ? mems.filter(m => m.id !== state.memGraphFocus).slice(0, 8) : mems.slice(0, Math.min(8, mems.length));
+          const mid = state.memGraphFocus ? mems.filter(m => m.id !== state.memGraphFocus).slice(8) : mems.slice(inner.length);
+          const rxInner = Math.max(156, (inner.length * (nw + 14)) / (2 * Math.PI));
+          const ryInner = Math.max(100, rxInner * 0.72);
+          const rxMid = Math.max(rxInner + nw + 26, (mid.length * (nw + 14)) / (2 * Math.PI));
+          const ryMid = Math.max(ryInner + nh + 64, rxMid * 0.72);
+          const rxExt = extras.length ? Math.max(rxMid + nw + 26, (extras.length * (nw + 14)) / (2 * Math.PI)) : rxMid;
+          const ryExt = extras.length ? Math.max(ryMid + nh + 64, rxExt * 0.72) : ryMid;
+          const padX = nw / 2 + 28, padY = nh / 2 + 34;
+          W = Math.round(rxExt * 2 + padX * 2); H = Math.round(ryExt * 2 + padY * 2);
+          const cx = W / 2, cy = H / 2;
+          const placeRing = (arr, rx, ry, offsetAng) => {
+            arr.forEach((n, i) => {
+              const ang = (i / Math.max(1, arr.length)) * Math.PI * 2 - Math.PI / 2 + offsetAng;
+              pos.set(n.id, { x: cx + Math.cos(ang) * rx, y: cy + Math.sin(ang) * ry, n });
+            });
+          };
+          if (state.memGraphFocus && mems.some(m => m.id === state.memGraphFocus)) {
+            pos.set(state.memGraphFocus, { x: cx, y: cy, n: mems.find(m => m.id === state.memGraphFocus) });
+            placeRing(inner, rxInner, ryInner, 0);
+            placeRing(mid, rxMid, ryMid, 0.2);
+          } else {
+            placeRing(inner, inner.length <= 1 ? 0 : rxInner, inner.length <= 1 ? 0 : ryInner, 0);
+            placeRing(mid, rxMid, ryMid, 0.2);
+          }
+          if (extras.length) placeRing(extras, rxExt, ryExt, 0.35);
         }
-        if (extras.length) placeRing(extras, rxExt, ryExt, 0.35);
 
         const sel = state.memSelectedId;
         const neigh = new Set();
@@ -2105,8 +2904,16 @@ enum EmbeddedUIScript {
             if (e.to === sel) neigh.add(e.from);
           });
         }
+        const searchNeedle = (state.memSearch || '').trim().toLowerCase();
 
         const svg = svgEl('svg', { width: W, height: H, class: 'mem-graph-svg', role: 'img', 'aria-label': 'Memory relationship graph' });
+        // Cluster frames behind edges & nodes
+        clusterBoxes.forEach(cb => {
+          svg.append(svgEl('rect', { class: 'mem-cluster-rect', x: cb.x, y: cb.y, width: cb.w, height: cb.h, rx: 12 }));
+          const lbl = svgEl('text', { class: 'mem-cluster-label', x: cb.x + 12, y: cb.y + 18 });
+          lbl.textContent = `${cb.label} (${cb.count})`;
+          svg.append(lbl);
+        });
         visEdges.forEach(e => {
           const p1 = pos.get(e.from), p2 = pos.get(e.to);
           if (!p1 || !p2) return;
@@ -2117,7 +2924,7 @@ enum EmbeddedUIScript {
             d: `M ${p1.x} ${p1.y} Q ${mx} ${my} ${p2.x} ${p2.y}`,
             class: `mem-edge ${e.kind}` + (isHot ? ' hot' : (isDim ? ' dim' : ''))
           });
-          path.addEventListener('mouseenter', ev => showTip(ev, `${e.kind}: ${e.label}`));
+          path.addEventListener('mouseenter', ev => showTip(ev, `${e.kind}: ${e.label || ''}`));
           path.addEventListener('mouseleave', hideTip);
           svg.append(path);
         });
@@ -2125,17 +2932,19 @@ enum EmbeddedUIScript {
         pos.forEach(({ x, y, n }) => {
           const isSel = sel === n.id;
           const isDim = sel && !neigh.has(n.id);
+          const searchHit = searchNeedle && String(n.label || '').toLowerCase().includes(searchNeedle);
+          const searchDim = searchNeedle && !searchHit;
           const grp = svgEl('g', {
-            class: `mem-node kind-${n.kind}` + (isSel ? ' selected' : '') + (isDim ? ' dim' : ''),
+            class: `mem-node kind-${n.kind}` + (isSel ? ' selected' : '') + (isDim ? ' dim' : '') + (searchHit ? ' search-hit' : '') + (searchDim ? ' search-dim' : ''),
             transform: `translate(${x - nw / 2} ${y - nh / 2})`,
             tabindex: 0, role: 'button'
           });
           grp.append(svgEl('rect', { class: 'm-box', width: nw, height: nh, rx: n.kind === 'memory' ? 9 : 17 }));
           const t = svgEl('text', { class: 'm-label', x: nw / 2, y: 21, 'text-anchor': 'middle', 'font-size': 12 });
           const rawLabel = String(n.label || n.id);
-          t.textContent = rawLabel.length > 15 ? rawLabel.slice(0, 14) + '…' : rawLabel;
+          t.textContent = rawLabel.length > 16 ? rawLabel.slice(0, 15) + '…' : rawLabel;
           grp.append(t);
-          grp.addEventListener('mouseenter', ev => showTip(ev, `${n.kind}: ${n.label}${n.namespace ? ' · ' + n.namespace : ''}`));
+          grp.addEventListener('mouseenter', ev => showTip(ev, `${n.kind}: ${n.label}${n.namespace ? ' · ' + cleanDisplayNs(n.namespace, n.collection) : ''}`));
           grp.addEventListener('mouseleave', hideTip);
           grp.addEventListener('click', () => {
             if (n.kind === 'memory') {
@@ -2151,8 +2960,8 @@ enum EmbeddedUIScript {
           svg.append(grp);
         });
         mount.replaceChildren(svg);
-        byId('mem-graph-note').textContent = `${pos.size} nodes · ${visEdges.length} edges${allMems.length > mems.length ? ` (top ${mems.length} of ${allMems.length})` : ''}. Tap a node to inspect.`;
-        fitMemGraph();
+        byId('mem-graph-note').textContent = `${pos.size} nodes · ${visEdges.length} edges${allMems.length > mems.length ? ` (showing ${mems.length} of ${allMems.length})` : ''}`;
+        requestAnimationFrame(fitMemGraph);
       }
 
       function syncMemFilterBadge() {
@@ -2194,16 +3003,57 @@ enum EmbeddedUIScript {
           return btn;
         }));
 
+        // Hierarchical namespace tree grouped cleanly per collection
+        const nsWrap = byId('mem-ns-list');
         const nsList = f?.namespaces || [];
         const total = f?.total ?? state.memTotal;
-        const nsItems = [{ value: '', label: 'All namespaces', count: total }, ...nsList.map(x => ({ value: x.value, label: memNsLabel(x.value), count: x.count }))];
-        byId('mem-ns-list').replaceChildren(...nsItems.map(it => {
-          const b = el('button', null, 'side-item' + (state.memNs === it.value ? ' active' : '')); b.type = 'button';
-          if (it.value) b.title = it.value;
-          b.append(el('span', it.label, it.value ? 'mono' : ''), el('span', String(it.count), 'side-count'));
-          b.addEventListener('click', () => { state.memNs = it.value; state.memOffset = 0; renderMemory(); });
-          return b;
-        }));
+        const nodes = [];
+        const allBtn = el('button', null, 'side-item' + (!state.memNs ? ' active' : '')); allBtn.type = 'button';
+        allBtn.append(el('span', 'All namespaces'), el('span', String(total), 'side-count'));
+        allBtn.addEventListener('click', () => { state.memNs = ''; state.memOffset = 0; renderMemory(); });
+        nodes.push(allBtn);
+
+        const byCol = new Map();
+        nsList.forEach(x => {
+          const col = x.collection || state.memCol || (String(x.value || '').split('/').filter(Boolean)[0]) || 'default';
+          if (!byCol.has(col)) byCol.set(col, []);
+          byCol.get(col).push(x);
+        });
+        if (byCol.size <= 1) {
+          nsList.forEach(x => {
+            const label = memNsLabel(x.value, x.collection || state.memCol, x.display_value || x.displayNamespace);
+            const b = el('button', null, 'side-item' + (state.memNs === x.value ? ' active' : '')); b.type = 'button';
+            b.title = x.value;
+            b.append(el('span', label, 'mono'), el('span', String(x.count), 'side-count'));
+            b.addEventListener('click', () => { state.memNs = x.value; state.memOffset = 0; renderMemory(); });
+            nodes.push(b);
+          });
+        } else {
+          [...byCol.entries()].sort((a, b) => a[0].localeCompare(b[0])).forEach(([col, entries]) => {
+            const det = el('details', null, 'mem-ns-group');
+            det.open = !state.memCol || state.memCol === col || entries.some(e => e.value === state.memNs);
+            const sumCount = entries.reduce((s, e) => s + Number(e.count || 0), 0);
+            const sum = el('summary', null, 'mem-ns-summary');
+            sum.append(el('span', col), el('span', String(sumCount), 'side-count'));
+            const children = el('div', null, 'mem-ns-children');
+            entries.forEach(x => {
+              const label = memNsLabel(x.value, col, x.display_value || x.displayNamespace);
+              const b = el('button', null, 'side-item' + (state.memNs === x.value ? ' active' : '')); b.type = 'button';
+              b.title = x.value;
+              b.append(el('span', label, 'mono'), el('span', String(x.count), 'side-count'));
+              b.addEventListener('click', () => {
+                if (state.memCol && state.memCol !== col) state.memCol = col;
+                state.memNs = x.value;
+                state.memOffset = 0;
+                renderMemory();
+              });
+              children.append(b);
+            });
+            det.append(sum, children);
+            nodes.push(det);
+          });
+        }
+        nsWrap.replaceChildren(...nodes);
 
         const tagWrap = byId('mem-tag-chips');
         const tags = (f?.tags || []).slice(0, 28);
@@ -2416,31 +3266,47 @@ enum EmbeddedUIScript {
         } catch (err) { toast(err.message, true); }
       }
 
-      function openUnlockDrawer() {
+      function openUnlockDrawer(opts = {}) {
         const f = el('form'); f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '12px';
-        f.append(el('p', 'Enter your unlock token to view private memory collections in this browser session.', 'muted'));
+        f.append(el('p', opts.reason || 'Enter your unlock token to view private memory collections and reveal Keychain secrets in this browser session.', 'muted'));
+        const hint = el('div', null, 'mem-unlock-hint');
+        const kcItem = state.unlockHint?.keychain_item || 'homelab/arisoo/arisoo_web_memory_token';
+        const cliHint = state.unlockHint?.cli_hint || 'arisoo secrets get arisoo_web_memory_token';
+        hint.append(el('div', `Keychain entry: ${kcItem} (also available in Settings → Secrets on localhost).`));
+        const cmdRow = el('div', null, 'mem-unlock-cmd');
+        const cmdText = el('code', cliHint);
+        const copyCmd = el('button', 'Copy', 'btn capsule sm'); copyCmd.type = 'button';
+        copyCmd.addEventListener('click', () => copyText(cliHint, 'Copied command'));
+        cmdRow.append(cmdText, copyCmd);
+        hint.append(cmdRow);
+        f.append(hint);
+
         const tL = el('label', 'Unlock token', 'field');
-        const tok = el('input', null, 'input');
+        const tok = el('input', null, 'input mono');
         tok.type = 'password';
         tok.required = true;
+        tok.placeholder = 'Paste unlock token…';
         tok.setAttribute('autocomplete', 'current-password');
         tL.append(tok);
-        const errBox = el('div', '', 'err-text'); errBox.style.fontSize = 'var(--text-sub)'; errBox.hidden = true;
-        const sub = el('button', 'Unlock Private Memory', 'btn prominent sm'); sub.type = 'submit';
+        const errBox = el('div', '', 'mem-unlock-err'); errBox.hidden = true;
+        const sub = el('button', 'Unlock', 'btn prominent sm'); sub.type = 'submit';
         f.append(tL, errBox, sub);
         f.addEventListener('submit', async e => {
           e.preventDefault(); sub.disabled = true; errBox.hidden = true;
           try {
-            await api('memory/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: tok.value }) });
+            await api('memory/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: tok.value.trim() }) });
             state.memUnlockedViaToken = true;
-            closeDrawer(); toast('Private collections unlocked'); renderMemory();
+            closeDrawer(); toast('Session unlocked');
+            if (typeof opts.onUnlocked === 'function') opts.onUnlocked();
+            else renderMemory();
           } catch (err) {
-            errBox.textContent = err.message || 'Invalid token';
+            errBox.textContent = err.message || 'Invalid unlock token';
             errBox.hidden = false;
             tok.focus();
           } finally { sub.disabled = false; }
         });
         openDrawer('Unlock Private Memory', f);
+        setTimeout(() => tok.focus(), 50);
       }
 
       async function renderMemory() {
@@ -2505,13 +3371,23 @@ enum EmbeddedUIScript {
           byId('mem-count').textContent = `${fmtNum(state.memTotal)} entr${state.memTotal === 1 ? 'y' : 'ies'}`;
 
           if (state.memView === 'graph') {
-            const gQs = new URLSearchParams({ q: state.memSearch, limit: '80', shared_tags: state.memEdgeTypes.shared_tag ? '1' : '0' });
+            const gQs = new URLSearchParams({
+              q: state.memSearch,
+              limit: '80',
+              shared_tags: state.memEdgeTypes.shared_tag ? '1' : '0',
+              clusters: state.memEdgeTypes.clusters ? '1' : '0',
+            });
             if (state.memCol) gQs.set('collection', state.memCol);
             if (state.memNs) gQs.set('namespace', state.memNs);
             if (state.memGraphFocus) gQs.set('focus', state.memGraphFocus);
             const gData = await api('memory/graph?' + gQs);
             if (seq !== state.memoryRenderSeq) return;
             state.memGraph = gData;
+            if (gData.autoSharedTags) state.memEdgeTypes.shared_tag = true;
+            if (gData.autoClusters) state.memEdgeTypes.clusters = true;
+            byId('mem-edge-filters').querySelectorAll('button[data-edge]').forEach(btn => {
+              btn.classList.toggle('active', state.memEdgeTypes[btn.dataset.edge] !== false);
+            });
             renderMemoryGraph();
             loadMemoryDetail(state.memSelectedId || items[0]?.id, items[0]?.collection);
             return;
@@ -2521,7 +3397,7 @@ enum EmbeddedUIScript {
           list.replaceChildren(...items.map(m => {
             const card = el('article', null, 'mem-card' + (state.memSelectedId === m.id ? ' sel' : ''));
             const head = el('div', null, 'mem-head');
-            head.append(el('span', m.title, 'mem-title'), el('span', memNsLabel(m.namespace), 'dim mono'));
+            head.append(el('span', m.title, 'mem-title'), el('span', memNsLabel(m.namespace, m.collection, m.display_namespace), 'dim mono'));
             card.append(head, el('p', m.content, 'mem-snippet'));
             const meta = el('div', null, 'mem-meta-row');
             if (m.collection) meta.append(el('span', m.collection, 'mem-pill'));
@@ -2575,12 +3451,17 @@ enum EmbeddedUIScript {
       byId('mem-new-btn').addEventListener('click', openMemoryCreateDrawer);
       byId('mem-prev').addEventListener('click', () => { state.memOffset = Math.max(0, state.memOffset - state.memLimit); renderMemory(); });
       byId('mem-next').addEventListener('click', () => { if (state.memHasMore) { state.memOffset += state.memLimit; renderMemory(); } });
-      byId('mem-edge-filters').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+      byId('mem-edge-filters').querySelectorAll('button[data-edge]').forEach(b => b.addEventListener('click', () => {
         const k = b.dataset.edge;
         state.memEdgeTypes[k] = !state.memEdgeTypes[k];
         b.classList.toggle('active', state.memEdgeTypes[k]);
         if (k === 'shared_tag') renderMemory(); else renderMemoryGraph();
       }));
+      byId('mg-focus-btn')?.addEventListener('click', () => {
+        if (state.memGraphFocus) state.memGraphFocus = null;
+        else if (state.memSelectedId) state.memGraphFocus = state.memSelectedId;
+        renderMemory();
+      });
       byId('mg-in').addEventListener('click', () => { state.memGraphZoom = Math.min(2.4, state.memGraphZoom * 1.18); applyMemGraphTransform(); });
       byId('mg-out').addEventListener('click', () => { state.memGraphZoom = Math.max(0.24, state.memGraphZoom / 1.18); applyMemGraphTransform(); });
       byId('mg-fit').addEventListener('click', fitMemGraph);
@@ -2593,10 +3474,188 @@ enum EmbeddedUIScript {
         { onFit: fitMemGraph }
       );
 
-      // 6. SETTINGS (monotonic opsRenderSeq guard + Promise.allSettled + mobile cards + Appearance & App)
+      // Settings mobile horizontal scrollable pill bar
+      const SET_SECTIONS = [
+        ['tenants', 'Tenants'],
+        ['access', 'Access & MCP'],
+        ['secrets', 'Secrets'],
+        ['vars', 'Variables'],
+        ['xcom', 'XCom'],
+        ['maint', 'Health'],
+        ['appearance', 'App'],
+      ];
+      function renderSettingsPills() {
+        const host = byId('set-nav-pills');
+        if (!host) return;
+        host.replaceChildren(...SET_SECTIONS.map(([sec, lbl]) => {
+          const b = el('button', lbl, 'cap-btn' + (state.setSec === sec ? ' active' : ''));
+          b.type = 'button';
+          b.setAttribute('role', 'tab');
+          b.setAttribute('aria-selected', String(state.setSec === sec));
+          b.addEventListener('click', () => { state.setSec = sec; renderSettings(); });
+          return b;
+        }));
+      }
+
+      // Secrets reveal countdown timer
+      function ensureSecretRevealTimer() {
+        if (state.secTickId) return;
+        state.secTickId = setInterval(() => {
+          const now = Date.now();
+          let changed = false;
+          for (const [k, rec] of state.secRevealed.entries()) {
+            if (rec.expiresAt <= now) { state.secRevealed.delete(k); changed = true; }
+          }
+          if (!state.secRevealed.size) { clearInterval(state.secTickId); state.secTickId = null; }
+          if (state.space === 'settings' && state.setSec === 'secrets' && (changed || state.secRevealed.size)) {
+            renderSecretsListOnly();
+          }
+        }, 1000);
+      }
+      async function revealSecretValue(s, copyAfter = false) {
+        const sk = s.namespace + ':' + s.name;
+        const existing = state.secRevealed.get(sk);
+        if (existing && !copyAfter) {
+          state.secRevealed.delete(sk);
+          renderSecretsListOnly();
+          return;
+        }
+        if (existing && copyAfter) {
+          copyText(existing.value, 'Copied ' + s.name);
+          return;
+        }
+        try {
+          const res = await api('secrets/reveal', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: s.name, namespace: s.namespace }),
+          });
+          const val = res.value ?? '';
+          if (copyAfter) {
+            await copyText(val, 'Copied ' + s.name);
+          } else {
+            state.secRevealed.set(sk, { value: val, expiresAt: Date.now() + 30000 });
+            ensureSecretRevealTimer();
+            renderSecretsListOnly();
+          }
+        } catch (err) {
+          if (err.status === 403) {
+            openUnlockDrawer({
+              reason: 'Unlock this session to reveal Keychain secrets.',
+              onUnlocked: () => revealSecretValue(s, copyAfter),
+            });
+          } else {
+            toast(err.message || 'Reveal failed', true);
+          }
+        }
+      }
+      function renderSecretsListOnly() {
+        const body = byId('set-body');
+        if (!body || state.setSec !== 'secrets') return;
+        const needle = (state.secSearch || '').trim().toLowerCase();
+        const filtered = (state.secrets || []).filter(s => {
+          if (state.secNamespace && s.namespace !== state.secNamespace) return false;
+          if (!needle) return true;
+          return (s.name + ' ' + s.namespace + ' ' + (s.source || '')).toLowerCase().includes(needle);
+        });
+        const buildValCell = s => {
+          const sk = s.namespace + ':' + s.name;
+          const rev = state.secRevealed.get(sk);
+          const wrap = el('div', null, 'secret-val-wrap');
+          if (rev) {
+            const leftSec = Math.max(0, Math.ceil((rev.expiresAt - Date.now()) / 1000));
+            const plain = el('span', rev.value, 'secret-plain');
+            plain.title = rev.value;
+            wrap.append(plain, el('span', leftSec + 's', 'secret-cd'));
+          } else {
+            wrap.append(el('span', '••••••••••••', 'secret-mask'));
+          }
+          const eye = el('button', rev ? 'Hide' : 'Reveal', 'btn ghost sm'); eye.type = 'button';
+          eye.setAttribute('aria-label', (rev ? 'Hide ' : 'Reveal ') + s.name);
+          eye.addEventListener('click', () => revealSecretValue(s, false));
+          const cp = el('button', 'Copy', 'btn ghost sm'); cp.type = 'button';
+          cp.setAttribute('aria-label', 'Copy ' + s.name);
+          cp.addEventListener('click', () => revealSecretValue(s, true));
+          wrap.append(eye, cp);
+          return wrap;
+        };
+        const buildSecActions = s => {
+          const sk = s.namespace + ':' + s.name;
+          const wrap = el('div', null, 'toolbar');
+          const ed = el('button', 'Edit', 'btn capsule sm'); ed.type = 'button';
+          ed.addEventListener('click', () => openSecretDrawer(s.name, s.namespace, true));
+          wrap.append(ed);
+          if (state.secConfirmKey === sk) {
+            const yes = el('button', 'Confirm', 'btn danger sm'); yes.type = 'button';
+            yes.addEventListener('click', async () => {
+              try {
+                await api('secrets/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: s.name, namespace: s.namespace }) });
+                state.secRevealed.delete(sk);
+                state.secConfirmKey = null;
+                renderSettings();
+                toast('Deleted ' + s.name);
+              } catch (e) { toast(e.message, true); }
+            });
+            const no = el('button', 'Cancel', 'btn sm'); no.type = 'button'; no.addEventListener('click', () => { state.secConfirmKey = null; renderSecretsListOnly(); });
+            wrap.append(yes, no);
+          } else {
+            const del = el('button', 'Delete', 'btn danger sm'); del.type = 'button'; del.addEventListener('click', () => { state.secConfirmKey = sk; renderSecretsListOnly(); }); wrap.append(del);
+          }
+          return wrap;
+        };
+
+        const filterBar = el('div', null, 'toolbar');
+        filterBar.style.padding = '12px 14px';
+        filterBar.style.borderBottom = '1px solid var(--line)';
+        const nsHost = el('div');
+        const allNs = [...new Set([...(state.secretNamespaces || []), ...(state.secrets || []).map(x => x.namespace)])].filter(Boolean).sort();
+        mountListbox(nsHost, [{ value: '', label: 'All namespaces' }, ...allNs.map(n => ({ value: n, label: n }))], state.secNamespace, v => { state.secNamespace = v; renderSecretsListOnly(); }, 'NS');
+        const sIn = el('input', null, 'side-search');
+        sIn.type = 'search';
+        sIn.placeholder = 'Filter secrets…';
+        sIn.style.width = '220px';
+        sIn.value = state.secSearch;
+        sIn.addEventListener('input', e => {
+          state.secSearch = e.target.value;
+          const pos = e.target.selectionStart;
+          renderSecretsListOnly();
+          const again = body.querySelector('input[type="search"]');
+          if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch (_) {} }
+        });
+        filterBar.append(nsHost, sIn);
+
+        if (isMobile()) {
+          body.classList.add('card-mode');
+          const cards = el('div', null, 'kv-cards');
+          filtered.forEach(s => {
+            const c = el('div', null, 'kv-card');
+            c.append(el('div', s.name, 'kv-card-title'));
+            const m = el('div', null, 'kv-card-meta');
+            m.append(el('span', `${s.namespace} · ${s.source || 'Keychain'}`), buildValCell(s));
+            const ac = buildSecActions(s); ac.className = 'kv-card-actions';
+            c.append(m, ac); cards.append(c);
+          });
+          body.replaceChildren(filterBar, filtered.length ? cards : el('div', 'No matching secrets.', 'empty-state'));
+          return;
+        }
+        body.classList.remove('card-mode');
+        const tbl = el('table', null, 'dt');
+        const hr = tbl.createTHead().insertRow(); ['Name', 'Namespace', 'Value', 'Action'].forEach(h => hr.append(el('th', h)));
+        const tb = tbl.createTBody();
+        filtered.forEach(s => {
+          const tr = tb.insertRow();
+          const tdV = tr.insertCell(); tdV.append(buildValCell(s));
+          const tdA = tr.insertCell(); tdA.append(buildSecActions(s));
+          tr.replaceChildren(el('td', s.name, 'mono'), el('td', s.namespace, 'muted'), tdV, tdA);
+        });
+        body.replaceChildren(filterBar, filtered.length ? tbl : el('div', 'No matching secrets.', 'empty-state'));
+      }
+
+      // 6. SETTINGS (monotonic opsRenderSeq guard + Promise.allSettled + mobile pills & cards + Access/MCP + Secrets + Appearance & App)
       async function renderSettings() {
         const seq = ++state.opsRenderSeq;
         byId('set-nav').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.sec === state.setSec));
+        renderSettingsPills();
         const body = byId('set-body'), acts = byId('set-actions');
         acts.replaceChildren();
         body.classList.remove('card-mode');
@@ -2699,52 +3758,83 @@ enum EmbeddedUIScript {
             tr.replaceChildren(el('td', src.name, 'mono'), el('td', src.kind, 'mono muted'), el('td', src.readOnly ? 'Read-only federated' : 'Read/write', 'muted'), tdS);
           });
           body.replaceChildren(tbl);
+        } else if (state.setSec === 'access') {
+          byId('set-heading').textContent = 'Access & MCP';
+          try {
+            const profiles = await api('mcp/profiles');
+            if (seq !== state.opsRenderSeq) return;
+            state.mcpProfiles = Array.isArray(profiles) ? profiles : (profiles.profiles || []);
+          } catch (e) {
+            if (seq === state.opsRenderSeq) emptyBox(body, 'MCP profiles unavailable', e.message || 'Configure [mcp.profiles.*] in arisoo.toml.');
+            return;
+          }
+          if (!state.mcpProfiles.length) {
+            emptyBox(body, 'No MCP profiles configured', 'Add [mcp.profiles.<name>] blocks in arisoo.toml to grant scoped agent access.');
+            return;
+          }
+          const grid = el('div', null, 'mcp-grid');
+          state.mcpProfiles.forEach(p => {
+            const card = el('div', null, 'mcp-card');
+            const head = el('div', null, 'mcp-head');
+            head.append(el('span', p.name || 'profile', 'kv-card-title'));
+            const modeStr = String(p.mode || 'readonly');
+            const isAuthor = modeStr.toLowerCase().includes('author') || modeStr.toLowerCase().includes('write');
+            head.append(el('span', modeStr, 'mcp-badge' + (isAuthor ? ' author' : '')));
+            card.append(head);
+            if (p.description) card.append(el('div', p.description, 'muted'));
+            const kv = el('div', null, 'kv-rows');
+            [
+              ['Tenant', p.tenant || 'shared'],
+              ['Shared write', p.allow_shared_write ? 'Allowed' : 'No'],
+              ['Catalogs', (p.allowed_catalogs || []).join(', ') || 'Default'],
+            ].forEach(([k, v]) => {
+              const r = el('div', null, 'kv-row');
+              r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono'));
+              kv.append(r);
+            });
+            card.append(kv);
+            const chipRow = (label, arr) => {
+              if (!arr || !arr.length) return;
+              const wrap = el('div'); wrap.style.display = 'flex'; wrap.style.flexDirection = 'column'; wrap.style.gap = '4px';
+              wrap.append(el('span', label, 'kv-k'));
+              const chips = el('div', null, 'mcp-chips');
+              arr.slice(0, 12).forEach(v => chips.append(el('span', v, 'mcp-chip')));
+              if (arr.length > 12) chips.append(el('span', `+${arr.length - 12}`, 'mcp-chip'));
+              wrap.append(chips);
+              card.append(wrap);
+            };
+            chipRow('Allowed schemas', p.allowed_schemas);
+            chipRow('Denied schemas', p.denied_schemas);
+            chipRow('Allowed tables', p.allowed_tables);
+            chipRow('Denied tables', p.denied_tables);
+            chipRow('Tools', (p.resolved_tools && p.resolved_tools.length) ? p.resolved_tools : p.allowed_tools);
+
+            const cmdText = `arisoo plugin install --profile ${p.name || 'default'}`;
+            const cmdRow = el('div', null, 'mcp-cmd');
+            cmdRow.append(el('code', cmdText));
+            const cp = el('button', 'Copy', 'btn capsule sm'); cp.type = 'button';
+            cp.addEventListener('click', () => copyText(cmdText, 'Copied install command'));
+            cmdRow.append(cp);
+            card.append(cmdRow);
+            grid.append(card);
+          });
+          body.classList.add('card-mode');
+          body.replaceChildren(grid);
         } else if (state.setSec === 'secrets') {
           byId('set-heading').textContent = 'Secrets (Keychain)';
-          const add = el('button', '+ Add Secret', 'btn capsule prominent sm'); add.type = 'button'; add.addEventListener('click', () => openSecretDrawer('', ''));
+          const add = el('button', '+ Add Secret', 'btn capsule prominent sm'); add.type = 'button'; add.addEventListener('click', () => openSecretDrawer('', '', false));
           acts.append(add);
           const [secR, nsR] = await Promise.allSettled([api('secrets'), api('secrets/namespaces')]);
           if (seq !== state.opsRenderSeq) return;
-          if (nsR.status === 'fulfilled' && Array.isArray(nsR.value) && nsR.value.length) state.secretNamespaces = nsR.value;
+          if (nsR.status === 'fulfilled' && nsR.value) {
+            const nsPayload = nsR.value;
+            const nsList = Array.isArray(nsPayload) ? nsPayload : (nsPayload.namespaces || []);
+            if (Array.isArray(nsList) && nsList.length) state.secretNamespaces = nsList;
+            if (!Array.isArray(nsPayload) && nsPayload.unlock_hint) state.unlockHint = nsPayload.unlock_hint;
+          }
           if (secR.status === 'rejected') { emptyBox(body, 'Secrets unavailable', secR.reason?.message || 'Unable to read Keychain metadata.'); return; }
           state.secrets = secR.value || [];
-          const buildSecActions = s => {
-            const sk = s.namespace + ':' + s.name;
-            const wrap = el('div', null, 'toolbar');
-            const rot = el('button', 'Rotate', 'btn capsule sm'); rot.type = 'button'; rot.addEventListener('click', () => openSecretDrawer(s.name, s.namespace)); wrap.append(rot);
-            if (state.secConfirmKey === sk) {
-              const yes = el('button', 'Confirm', 'btn danger sm'); yes.type = 'button';
-              yes.addEventListener('click', async () => { try { await api('secrets/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: s.name, namespace: s.namespace }) }); state.secConfirmKey = null; renderSettings(); toast('Deleted ' + s.name); } catch (e) { toast(e.message, true); } });
-              const no = el('button', 'Cancel', 'btn sm'); no.type = 'button'; no.addEventListener('click', () => { state.secConfirmKey = null; renderSettings(); });
-              wrap.append(yes, no);
-            } else {
-              const del = el('button', 'Delete', 'btn danger sm'); del.type = 'button'; del.addEventListener('click', () => { state.secConfirmKey = sk; renderSettings(); }); wrap.append(del);
-            }
-            return wrap;
-          };
-          if (isMobile()) {
-            body.classList.add('card-mode');
-            const cards = el('div', null, 'kv-cards');
-            state.secrets.forEach(s => {
-              const c = el('div', null, 'kv-card');
-              c.append(el('div', s.name, 'kv-card-title'));
-              const m = el('div', null, 'kv-card-meta');
-              m.append(el('span', `${s.namespace} · ${s.source || 'Keychain'}`));
-              const ac = buildSecActions(s); ac.className = 'kv-card-actions';
-              c.append(m, ac); cards.append(c);
-            });
-            body.replaceChildren(state.secrets.length ? cards : el('div', 'No secrets found.', 'empty-state'));
-            return;
-          }
-          const tbl = el('table', null, 'dt');
-          const hr = tbl.createTHead().insertRow(); ['Name', 'Namespace', 'Store', 'Action'].forEach(h => hr.append(el('th', h)));
-          const tb = tbl.createTBody();
-          state.secrets.forEach(s => {
-            const tr = tb.insertRow();
-            const tdA = tr.insertCell(); tdA.append(buildSecActions(s));
-            tr.replaceChildren(el('td', s.name, 'mono'), el('td', s.namespace, 'muted'), el('td', s.source || 'Keychain', 'muted'), tdA);
-          });
-          body.replaceChildren(state.secrets.length ? tbl : el('div', 'No secrets found.', 'empty-state'));
+          renderSecretsListOnly();
         } else if (state.setSec === 'vars') {
           byId('set-heading').textContent = 'Variables';
           const add = el('button', '+ Add Variable', 'btn capsule prominent sm'); add.type = 'button'; add.addEventListener('click', () => openVarDrawer(null)); acts.append(add);
@@ -2914,21 +4004,29 @@ enum EmbeddedUIScript {
         openDrawer('Push XCom Payload', f);
       }
 
-      function openSecretDrawer(presetName, presetNS) {
+      function openSecretDrawer(presetName, presetNS, isEdit = false) {
         const list = state.secretNamespaces.length ? state.secretNamespaces : ['arisoo'];
-        const chosen = presetNS && list.includes(presetNS) ? presetNS : list[0];
+        const chosen = presetNS && list.includes(presetNS) ? presetNS : (state.secNamespace || list[0]);
         const f = el('form'); f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '12px';
-        const nL = el('label', 'Secret name', 'field'); const nm = el('input', null, 'input'); nm.required = true; nm.value = presetName; nL.append(nm);
+        const nL = el('label', 'Secret name', 'field'); const nm = el('input', null, 'input mono'); nm.required = true; nm.value = presetName; nm.readOnly = Boolean(isEdit && presetName); nL.append(nm);
         const nsL = el('div', null, 'field'); nsL.append(el('span', 'Namespace')); const nsH = el('div'); const lb = mountListbox(nsH, list.map(n => ({ value: n, label: n })), chosen, () => {}); nsL.append(nsH);
-        const vL = el('label', 'Value (write-only)', 'field'); const val = el('input', null, 'input'); val.type = 'password'; val.required = true; vL.append(val);
+        const vL = el('label', isEdit ? 'New value' : 'Value', 'field'); const val = el('input', null, 'input mono'); val.type = 'password'; val.required = true; val.placeholder = isEdit ? 'Enter updated secret value…' : 'Enter secret value…'; vL.append(val);
+        const errBox = el('div', '', 'mem-unlock-err'); errBox.hidden = true;
         const sub = el('button', 'Save to Keychain', 'btn prominent sm'); sub.type = 'submit';
-        f.append(nL, nsL, vL, sub);
+        f.append(nL, nsL, vL, errBox, sub);
         f.addEventListener('submit', async e => {
-          e.preventDefault();
-          try { await api('secrets', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: nm.value.trim(), value: val.value, namespace: lb.getValue() }) }); closeDrawer(); toast('Saved ' + nm.value.trim()); renderSettings(); }
-          catch (err) { toast(err.message, true); }
+          e.preventDefault(); sub.disabled = true; errBox.hidden = true;
+          try {
+            const ns = lb.getValue();
+            await api('secrets', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: nm.value.trim(), value: val.value, namespace: ns }) });
+            state.secRevealed.delete(ns + ':' + nm.value.trim());
+            closeDrawer(); toast('Saved ' + nm.value.trim()); renderSettings();
+          } catch (err) {
+            errBox.textContent = err.message || 'Failed to save secret';
+            errBox.hidden = false;
+          } finally { sub.disabled = false; }
         });
-        openDrawer(presetName ? 'Rotate ' + presetName : 'Add Secret', f);
+        openDrawer(presetName ? (isEdit ? 'Edit ' : 'Rotate ') + presetName : 'Add Secret', f);
       }
 
       function openVarDrawer(existing) {
@@ -3099,6 +4197,12 @@ enum EmbeddedUIScript {
           renderAssets(); updateRailDots();
         },
         async workbench() {
+          if (!state.health || !state.tenants.length) {
+            const [hR, tR] = await Promise.allSettled([api('health'), api('tenants')]);
+            if (hR.status === 'fulfilled') state.health = hR.value;
+            if (tR.status === 'fulfilled' && Array.isArray(tR.value)) state.tenants = tR.value;
+          }
+          renderWbCatalogPicker();
           loadWbCatalog();
           renderWbTabs();
           if (!state.wbExplainResult && state.wbOut === 'tree') await runWbExplain(true, 'tree');
@@ -3113,6 +4217,19 @@ enum EmbeddedUIScript {
         memory() { renderMemory(); },
         settings() { renderSettings(); },
       };
+
+      // ResizeObserver on graph canvases so SVG is never 0x0 on reveal/resize
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(entries => {
+          entries.forEach(entry => {
+            if (entry.contentRect.width < 10 || entry.contentRect.height < 10) return;
+            if (entry.target.id === 'asset-graph-wrap' && state.space === 'assets' && state.assetSub === 'graph') fitGraph();
+            if (entry.target.id === 'mem-graph-wrap' && state.space === 'memory' && state.memView === 'graph') fitMemGraph();
+          });
+        });
+        const agw = byId('asset-graph-wrap'); if (agw) ro.observe(agw);
+        const mgw = byId('mem-graph-wrap'); if (mgw) ro.observe(mgw);
+      }
 
       // Boot & URL query params for deterministic captures
       const params = new URLSearchParams(location.search);

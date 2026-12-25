@@ -10,6 +10,7 @@ public protocol ArisooWebBackend: Sendable {
   var privateMemoryCollections: [String] { get }
   func verifyMemoryUnlockToken(_ token: String) async -> Bool
   func memorySessionSigningKey() async -> Data?
+  func memoryUnlockHint() async -> JSONValue?
   func health() async -> JSONValue
   func listJobs() async -> [JobSpec]
   func recentRuns(limit: Int) async throws -> [JobRunRecord]
@@ -24,16 +25,20 @@ public protocol ArisooWebBackend: Sendable {
 
   /// Enforces the project's read-only SQL policy and applies the requested row limit.
   func runReadOnlySQL(_ sql: String, maxRows: Int) async throws -> QueryTable
+  func runReadOnlySQL(_ sql: String, maxRows: Int, catalog: String?) async throws -> QueryTable
 
   /// Returns a structured DuckDB JSON execution plan (`EXPLAIN [ANALYZE] (FORMAT JSON)`).
   func explainSQL(_ sql: String, analyze: Bool) async throws -> JSONValue
+  func explainSQL(_ sql: String, analyze: Bool, catalog: String?) async throws -> JSONValue
 
   // Extended Airflow/Dagster-grade control-plane methods with default implementations
   // so lightweight mocks and existing conformances remain source-compatible.
   func toggleJob(id: String, enabled: Bool) async throws -> JobSpec
   func triggerJob(id: String, params: [String: String]) async throws -> JobRunRecord
+  func triggerJobAsync(id: String, params: [String: String]) async throws -> JobRunRecord
   func triggerAllJobs() async throws -> [JobRunRecord]
   func recentRuns(jobID: String?, status: String?, limit: Int) async throws -> [JobRunRecord]
+  func runLogs(runID: String) async throws -> RunLogSnapshot?
   func listAudits() async -> [AuditSpec]
   func listSemanticEntries() async -> [JSONValue]
   func runAudits() async throws -> [AuditOutcome]
@@ -42,10 +47,16 @@ public protocol ArisooWebBackend: Sendable {
   func proposeModel(
     name: String, kind: String, sql: String, doc: String?
   ) async throws -> ModelProposalReport
+  func listCatalogs() async -> [JSONValue]
   func catalogMetadata() async throws -> JSONValue
   func catalogMetadata(
     schema: String?, table: String?, search: String?, includeDetails: Bool?
   ) async throws -> JSONValue
+  func catalogMetadata(
+    catalog: String?, schema: String?, table: String?, search: String?, includeDetails: Bool?
+  ) async throws -> JSONValue
+  func listFreshnessSLAs() async throws -> [FreshnessSLARecord]
+  func upsertFreshnessSLA(_ record: FreshnessSLARecord) async throws -> FreshnessSLARecord
 
   func listSources() async -> [FederationSource]
   func systemInfo() async throws -> JSONValue
@@ -61,8 +72,10 @@ public protocol ArisooWebBackend: Sendable {
   func deleteVariable(key: String) async throws
   func secretNamespaces() async -> [String]
   func listSecrets() async -> [SecretDescriptor]
+  func revealSecret(name: String, namespace: String) async throws -> String
   func setSecret(name: String, value: String, namespace: String) async throws
   func deleteSecret(name: String, namespace: String) async throws
+  func listMCPProfiles() async -> [JSONValue]
 }
 
 public extension ArisooWebBackend {
@@ -70,6 +83,7 @@ public extension ArisooWebBackend {
   var privateMemoryCollections: [String] { [] }
   func verifyMemoryUnlockToken(_ token: String) async -> Bool { false }
   func memorySessionSigningKey() async -> Data? { nil }
+  func memoryUnlockHint() async -> JSONValue? { nil }
 
   func toggleJob(id: String, enabled: Bool) async throws -> JobSpec {
     throw ArisooError.executionFailed("Job toggling is not supported by this backend.")
@@ -77,6 +91,10 @@ public extension ArisooWebBackend {
 
   func triggerJob(id: String, params: [String: String]) async throws -> JobRunRecord {
     try await triggerJob(id: id)
+  }
+
+  func triggerJobAsync(id: String, params: [String: String]) async throws -> JobRunRecord {
+    try await triggerJob(id: id, params: params)
   }
 
   func triggerAllJobs() async throws -> [JobRunRecord] {
@@ -89,6 +107,25 @@ public extension ArisooWebBackend {
       (jobID == nil || run.jobID == jobID)
         && (status == nil || run.status.rawValue == status)
     }
+  }
+
+  func runLogs(runID: String) async throws -> RunLogSnapshot? {
+    let all = try await recentRuns(limit: 200)
+    guard let match = all.first(where: { $0.runID == runID }) else { return nil }
+    let elapsed = match.durationMs ?? max(0, Date.now.timeIntervalSince(match.startedAt) * 1000.0)
+    return RunLogSnapshot(
+      runID: match.runID,
+      jobID: match.jobID,
+      status: match.status,
+      startedAt: match.startedAt,
+      elapsedMs: elapsed,
+      exitCode: match.exitCode,
+      stdout: match.stdoutTail ?? "",
+      stderr: match.stderrTail ?? "",
+      live: match.status == .running,
+      summary: match.summary,
+      errorDetail: match.errorDetail
+    )
   }
 
   func listAudits() async -> [AuditSpec] { [] }
@@ -111,6 +148,8 @@ public extension ArisooWebBackend {
     throw ArisooError.executionFailed("Model proposal is not supported by this backend.")
   }
 
+  func listCatalogs() async -> [JSONValue] { [] }
+
   func catalogMetadata() async throws -> JSONValue {
     .object(["schemas": .array([])])
   }
@@ -119,6 +158,34 @@ public extension ArisooWebBackend {
     schema: String?, table: String?, search: String?, includeDetails: Bool?
   ) async throws -> JSONValue {
     try await catalogMetadata()
+  }
+
+  func catalogMetadata(
+    catalog: String?, schema: String?, table: String?, search: String?, includeDetails: Bool?
+  ) async throws -> JSONValue {
+    try await catalogMetadata(
+      schema: schema, table: table, search: search, includeDetails: includeDetails
+    )
+  }
+
+  func listFreshnessSLAs() async throws -> [FreshnessSLARecord] {
+    try await freshness().map {
+      FreshnessSLARecord(
+        source: $0.model,
+        job: nil,
+        maxAgeMinutes: $0.slaDisabled ? 0 : ($0.maxAgeMinutes ?? 0),
+        slaDisabled: $0.slaDisabled,
+        note: $0.detail
+      )
+    }
+  }
+
+  func upsertFreshnessSLA(_ record: FreshnessSLARecord) async throws -> FreshnessSLARecord {
+    throw ArisooError.executionFailed("Freshness SLA updates are not supported by this backend.")
+  }
+
+  func runReadOnlySQL(_ sql: String, maxRows: Int, catalog: String?) async throws -> QueryTable {
+    try await runReadOnlySQL(sql, maxRows: maxRows)
   }
 
   func explainSQL(_ sql: String, analyze: Bool) async throws -> JSONValue {
@@ -132,6 +199,10 @@ public extension ArisooWebBackend {
     ]
     if let parsed { obj["plan"] = parsed } else { obj["rawText"] = .string(raw) }
     return .object(obj)
+  }
+
+  func explainSQL(_ sql: String, analyze: Bool, catalog: String?) async throws -> JSONValue {
+    try await explainSQL(sql, analyze: analyze)
   }
 
   func listSources() async -> [FederationSource] { [] }
@@ -183,6 +254,10 @@ public extension ArisooWebBackend {
 
   func listSecrets() async -> [SecretDescriptor] { [] }
 
+  func revealSecret(name: String, namespace: String) async throws -> String {
+    throw ArisooError.executionFailed("Keychain secrets reveal is not supported by this backend.")
+  }
+
   func setSecret(name: String, value: String, namespace: String) async throws {
     throw ArisooError.executionFailed("Keychain secrets management is not supported by this backend.")
   }
@@ -190,4 +265,6 @@ public extension ArisooWebBackend {
   func deleteSecret(name: String, namespace: String) async throws {
     throw ArisooError.executionFailed("Keychain secrets management is not supported by this backend.")
   }
+
+  func listMCPProfiles() async -> [JSONValue] { [] }
 }

@@ -53,6 +53,7 @@ public actor ArisooEngine: QueryExecutor {
       throw ArisooError.invalidConfig("DuckDB poolSize must be positive.")
     }
 
+    let redactedSecrets = DuckDBErrorSanitizer.extractSecretLiterals(from: config.attachStatements)
     let database = try DuckDBDatabase(
       path: config.databasePath,
       threads: config.threads,
@@ -60,7 +61,7 @@ public actor ArisooEngine: QueryExecutor {
     )
     var connections: [DuckDBConnection] = []
     for _ in 0..<config.poolSize {
-      connections.append(try database.connect())
+      connections.append(try database.connect(redactedSecrets: redactedSecrets))
     }
     if config.sandboxExternalAccess {
       // Secret Manager settings must be locked before any ATTACH initializes the manager.
@@ -70,7 +71,7 @@ public actor ArisooEngine: QueryExecutor {
         SET allow_unredacted_secrets = false;
         """,
         timeoutSeconds: 300,
-        showDiagnostics: false
+        showDiagnostics: true
       )
     }
     for (index, statement) in config.attachStatements.enumerated() {
@@ -79,9 +80,12 @@ public actor ArisooEngine: QueryExecutor {
       let targets = Self.isSessionStatement(sql) ? connections[...] : connections.prefix(1)
       for connection in targets {
         do {
-          try connection.execute(statement, timeoutSeconds: 300, showDiagnostics: false)
+          try connection.execute(statement, timeoutSeconds: 300, showDiagnostics: true)
         } catch {
-          throw ArisooError.databaseError("DuckDB startup statement \(index + 1) failed. \(error)")
+          let detail = DuckDBErrorSanitizer.sanitize(
+            error.localizedDescription, additionalSecrets: redactedSecrets
+          )
+          throw ArisooError.databaseError("DuckDB startup statement \(index + 1) failed. \(detail)")
         }
       }
     }
@@ -110,14 +114,12 @@ public actor ArisooEngine: QueryExecutor {
         SET lock_configuration = true;
         """,
         timeoutSeconds: 300,
-        showDiagnostics: false
+        showDiagnostics: true
       )
     }
 
-    // PostgreSQL diagnostics can include connection details after the initial attachment.
-    showDiagnostics = !config.attachStatements.contains {
-      $0.range(of: "secret|postgres", options: [.regularExpression, .caseInsensitive]) != nil
-    }
+    // Diagnostics are always enabled and redacted via DuckDBErrorSanitizer.
+    showDiagnostics = true
     idle = connections
   }
 

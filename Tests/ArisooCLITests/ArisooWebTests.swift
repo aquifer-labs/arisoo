@@ -88,9 +88,21 @@ struct ArisooWebTests {
     #expect(html.contains("[hidden] { display: none !important; }"))
     #expect(html.contains("width: 100%; max-width: none;"))
     #expect(html.contains("Cost Flow"))
-    #expect(html.contains("#7555EE"))
-    #expect(html.contains("#54D3FF"))
-    #expect(html.contains("#3BC88E"))
+    #expect(html.contains("#7C6BF5"))
+    #expect(html.contains("#5B5BD6"))
+    #expect(html.contains("#929BAA"))
+    #expect(html.contains("wb-catalog-lb"))
+    #expect(html.contains("wb-caret-mirror"))
+    #expect(html.contains("sheet-handle-wrap"))
+    #expect(html.contains("set-nav-pills"))
+    #expect(html.contains("data-sec=\"access\""))
+    #expect(html.contains("mg-focus-btn"))
+    #expect(html.contains("freshness/slas"))
+    #expect(html.contains("secrets/reveal"))
+    #expect(html.contains("mcp/profiles"))
+    #expect(html.contains("arisoo_web_memory_token"))
+    #expect(html.contains("subpixel-antialiased"))
+    #expect(html.contains("formatSqlIdent"))
     #expect(html.contains("mem-graph-wrap"))
     #expect(html.contains("mem-inspector"))
     #expect(html.contains("asset-propose-btn"))
@@ -132,7 +144,7 @@ struct ArisooWebTests {
     #expect(swReply.headers["x-content-type-options"] == "nosniff")
     let sw = String(decoding: swReply.body, as: UTF8.self)
     for required in [
-      "arisoo-shell-v1", "arisoo-api-v1", "SKIP_WAITING", "PURGE_RUNTIME",
+      "arisoo-shell-v2", "arisoo-api-v1", "SKIP_WAITING", "PURGE_RUNTIME",
       "req.method !== 'GET'", "url.origin !== self.location.origin",
       "NEVER_CACHE_PREFIXES", "READ_API_ALLOWLIST",
       "/api/memory", "/api/secrets", "/api/variables", "/api/xcom", "/api/sql", "/api/ops",
@@ -248,9 +260,9 @@ struct ArisooWebTests {
     #expect(favicon.headers["content-type"] == "image/svg+xml")
     let faviconSVG = String(decoding: favicon.body, as: UTF8.self)
     #expect(faviconSVG.contains("<svg"))
-    #expect(faviconSVG.contains("#7555EE"))
-    #expect(faviconSVG.contains("#54D3FF"))
-    #expect(faviconSVG.contains("#3BC88E"))
+    #expect(faviconSVG.contains("#7C6BF5"))
+    #expect(faviconSVG.contains("#5B5BD6"))
+    #expect(faviconSVG.contains("#929BAA"))
     let headRoot = try await request("/", method: "HEAD")
     #expect(headRoot.status == 200)
     #expect(headRoot.body.isEmpty)

@@ -1,8 +1,12 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arisoo-hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/arisoo-hero-light.svg">
-  <img alt="Arisoo (아리수): One native Swift 6.4 lakehouse binary for Apple Silicon." src="docs/assets/arisoo-hero-light.svg" width="100%">
-</picture>
+<p align="center">
+  <img src="docs/assets/arisoo-icon.png" alt="Arisoo (아리수) logo" width="128" height="128">
+</p>
+
+<h1 align="center">Arisoo (아리수)</h1>
+
+<p align="center">
+  <strong>One native Swift 6.4 lakehouse binary for Apple Silicon.</strong>
+</p>
 
 <p align="center">
   <img alt="Swift 6.4, DuckDB 2.0, DuckLake 1.1, Zero 3rd-Party Deps, macOS 15+, Native MCP, MIT" src="docs/assets/arisoo-badges.svg">

@@ -454,6 +454,17 @@ struct LiveWebBackend: ArisooWebBackend {
     return ephemeralMemorySigningKey
   }
 
+  func memoryUnlockHint() async -> JSONValue? {
+    guard let secretName = config.memory?.unlockSecret, !secretName.isEmpty else {
+      return nil
+    }
+    let ns = config.makeKeychainProvider().defaultNamespace
+    return .object([
+      "keychain_item": .string("\(ns)/\(secretName)"),
+      "cli_hint": .string("arisoo secrets get \(secretName)"),
+    ])
+  }
+
   var projectName: String { config.projectName }
 
   func health() async -> JSONValue {
@@ -506,6 +517,35 @@ struct LiveWebBackend: ArisooWebBackend {
     return try await scheduler.trigger(jobID: id, trigger: "web", paramOverrides: params)
   }
 
+  func triggerJobAsync(id: String, params: [String: String]) async throws -> JobRunRecord {
+    guard let scheduler else {
+      throw ArisooError.executionFailed("Scheduler is not running in standalone UI mode.")
+    }
+    return try await scheduler.triggerAsync(jobID: id, trigger: "web", paramOverrides: params)
+  }
+
+  func runLogs(runID: String) async throws -> RunLogSnapshot? {
+    if let scheduler {
+      return try await scheduler.runLogs(runID: runID)
+    }
+    let ledger = try openLedger()
+    guard let row = try await ledger.getRun(runID: runID) else { return nil }
+    let elapsed = row.durationMs ?? max(0, Date.now.timeIntervalSince(row.startedAt) * 1000.0)
+    return RunLogSnapshot(
+      runID: row.runID,
+      jobID: row.jobID,
+      status: row.status,
+      startedAt: row.startedAt,
+      elapsedMs: elapsed,
+      exitCode: row.exitCode,
+      stdout: row.stdoutTail ?? "",
+      stderr: row.stderrTail ?? "",
+      live: row.status == .running,
+      summary: row.summary,
+      errorDetail: row.errorDetail
+    )
+  }
+
   func toggleJob(id: String, enabled: Bool) async throws -> JobSpec {
     guard let scheduler else {
       throw ArisooError.executionFailed("Scheduler is not running in standalone UI mode.")
@@ -532,6 +572,12 @@ struct LiveWebBackend: ArisooWebBackend {
     let dir = URL(fileURLWithPath: config.resolvedPath("semantic"))
     guard let catalog = try? SemanticCatalog(directory: dir) else { return [] }
     return catalog.entries.map { entry in
+      let targetCatalog: String
+      if entry.tenant == "shared" {
+        targetCatalog = config.lake.alias
+      } else {
+        targetCatalog = config.tenants[entry.tenant]?.catalogAlias ?? config.lake.alias
+      }
       var obj: [String: JSONValue] = [
         "id": .string(entry.id),
         "name": .string(entry.id),
@@ -542,7 +588,14 @@ struct LiveWebBackend: ArisooWebBackend {
         "description": .string(entry.description),
         "tags": .array([.string(entry.domain), .string(entry.classification.rawValue)]),
         "caveats": .array([]),
+        "target_catalog": .string(targetCatalog),
       ]
+      if let targetModel = entry.targetModel {
+        obj["target_model"] = .string(targetModel)
+      }
+      if let previewSQL = entry.previewSQL(catalogAlias: targetCatalog, limit: 100) {
+        obj["preview_sql"] = .string(previewSQL)
+      }
       if let sqlFile = entry.sqlFile { obj["sql_file"] = .string(sqlFile) }
       if let sha = entry.sqlSHA256 { obj["sql_sha256"] = .string(sha) }
       if let params = entry.parameters {
@@ -781,15 +834,64 @@ struct LiveWebBackend: ArisooWebBackend {
     ])
   }
 
+  func listCatalogs() async -> [JSONValue] {
+    var result: [JSONValue] = [
+      .object([
+        "alias": .string(config.lake.alias),
+        "tenant": .string("shared"),
+        "label": .string("\(config.lake.alias) (shared)"),
+        "default": .bool(true),
+        "readOnly": .bool(true),
+      ])
+    ]
+    for id in config.tenants.keys.sorted() {
+      guard let t = config.tenants[id] else { continue }
+      result.append(.object([
+        "alias": .string(t.catalogAlias),
+        "tenant": .string(t.id),
+        "label": .string("\(t.catalogAlias) (\(t.id))"),
+        "default": .bool(false),
+        "readOnly": .bool(true),
+      ]))
+    }
+    return result
+  }
+
   func catalogMetadata() async throws -> JSONValue {
-    try await catalogMetadata(schema: nil, table: nil, search: nil, includeDetails: nil)
+    try await catalogMetadata(catalog: nil, schema: nil, table: nil, search: nil, includeDetails: nil)
   }
 
   func catalogMetadata(
     schema: String?, table: String?, search: String?, includeDetails: Bool?
   ) async throws -> JSONValue {
-    let alias = ArisooEngine.sqlSingleQuoted(config.lake.alias.lowercased())
-    let models = loadModelsSafe().filter { $0.scope == .shared }
+    try await catalogMetadata(
+      catalog: nil, schema: schema, table: table, search: search, includeDetails: includeDetails
+    )
+  }
+
+  func catalogMetadata(
+    catalog requestedCatalog: String?, schema: String?, table: String?, search: String?,
+    includeDetails: Bool?
+  ) async throws -> JSONValue {
+    let target = try resolveWebCatalog(requestedCatalog)
+    do {
+      let value = try await queryCatalogMetadata(
+        target: target, schema: schema, table: table, search: search, includeDetails: includeDetails
+      )
+      if let closeable = target.ownedEngine { await closeable.close() }
+      return value
+    } catch {
+      if let closeable = target.ownedEngine { await closeable.close() }
+      throw error
+    }
+  }
+
+  private func queryCatalogMetadata(
+    target: ResolvedWebCatalog, schema: String?, table: String?, search: String?,
+    includeDetails: Bool?
+  ) async throws -> JSONValue {
+    let alias = ArisooEngine.sqlSingleQuoted(target.alias.lowercased())
+    let models = loadModelsSafe().filter { $0.scope == target.scope }
     let documented = models.compactMap { model -> String? in
       guard let search, model.doc?.localizedCaseInsensitiveContains(search) == true else {
         return nil
@@ -798,9 +900,9 @@ struct LiveWebBackend: ArisooWebBackend {
     }
     let selection = catalogSelection(
       catalog: "lower(t.table_catalog) = \(alias)", schema: schema, table: table, search: search,
-      documented: documented, documentCatalog: config.lake.alias
+      documented: documented, documentCatalog: target.alias
     )
-    let tableResult = try await executor.query(
+    let tableResult = try await target.executor.query(
       selection, budget: QueryBudget(maxRows: 1000, maxBytes: 128_000, timeoutSeconds: 15))
     var tableTypes: [String: String] = [:]
     var schemas: [String: [String: [JSONValue]]] = [:]
@@ -811,7 +913,7 @@ struct LiveWebBackend: ArisooWebBackend {
       schemas[parts[1], default: [:]][parts[2]] = []
     }
     if includeDetails != false, !tableResult.rows.isEmpty {
-      let columns = try await executor.query(
+      let columns = try await target.executor.query(
         catalogColumns(for: tableResult.rows),
         budget: QueryBudget(maxRows: 8000, maxBytes: 768_000, timeoutSeconds: 15))
       for row in columns.rows {
@@ -830,9 +932,11 @@ struct LiveWebBackend: ArisooWebBackend {
     let selectedModels = models.filter {
       tableTypes["\($0.schemaName).\($0.tableName)"] != nil
     }
-    if includeDetails != false, let statuses = try? await checkFreshnessWithTableFallback(
-      models: selectedModels, config: config, executor: executor
-    ) {
+    if target.scope == .shared, includeDetails != false,
+      let statuses = try? await checkFreshnessWithTableFallback(
+        models: selectedModels, config: config, executor: target.executor
+      )
+    {
       freshnessMap = Dictionary(
         statuses.map { ($0.model.lowercased(), $0) },
         uniquingKeysWith: { first, _ in first }
@@ -840,7 +944,8 @@ struct LiveWebBackend: ArisooWebBackend {
     } else {
       freshnessMap = [:]
     }
-    let stats = includeDetails == false ? DuckLakeStorageStats() : await loadDuckLakeStorageStats()
+    let stats = (target.scope == .shared && includeDetails != false)
+      ? await loadDuckLakeStorageStats() : DuckLakeStorageStats()
 
     var totalObjects = 0
     var totalTables = 0
@@ -921,27 +1026,40 @@ struct LiveWebBackend: ArisooWebBackend {
       "compactionAlerts": .integer(Int64(compactionAlerts)),
     ]
     return .object([
-      "catalog": .string(config.lake.alias),
+      "catalog": .string(target.alias),
+      "catalogs": .array(await listCatalogs()),
       "summary": .object(summary),
       "schemas": .array(schemaList),
     ])
   }
 
   func explainSQL(_ sql: String, analyze: Bool) async throws -> JSONValue {
-    let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: config.lake.alias)
-    try SQLReadOnlyGuard.validate(compiled.sql)
-    let prefix = analyze ? "EXPLAIN (ANALYZE, FORMAT JSON) " : "EXPLAIN (FORMAT JSON) "
-    let budget = QueryBudget.clampedMCP(maxRows: 50, maxBytes: 512_000, timeoutSeconds: 20)
-    let table = try await executor.query(prefix + compiled.sql, budget: budget)
-    let raw = table.rows.compactMap { $0.last?.textRepresentation }.joined(separator: "\n")
-    let parsed = try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
-    var obj: [String: JSONValue] = [
-      "mode": .string(analyze ? "analyze" : "explain"),
-      "elapsedMs": .number(table.elapsedMs),
-    ]
-    if let parsed { obj["plan"] = parsed } else { obj["rawText"] = .string(raw) }
-    if !compiled.usedFeatures.isEmpty { obj["compiledSql"] = .string(compiled.sql) }
-    return .object(obj)
+    try await explainSQL(sql, analyze: analyze, catalog: nil)
+  }
+
+  func explainSQL(_ sql: String, analyze: Bool, catalog: String?) async throws -> JSONValue {
+    let target = try resolveWebCatalog(catalog)
+    do {
+      let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: target.alias)
+      try SQLReadOnlyGuard.validate(compiled.sql)
+      let prefix = analyze ? "EXPLAIN (ANALYZE, FORMAT JSON) " : "EXPLAIN (FORMAT JSON) "
+      let budget = QueryBudget.clampedMCP(maxRows: 50, maxBytes: 512_000, timeoutSeconds: 20)
+      let table = try await target.executor.query(prefix + compiled.sql, budget: budget)
+      let raw = table.rows.compactMap { $0.last?.textRepresentation }.joined(separator: "\n")
+      let parsed = try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
+      var obj: [String: JSONValue] = [
+        "mode": .string(analyze ? "analyze" : "explain"),
+        "elapsedMs": .number(table.elapsedMs),
+        "catalog": .string(target.alias),
+      ]
+      if let parsed { obj["plan"] = parsed } else { obj["rawText"] = .string(raw) }
+      if !compiled.usedFeatures.isEmpty { obj["compiledSql"] = .string(compiled.sql) }
+      if let closeable = target.ownedEngine { await closeable.close() }
+      return .object(obj)
+    } catch {
+      if let closeable = target.ownedEngine { await closeable.close() }
+      throw error
+    }
   }
 
   private struct TableStorageStats: Sendable {
@@ -1092,9 +1210,129 @@ struct LiveWebBackend: ArisooWebBackend {
   }
 
   func freshness() async throws -> [FreshnessStatus] {
-    try await checkFreshnessWithTableFallback(
+    var statuses = try await checkFreshnessWithTableFallback(
       models: loadModelsSafe(), config: config, executor: executor
     )
+    if config.lake.freshnessExpectationsTable == nil,
+      let ledger = try? openLedger(),
+      let overrides = try? await ledger.listFreshnessSLAs(),
+      !overrides.isEmpty
+    {
+      let map = Dictionary(
+        overrides.map { ($0.source.lowercased(), $0) },
+        uniquingKeysWith: { _, latest in latest }
+      )
+      statuses = statuses.map { st in
+        guard let ov = map[st.model.lowercased()] else { return st }
+        if ov.slaDisabled {
+          return FreshnessStatus(
+            model: st.model, latestTimestamp: st.latestTimestamp, ageMinutes: st.ageMinutes,
+            maxAgeMinutes: 0, isStale: false,
+            detail: ov.note ?? "SLA disabled (job status monitored only)",
+            slaDisabled: true
+          )
+        }
+        let stale = st.ageMinutes.map { $0 > Double(ov.maxAgeMinutes) } ?? true
+        return FreshnessStatus(
+          model: st.model, latestTimestamp: st.latestTimestamp, ageMinutes: st.ageMinutes,
+          maxAgeMinutes: ov.maxAgeMinutes, isStale: stale,
+          detail: ov.note ?? st.detail, slaDisabled: false
+        )
+      }.sorted {
+        if $0.isStale != $1.isStale { return $0.isStale }
+        return $0.model < $1.model
+      }
+    }
+    return statuses
+  }
+
+  func listFreshnessSLAs() async throws -> [FreshnessSLARecord] {
+    if let rawTable = config.lake.freshnessExpectationsTable?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !rawTable.isEmpty
+    {
+      let qualified = try Self.qualifiedFreshnessTable(alias: config.lake.alias, table: rawTable)
+      let sql = "SELECT source, job, max_age_minutes, note FROM \(qualified) ORDER BY source ASC"
+      let result = try await executor.query(
+        sql, budget: QueryBudget(maxRows: 1000, maxBytes: 128_000, timeoutSeconds: 10)
+      )
+      return result.rows.compactMap { row in
+        guard row.count >= 4, row[0] != .null else { return nil }
+        let source = row[0].textRepresentation
+        let job = row[1] == .null ? nil : row[1].textRepresentation
+        let rawAge: Int? = row[2] == .null ? nil : Int(row[2].textRepresentation)
+        let disabled = rawAge == nil || (rawAge ?? 0) <= 0
+        let note = row[3] == .null ? nil : row[3].textRepresentation
+        return FreshnessSLARecord(
+          source: source, job: job, maxAgeMinutes: disabled ? 0 : (rawAge ?? 0),
+          slaDisabled: disabled, note: note
+        )
+      }
+    }
+    let ledger = try openLedger()
+    return try await ledger.listFreshnessSLAs()
+  }
+
+  func upsertFreshnessSLA(_ record: FreshnessSLARecord) async throws -> FreshnessSLARecord {
+    let source = record.source.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !source.isEmpty else {
+      throw ArisooError.invalidConfig("Freshness SLA source is required.")
+    }
+    let disabled = record.slaDisabled || record.maxAgeMinutes <= 0
+    let normalized = FreshnessSLARecord(
+      source: source,
+      job: record.job,
+      maxAgeMinutes: disabled ? 0 : record.maxAgeMinutes,
+      slaDisabled: disabled,
+      note: record.note
+    )
+    if let rawTable = config.lake.freshnessExpectationsTable?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !rawTable.isEmpty
+    {
+      let qualified = try Self.qualifiedFreshnessTable(alias: config.lake.alias, table: rawTable)
+      let q = ArisooEngine.sqlSingleQuoted
+      let jobSQL = normalized.job.map(q) ?? "NULL"
+      let maxAgeSQL = normalized.slaDisabled ? "NULL" : String(normalized.maxAgeMinutes)
+      let noteSQL = normalized.note.map(q) ?? "NULL"
+      let rwEngine = try ArisooCLI.makeReadWriteEngine(for: config, includeFederation: false)
+      do {
+        try await rwEngine.execute(
+          "DELETE FROM \(qualified) WHERE lower(source) = lower(\(q(source)))",
+          timeoutSeconds: 30
+        )
+        try await rwEngine.execute(
+          "INSERT INTO \(qualified) (source, job, max_age_minutes, note) VALUES (\(q(source)), \(jobSQL), \(maxAgeSQL), \(noteSQL))",
+          timeoutSeconds: 30
+        )
+        // Update ops.data_freshness immediately so /api/freshness reflects the edit without waiting for cron.
+        let opsFresh = "\(ArisooEngine.sqlIdentifier(config.lake.alias)).ops.data_freshness"
+        let staleExpr = normalized.slaDisabled
+          ? "FALSE"
+          : "coalesce(age_minutes > \(normalized.maxAgeMinutes), TRUE)"
+        try? await rwEngine.execute(
+          "UPDATE \(opsFresh) SET max_age_minutes = \(maxAgeSQL), is_stale = \(staleExpr) WHERE lower(source) = lower(\(q(source)))",
+          timeoutSeconds: 15
+        )
+        await rwEngine.close()
+      } catch {
+        await rwEngine.close()
+        throw error
+      }
+      return normalized
+    }
+    let ledger = try openLedger()
+    try await ledger.upsertFreshnessSLA(normalized)
+    return normalized
+  }
+
+  private static func qualifiedFreshnessTable(alias: String, table: String) throws -> String {
+    let parts = table.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+    guard (1...2).contains(parts.count),
+      parts.allSatisfy({ $0.wholeMatch(of: /[A-Za-z_][A-Za-z0-9_]*/) != nil })
+    else {
+      throw ArisooError.invalidConfig("Invalid freshness_expectations_table '\(table)'.")
+    }
+    let all = [alias] + parts
+    return all.map(ArisooEngine.sqlIdentifier).joined(separator: ".")
   }
 
   func listTenants() async -> [String] {
@@ -1102,10 +1340,59 @@ struct LiveWebBackend: ArisooWebBackend {
   }
 
   func runReadOnlySQL(_ sql: String, maxRows: Int) async throws -> QueryTable {
-    let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: config.lake.alias)
-    try SQLReadOnlyGuard.validate(compiled.sql)
-    let budget = QueryBudget.clampedMCP(maxRows: maxRows, maxBytes: 65_536, timeoutSeconds: 15)
-    return try await executor.query(compiled.sql, budget: budget)
+    try await runReadOnlySQL(sql, maxRows: maxRows, catalog: nil)
+  }
+
+  func runReadOnlySQL(_ sql: String, maxRows: Int, catalog: String?) async throws -> QueryTable {
+    let target = try resolveWebCatalog(catalog)
+    do {
+      let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: target.alias)
+      try SQLReadOnlyGuard.validate(compiled.sql)
+      let budget = QueryBudget.clampedMCP(maxRows: maxRows, maxBytes: 65_536, timeoutSeconds: 15)
+      let table = try await target.executor.query(compiled.sql, budget: budget)
+      if let closeable = target.ownedEngine { await closeable.close() }
+      return table
+    } catch {
+      if let closeable = target.ownedEngine { await closeable.close() }
+      throw error
+    }
+  }
+
+  private struct ResolvedWebCatalog {
+    let alias: String
+    let scope: TenantScope
+    let executor: any QueryExecutor
+    let ownedEngine: ArisooEngine?
+  }
+
+  private func resolveWebCatalog(_ requested: String?) throws -> ResolvedWebCatalog {
+    guard let trimmed = requested?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !trimmed.isEmpty
+    else {
+      return ResolvedWebCatalog(
+        alias: config.lake.alias, scope: .shared, executor: executor, ownedEngine: nil
+      )
+    }
+    let lower = trimmed.lowercased()
+    if lower == config.lake.alias.lowercased() || lower == "shared" {
+      return ResolvedWebCatalog(
+        alias: config.lake.alias, scope: .shared, executor: executor, ownedEngine: nil
+      )
+    }
+    if let match = config.tenants.values.first(where: {
+      $0.catalogAlias.lowercased() == lower || $0.id.lowercased() == lower
+    }) {
+      let tenantEngine = try ArisooCLI.makeReadOnlyEngine(
+        for: config, tenant: .tenant(match.id), includeFederation: false
+      )
+      return ResolvedWebCatalog(
+        alias: match.catalogAlias, scope: .tenant(match.id),
+        executor: tenantEngine, ownedEngine: tenantEngine
+      )
+    }
+    throw ArisooError.invalidConfig(
+      "Unknown catalog '\(trimmed)'. Choose \(config.lake.alias) or a configured tenant catalog."
+    )
   }
 
   func runMaintenance(deleteThreshold: Double, expireDays: Int) async throws -> JSONValue {
@@ -1237,12 +1524,23 @@ struct LiveWebBackend: ArisooWebBackend {
     config.makeKeychainProvider().listSecretDescriptors()
   }
 
+  func revealSecret(name: String, namespace: String) async throws -> String {
+    guard let value = try config.makeKeychainProvider().secret(named: name, namespace: namespace) else {
+      throw ArisooError.notFound("Secret '\(name)' in '\(namespace)'")
+    }
+    return value
+  }
+
   func setSecret(name: String, value: String, namespace: String) async throws {
     try config.makeKeychainProvider().setSecret(named: name, value: value, namespace: namespace)
   }
 
   func deleteSecret(name: String, namespace: String) async throws {
     try config.makeKeychainProvider().deleteSecret(named: name, namespace: namespace)
+  }
+
+  func listMCPProfiles() async -> [JSONValue] {
+    config.mcpProfiles.values.sorted { $0.name < $1.name }.map(\.jsonValue)
   }
 
   private func openLedger() throws -> RunLedger {

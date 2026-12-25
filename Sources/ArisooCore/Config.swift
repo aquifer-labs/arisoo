@@ -150,6 +150,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public var freshnessSources: [FreshnessSourceSpec]
   public var mcpHost: String
   public var mcpPort: Int
+  public var mcpProfiles: [String: MCPAccessProfile]
   public var webHost: String
   public var webPort: Int
   public var webAllowedHosts: [String]
@@ -174,6 +175,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     freshnessSources: [FreshnessSourceSpec] = [],
     mcpHost: String = "127.0.0.1",
     mcpPort: Int = 8781,
+    mcpProfiles: [String: MCPAccessProfile] = [:],
     webHost: String = "127.0.0.1",
     webPort: Int = 8780,
     webAllowedHosts: [String] = [],
@@ -197,6 +199,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     self.freshnessSources = freshnessSources
     self.mcpHost = mcpHost
     self.mcpPort = mcpPort
+    self.mcpProfiles = mcpProfiles
     self.webHost = webHost
     self.webPort = webPort
     self.webAllowedHosts = webAllowedHosts
@@ -300,6 +303,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
       config.mcpHost = mcp["host"]?.stringValue ?? config.mcpHost
       config.mcpPort = mcp["port"]?.intValue ?? config.mcpPort
     }
+    config.mcpProfiles = try MCPAccessProfile.parseProfiles(from: doc.tables)
 
     config.evidenceProjectionPath = doc.tables["rag"]?["projection_path"]?.stringValue
 

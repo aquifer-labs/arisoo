@@ -511,6 +511,107 @@ struct ArisooOrchestratorTests {
       try await Task.sleep(for: .milliseconds(10))
     }
   }
+
+  @Test func triggerAsyncInsertsRunningRowAndStreamsLiveLogs() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let spec = JobSpec(
+      id: "stream-exec",
+      kind: .exec,
+      pool: .fast,
+      command: "/bin/sh",
+      args: ["-c", "echo first-line; sleep 0.25; echo err-line >&2; sleep 0.25; echo last-line"],
+      timeoutSeconds: 10,
+      maxRetries: 0
+    )
+    let scheduler = try Scheduler(
+      jobs: [spec],
+      configDir: directory.path,
+      stateDir: directory.path
+    )
+    let initial = try await scheduler.triggerAsync(jobID: spec.id)
+    #expect(initial.status == .running)
+    #expect(initial.jobID == spec.id)
+
+    let persistedRunning = try await scheduler.recentRuns(jobID: spec.id, status: .running, limit: 5)
+    #expect(persistedRunning.contains { $0.runID == initial.runID })
+
+    try await waitUntil {
+      guard let snap = try? await scheduler.runLogs(runID: initial.runID) else { return false }
+      return snap.live && snap.stdout.contains("first-line")
+    }
+    let liveSnap = try #require(await scheduler.runLogs(runID: initial.runID))
+    #expect(liveSnap.live == true)
+    #expect(liveSnap.status == .running)
+    #expect(liveSnap.stdout.contains("first-line"))
+
+    try await waitUntil {
+      guard let snap = try? await scheduler.runLogs(runID: initial.runID) else { return false }
+      return !snap.live && snap.status == .succeeded
+    }
+    let finalSnap = try #require(await scheduler.runLogs(runID: initial.runID))
+    #expect(finalSnap.live == false)
+    #expect(finalSnap.exitCode == 0)
+    #expect(finalSnap.stdout.contains("last-line"))
+    #expect(finalSnap.stderr.contains("err-line"))
+    await scheduler.stop()
+  }
+
+  @Test func swiftJobStreamsLogsViaJobContext() async throws {
+    struct StreamingSwiftJob: ArisooJob {
+      let id = "stream-swift"
+      func run(context: JobContext, secrets: any SecretProvider) async throws -> JobExecutionResult {
+        context.logStdout("swift-chunk-1\n")
+        try await Task.sleep(for: .milliseconds(150))
+        context.logStderr("swift-warn\n")
+        return JobExecutionResult(ok: true, exitCode: 0, summary: "streamed")
+      }
+    }
+
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let spec = JobSpec(id: "stream-swift", kind: .swift, pool: .fast, command: "stream-swift", maxRetries: 0)
+    let scheduler = try Scheduler(
+      jobs: [spec],
+      configDir: directory.path,
+      stateDir: directory.path,
+      swiftJobs: [StreamingSwiftJob()]
+    )
+    let initial = try await scheduler.triggerAsync(jobID: spec.id)
+    #expect(initial.status == .running)
+    try await waitUntil {
+      guard let snap = try? await scheduler.runLogs(runID: initial.runID) else { return false }
+      return snap.live && snap.stdout.contains("swift-chunk-1")
+    }
+    try await waitUntil {
+      guard let snap = try? await scheduler.runLogs(runID: initial.runID) else { return false }
+      return !snap.live && snap.status == .succeeded
+    }
+    let done = try #require(await scheduler.runLogs(runID: initial.runID))
+    #expect(done.stdout.contains("swift-chunk-1"))
+    #expect(done.stderr.contains("swift-warn"))
+    await scheduler.stop()
+  }
+
+  @Test func runLedgerPersistsFreshnessSLAOverrides() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let ledger = try RunLedger(path: directory.appending(path: "runs.sqlite3").path)
+    try await ledger.upsertFreshnessSLA(FreshnessSLARecord(
+      source: "raw.budget__cells", job: "budget/sync", maxAgeMinutes: 0, slaDisabled: true, note: "manual"
+    ))
+    try await ledger.upsertFreshnessSLA(FreshnessSLARecord(
+      source: "ops.host__metrics", job: "ops/host", maxAgeMinutes: 15, slaDisabled: false, note: "tight"
+    ))
+    let all = try await ledger.listFreshnessSLAs()
+    #expect(all.count == 2)
+    let disabled = try #require(all.first { $0.source == "raw.budget__cells" })
+    #expect(disabled.slaDisabled == true)
+    #expect(disabled.maxAgeMinutes == 0)
+    let live = try #require(all.first { $0.source == "ops.host__metrics" })
+    #expect(live.slaDisabled == false)
+    #expect(live.maxAgeMinutes == 15)
+  }
 }
 
 private struct TestSecrets: SecretProvider {
