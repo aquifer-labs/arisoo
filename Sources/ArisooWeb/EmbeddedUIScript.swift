@@ -5492,16 +5492,69 @@ enum EmbeddedUIScript {
       }
 
       // TASK-05: Read-Only Work-Item Explorer & Task-to-Memory Traceability UI
+      function wiKeySig(key) {
+        if (!key) return '';
+        return `${key.collection || ''}|${key.resolved_scope || ''}|${key.canonical_task_ref || ''}`;
+      }
+
+      function clearWorkItemState() {
+        state.wiData = null;
+        state.wiDAG = null;
+        state.wiSelected = null;
+        state.wiCursor = null;
+        const host = byId('mem-work-items-wrap');
+        if (host) host.replaceChildren();
+      }
+
+      function isWiSelectedAuthorized(data) {
+        const selSig = wiKeySig(state.wiSelected?.key);
+        if (!selSig) return false;
+        const all = [...(data?.items || []), ...(data?.legacy_items || [])];
+        return all.some(item => wiKeySig(item?.key) === selSig);
+      }
+
+      function dedupeWorkItems(list) {
+        const seen = new Set();
+        const out = [];
+        for (const item of (list || [])) {
+          const sig = wiKeySig(item?.key);
+          if (!sig || seen.has(sig)) continue;
+          seen.add(sig);
+          out.push(item);
+        }
+        return out;
+      }
+
+      function hasControlCharsRawOrEncoded(raw) {
+        const s = String(raw);
+        if (/[\x00-\x1f\x7f]/.test(s)) return true;
+        if (/%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(s)) return true;
+        if (/%25(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(s)) return true;
+        try {
+          const dec = decodeURIComponent(s);
+          if (/[\x00-\x1f\x7f]/.test(dec)) return true;
+        } catch (_) { return true; }
+        return false;
+      }
+
       function isSafeExternalURLClient(raw) {
         if (!raw) return false;
+        const s = String(raw);
+        if (hasControlCharsRawOrEncoded(s)) return false;
+        if (/\\/.test(s) || /%5c/i.test(s) || /%2e%2e/i.test(s)) return false;
         try {
-          const u = new URL(String(raw));
+          const u = new URL(s);
           if (u.username || u.password) return false;
-          if (/[\r\n\t\\]/.test(raw) || /%2e%2e/i.test(raw)) return false;
           if (u.protocol === 'https:') return true;
           if (u.protocol === 'obsidian:' && u.hostname.toLowerCase() === 'open') {
-            for (const k of u.searchParams.keys()) {
-              if (!['vault', 'file', 'heading'].includes(k.toLowerCase())) return false;
+            if (u.port) return false;
+            if (u.pathname && u.pathname !== '/') return false;
+            for (const [k, v] of u.searchParams.entries()) {
+              const lk = k.toLowerCase();
+              if (!['vault', 'file', 'heading'].includes(lk)) return false;
+              if (hasControlCharsRawOrEncoded(v) || /\\/.test(v)) return false;
+              if (lk === 'vault' && (v.includes('/') || v.includes('..'))) return false;
+              if (lk === 'file' && (v.startsWith('/') || v.split('/').some(seg => seg === '..'))) return false;
             }
             return true;
           }
@@ -5530,15 +5583,32 @@ enum EmbeddedUIScript {
         if (state.wiStatus) qs.set('status', state.wiStatus);
         if (state.wiQuery) qs.set('q', state.wiQuery);
         if (appendCursor) qs.set('cursor', appendCursor);
-        const data = await api('memory/work-items?' + qs);
+        let data;
+        try {
+          data = await api('memory/work-items?' + qs);
+        } catch (err) {
+          if (err?.status === 401 || err?.status === 403 || err?.locked === true) {
+            clearWorkItemState();
+          }
+          throw err;
+        }
+        if (data?.unlocked === false || data?.locked === true) {
+          state.wiSelected = null;
+          state.wiDAG = null;
+        }
         if (appendCursor && state.wiData) {
           state.wiData = {
             ...data,
-            items: [...(state.wiData.items || []), ...(data.items || [])],
-            legacy_items: [...(state.wiData.legacy_items || []), ...(data.legacy_items || [])],
+            items: dedupeWorkItems([...(state.wiData.items || []), ...(data.items || [])]),
+            legacy_items: dedupeWorkItems([...(state.wiData.legacy_items || []), ...(data.legacy_items || [])]),
           };
         } else {
           state.wiData = data;
+        }
+        state.wiCursor = data?.next_cursor || null;
+        if (state.wiSelected && !isWiSelectedAuthorized(state.wiData)) {
+          state.wiSelected = null;
+          state.wiDAG = null;
         }
       }
 
@@ -5550,7 +5620,14 @@ enum EmbeddedUIScript {
         if (state.memCol) qs.set('collection', state.memCol);
         if (state.memNs) qs.set('project', state.memNs);
         if (focusRef) qs.set('focus_ref', focusRef);
-        state.wiDAG = await api('memory/work-items/dag?' + qs);
+        try {
+          state.wiDAG = await api('memory/work-items/dag?' + qs);
+        } catch (err) {
+          if (err?.status === 401 || err?.status === 403 || err?.locked === true) {
+            clearWorkItemState();
+          }
+          throw err;
+        }
       }
 
       async function loadWorkItemDetail(key) {
@@ -5559,7 +5636,14 @@ enum EmbeddedUIScript {
           collection: key.collection,
           project: key.resolved_scope,
         });
-        state.wiSelected = await api('memory/work-items/detail?' + qs);
+        try {
+          state.wiSelected = await api('memory/work-items/detail?' + qs);
+        } catch (err) {
+          if (err?.status === 401 || err?.status === 403 || err?.locked === true) {
+            clearWorkItemState();
+          }
+          throw err;
+        }
         renderWorkItems();
       }
 
@@ -5594,11 +5678,20 @@ enum EmbeddedUIScript {
         }
         if (data.incomplete) {
           const banner = el('div', null, 'wi-banner-partial');
-          banner.append(el('span', 'Partial — Load more (scan budget reached before all pages finished)'));
+          banner.append(el('span', 'Partial results — load more to continue'));
           if (data.next_cursor) {
             const moreBtn = el('button', 'Load more', 'btn capsule prominent sm');
             moreBtn.type = 'button';
-            moreBtn.addEventListener('click', async () => { await loadWorkItems(data.next_cursor); renderWorkItems(); });
+            moreBtn.addEventListener('click', async () => {
+              moreBtn.disabled = true;
+              try {
+                await loadWorkItems(data.next_cursor);
+                renderWorkItems();
+              } catch (err) {
+                moreBtn.disabled = false;
+                toast(err?.message || 'Failed to load more work items', true);
+              }
+            });
             banner.append(moreBtn);
           }
           parts.push(banner);
@@ -5684,7 +5777,12 @@ enum EmbeddedUIScript {
           }
           dagCard.append(svgWrap);
           parts.push(dagCard);
-        } else if (state.wiMode === 'timeline' && state.wiSelected) {
+        } else if (state.wiMode === 'timeline') {
+          if (!state.wiSelected || !isWiSelectedAuthorized(data)) {
+            const card = el('div', null, 'obs-card');
+            card.append(el('div', 'Select an authorized work item from List or Board to view its traceability timeline.', 'muted'));
+            parts.push(card);
+          } else {
           const det = state.wiSelected;
           const card = el('div', null, 'obs-card');
           card.append(el('h3', `${det.key.canonical_task_ref} · ${det.title || det.key.resolved_scope}`));
@@ -5717,6 +5815,7 @@ enum EmbeddedUIScript {
             card.append(row);
           });
           parts.push(card);
+          }
         } else if (state.wiMode === 'board') {
           const board = el('div', null, 'wi-kanban');
           ['todo', 'doing', 'blocked', 'done'].forEach(colStatus => {
@@ -6225,6 +6324,8 @@ enum EmbeddedUIScript {
           stopMemStream();
           await api('memory/lock', { method: 'POST' });
           state.memUnlockedViaToken = false;
+          state.memUnlocked = false;
+          clearWorkItemState();
           purgeRuntimeCache();
           toast('Private collections locked');
           renderMemory();
@@ -6665,6 +6766,7 @@ enum EmbeddedUIScript {
             await loadWorkItems();
             if (state.wiMode === 'dag') await loadWorkItemDAG(state.wiSelected?.key?.canonical_task_ref);
           } catch (err) {
+            if (err?.status === 401 || err?.status === 403 || err?.locked === true) clearWorkItemState();
             if (wiWrap) emptyBox(wiWrap, 'Work items unavailable', err?.message || 'Error');
             return;
           }

@@ -507,29 +507,6 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
 
   // MARK: - TASK-04 Read-Only Work-Item Queries (ZERO Qdrant writes!)
 
-  private struct WorkItemScanCursor: Codable {
-    let colIndex: Int
-    let offset: JSONValue?
-  }
-
-  private static func encodeScanCursor(_ c: WorkItemScanCursor) -> String? {
-    guard let data = try? JSONEncoder().encode(c) else { return nil }
-    return data.base64EncodedString()
-      .replacingOccurrences(of: "+", with: "-")
-      .replacingOccurrences(of: "/", with: "_")
-      .replacingOccurrences(of: "=", with: "")
-  }
-
-  private static func decodeScanCursor(_ raw: String?) -> WorkItemScanCursor? {
-    guard let raw, !raw.isEmpty else { return nil }
-    var padded = raw
-      .replacingOccurrences(of: "-", with: "+")
-      .replacingOccurrences(of: "_", with: "/")
-    while padded.count % 4 != 0 { padded.append("=") }
-    guard let data = Data(base64Encoded: padded) else { return nil }
-    return try? JSONDecoder().decode(WorkItemScanCursor.self, from: data)
-  }
-
   private static func buildWorkItemScanFilter(project: String?) -> JSONValue {
     var must: [JSONValue] = [
       .object([
@@ -547,26 +524,88 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         "key": .string("entity_kind"),
         "match": .object(["any": .array([
           .string("control"),
+          .string("compat"),
+          .string("pending_op"),
           .string("evidence_chunk"),
           .string("artesian.compat"),
+          .string("artesian.compat.v1"),
+          .string("artesian.control"),
+          .string("artesian.control.v1"),
         ])]),
       ]),
       .object([
         "key": .string("kind"),
         "match": .object(["any": .array([
           .string("artesian.compat"),
+          .string("artesian.compat.v1"),
+          .string("artesian.control"),
+          .string("artesian.control.v1"),
           .string("control"),
+          .string("compat"),
+          .string("pending_op"),
           .string("evidence_chunk"),
         ])]),
+      ]),
+      .object([
+        "key": .string("metadata.kind"),
+        "match": .object(["any": .array([
+          .string("artesian.compat"),
+          .string("artesian.compat.v1"),
+          .string("artesian.control"),
+          .string("artesian.control.v1"),
+          .string("control"),
+          .string("compat"),
+        ])]),
+      ]),
+      .object([
+        "key": .string("state"),
+        "match": .object(["any": .array([.string("retracted"), .string("staged")])]),
+      ]),
+      .object([
+        "key": .string("metadata.artesian_revision_phase"),
+        "match": .object(["value": .string("staged")]),
+      ]),
+      .object([
+        "key": .string("metadata.artesian.revision.phase"),
+        "match": .object(["value": .string("staged")]),
       ]),
       .object(["key": .string("id"), "match": .object(["value": .string("__artesian_compat")])]),
       .object(["key": .string("node_id"), "match": .object(["value": .string("__artesian_compat")])]),
     ]
     if let project, !project.isEmpty {
-      must.append(.object([
-        "key": .string("namespace_path"),
-        "match": .object(["value": .string(project)]),
-      ]))
+      var scopeMatches: [JSONValue] = [
+        .object(["key": .string("namespace_path"), "match": .object(["value": .string(project)])]),
+        .object(["key": .string("resolved_scope"), "match": .object(["value": .string(project)])]),
+        .object(["key": .string("metadata.resolved_scope"), "match": .object(["value": .string(project)])]),
+        .object(["key": .string("project"), "match": .object(["value": .string(project)])]),
+      ]
+      if let slash = project.firstIndex(of: "/") {
+        let ownerPart = String(project[..<slash])
+        let projPart = String(project[project.index(after: slash)...])
+        if !ownerPart.isEmpty, !projPart.isEmpty {
+          scopeMatches.append(.object(["must": .array([
+            .object(["key": .string("user_id"), "match": .object(["value": .string(ownerPart)])]),
+            .object(["key": .string("project"), "match": .object(["value": .string(projPart)])]),
+          ])]))
+          scopeMatches.append(.object(["must": .array([
+            .object(["key": .string("metadata.owner"), "match": .object(["value": .string(ownerPart)])]),
+            .object(["key": .string("project"), "match": .object(["value": .string(projPart)])]),
+          ])]))
+          scopeMatches.append(.object(["must": .array([
+            .object(["key": .string("owner"), "match": .object(["value": .string(ownerPart)])]),
+            .object(["key": .string("project"), "match": .object(["value": .string(projPart)])]),
+          ])]))
+          scopeMatches.append(.object(["must": .array([
+            .object(["key": .string("user_id"), "match": .object(["value": .string(ownerPart)])]),
+            .object(["key": .string("namespace_path"), "match": .object(["value": .string(projPart)])]),
+          ])]))
+          scopeMatches.append(.object(["must": .array([
+            .object(["key": .string("metadata.owner"), "match": .object(["value": .string(ownerPart)])]),
+            .object(["key": .string("namespace_path"), "match": .object(["value": .string(projPart)])]),
+          ])]))
+        }
+      }
+      must.append(.object(["should": .array(scopeMatches)]))
     }
     return .object(["must": .array(must), "must_not": .array(mustNot)])
   }
@@ -576,13 +615,20 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     project: String?,
     cursor: String?,
     maxPages: Int
-  ) async throws -> (records: [WorkItemRecordProjection], nextCursor: String?, incomplete: Bool) {
+  ) async throws -> (
+    records: [WorkItemRecordProjection],
+    nextCursor: String?,
+    incomplete: Bool,
+    windowStart: (colIndex: Int, offset: JSONValue?)
+  ) {
     let apiKey = resolveAPIKey()
     let sortedCols = targetCols.sorted()
-    guard !sortedCols.isEmpty else { return ([], nil, false) }
-    let start = Self.decodeScanCursor(cursor)
-    var colIndex = max(0, start?.colIndex ?? 0)
-    var nextOffset = start?.offset
+    guard !sortedCols.isEmpty else { return ([], nil, false, (0, nil)) }
+    let start = WorkItemCursorCodec.decode(cursor)
+    let startColIndex = max(0, start?.colIndex ?? 0)
+    let startOffset = start?.offset
+    var colIndex = startColIndex
+    var nextOffset = startOffset
     var pagesUsed = 0
     var records: [WorkItemRecordProjection] = []
     let filter = Self.buildWorkItemScanFilter(project: project)
@@ -634,11 +680,11 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         colIndex += 1
       } else {
         // Page budget reached mid-scan: return resume cursor + incomplete: true (zero silent truncation!)
-        let resume = Self.encodeScanCursor(WorkItemScanCursor(colIndex: colIndex, offset: nextOffset))
-        return (records, resume, true)
+        let resume = WorkItemCursorCodec.encode(WorkItemScanCursor(colIndex: colIndex, offset: nextOffset))
+        return (records, resume, true, (startColIndex, startOffset))
       }
     }
-    return (records, nil, false)
+    return (records, nil, false, (startColIndex, startOffset))
   }
 
   public func workItems(_ filter: WorkItemQuery) async throws -> WorkItemListResponse {
@@ -655,7 +701,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       collections: targetCols.sorted(),
       nextCursor: scan.nextCursor,
       incomplete: scan.incomplete,
-      urlPolicy: urlPolicy
+      urlPolicy: urlPolicy,
+      scanWindowStart: scan.windowStart
     )
   }
 
@@ -714,7 +761,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       cursor: cursor,
       maxPages: 40
     )
-    return WorkItemAggregator.buildDAG(
+    return try WorkItemAggregator.buildDAG(
       records: scan.records,
       focusRef: focusRef,
       collection: collection,
@@ -837,21 +884,22 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   }
 
   /// Includes `entity_kind` in `{"memory", "okf_concept"}` (or legacy absent `entity_kind`),
-  /// while excluding `__artesian_compat`, `artesian.compat`, `control`, and `evidence_chunk`.
+  /// while excluding `__artesian_compat`, `artesian.compat*`, `artesian.control*`, `control`, and `evidence_chunk`.
   static func isMemoryPlanePoint(rawID: JSONValue, payload: [String: JSONValue]) -> Bool {
     let rawIDStr = idString(rawID).trimmingCharacters(in: .whitespacesAndNewlines)
     if rawIDStr == "__artesian_compat" { return false }
     if payload["node_id"]?.stringValue == "__artesian_compat" { return false }
     if payload["id"]?.stringValue == "__artesian_compat" { return false }
 
-    let kind = payload["kind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if let kind, ["artesian.compat", "control", "evidence_chunk"].contains(kind) {
+    if WorkItemRecordProjection.isExcludedKind(payload["kind"]?.stringValue) { return false }
+    if WorkItemRecordProjection.isExcludedKind(payload["metadata"]?.objectValue?["kind"]?.stringValue) {
       return false
     }
 
     let entityKind = payload["entity_kind"]?.stringValue?
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased()
+    if WorkItemRecordProjection.isExcludedKind(entityKind) { return false }
     if let entityKind, !entityKind.isEmpty {
       return entityKind == "memory" || entityKind == "okf_concept"
     }
@@ -881,16 +929,37 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         "key": .string("entity_kind"),
         "match": .object(["any": .array([
           .string("control"),
+          .string("compat"),
+          .string("pending_op"),
           .string("evidence_chunk"),
           .string("artesian.compat"),
+          .string("artesian.compat.v1"),
+          .string("artesian.control"),
+          .string("artesian.control.v1"),
         ])]),
       ]),
       .object([
         "key": .string("kind"),
         "match": .object(["any": .array([
           .string("artesian.compat"),
+          .string("artesian.compat.v1"),
+          .string("artesian.control"),
+          .string("artesian.control.v1"),
           .string("control"),
+          .string("compat"),
+          .string("pending_op"),
           .string("evidence_chunk"),
+        ])]),
+      ]),
+      .object([
+        "key": .string("metadata.kind"),
+        "match": .object(["any": .array([
+          .string("artesian.compat"),
+          .string("artesian.compat.v1"),
+          .string("artesian.control"),
+          .string("artesian.control.v1"),
+          .string("control"),
+          .string("compat"),
         ])]),
       ]),
       .object(["key": .string("id"), "match": .object(["value": .string("__artesian_compat")])]),

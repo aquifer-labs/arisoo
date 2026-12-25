@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arisoo-hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/arisoo-hero-light.svg">
-    <img alt="Arisoo (아리수) v0.4.4 — native Swift 6.4 lakehouse engine for Apple Silicon" src="docs/assets/arisoo-hero-light.svg" width="100%">
+    <img alt="Arisoo (아리수) v0.5.0 — native Swift 6.4 lakehouse engine for Apple Silicon" src="docs/assets/arisoo-hero-light.svg" width="100%">
   </picture>
 </p>
 
@@ -10,7 +10,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arisoo-badges-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/arisoo-badges.svg">
-    <img alt="v0.4.4, Swift 6.4, DuckDB 2.0, Apache Ossie 0.3.0.dev0, Zero 3rd-Party Deps, macOS 15+, MCP, MIT" src="docs/assets/arisoo-badges.svg">
+    <img alt="v0.5.0, Swift 6.4, DuckDB 2.0, DuckLake 1.1, Zero 3rd-Party Deps, macOS 15+, MCP, MIT" src="docs/assets/arisoo-badges.svg">
   </picture>
 </p>
 
@@ -37,7 +37,7 @@ Standalone marks and lockups live at [`docs/assets/arisoo-icon.png`](docs/assets
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arisoo-architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/arisoo-architecture.svg">
-    <img alt="Arisoo v0.4.4 single-binary lakehouse architecture" src="docs/assets/arisoo-architecture.svg" width="100%">
+    <img alt="Arisoo v0.5.0 single-binary lakehouse architecture" src="docs/assets/arisoo-architecture.svg" width="100%">
   </picture>
 </p>
 
@@ -45,16 +45,18 @@ Every subsystem ships inside one signed binary: zero-copy `~Copyable` DuckDB C A
 
 ---
 
-## What's New in v0.4.4
+## What's New in v0.5.0
 
-- **Readable Knowledge & Memory Graph:** Fixed zoomed Canvas2D text blow-up by applying `devicePixelRatio` once and projecting all node labels in crisp CSS screen pixels (`11px` / `11.5px`, multilingual EN/RU/KO font stack, subtle pill backing) with greedy spatial-grid bounding-box collision culling (`selected → hovered → direct neighbors → hubs → remaining`), gentle hysteresis, automatic energy-settled sleep, keyboard navigation, and **`Type | Community | Insights`** modes across both **`Memory`** and **`Wiki`**.
-- **3-Pane LLM Wiki & Memory Observatory (`WikiVault`):** Obsidian-compatible local Markdown vault (`overview`, `entities`, `concepts`, `sources`, `notes`, `index.md`, `log.md`, `schema.md`, `purpose.md`) with a safe Markdown reader, clickable **`[[wikilinks]]`** (plus amber unresolved-link hints), YAML frontmatter pills, **`Lint Diagnostics`** (`brokenLinks`, `orphanPages`, `duplicateTitles`, `missingFrontmatter`, `staleClaims`, `contradictions`), `Rebuild Wiki`, and a quiet read-only **`Graphify`** code-graph summary badge.
-- **Apache Ossie `0.3.0.dev0` & Governed Ingest:** Tighter semantic catalog integration paired with governed document/event ingestion (`arisoo_ingest_document`, `arisoo_ingest_event`, `arisoo_ingest_approve`) and strict `.author` vs `.admin` RBAC ceiling separation.
-- **Native `ArisooConnectors` (`OpenBotConnector`):** Read-only-by-default connector module surfacing agent rosters and routines via CLI, admin-gated MCP tools, and the new **Settings → Connectors** tab in the Web UI (`GET /api/connectors`, `/agents`, `/routines`), with explicit mutation policy badges (`Read-only` vs `Admin allowlisted`).
-- **Arisoo (`아리수`) v3 Brand Identity:** New Han River S-estuary negative-space mark in Baekja Porcelain, Royal Cobalt, and crimson seal, with outlined vector Hangul `아리수` lockups embedded across the README, PWA icons (`arisoo-shell-v4`), favicon, desktop rail, and mobile topbar.
-- **Hardened Fail-Closed Security:** Default bearer auth on HTTP MCP transports, `getpeername` loopback verification and proxy-header checks in `ArisooWebServer`, private-access gating for `/api/secrets`, `/api/connectors/*`, `/api/wiki/rebuild`, and private `/api/memory/*`, and origin-pinned `--apply` in Metabase glossary sync.
+- **Observatory v2 (`ARI-05..11`):** Added the `telemetry_v2` reader (`MemoryTelemetry`) and Observatory v2 views in the Web UI for inspecting scoped memory tiers, facets, and telemetry.
+- **Read-Only Qdrant Boundary:** Enforced a fail-closed read-only Qdrant boundary and fixed relation-direction handling across memory graph queries and views.
+- **Private Session Unlock & Persistent Allowlist:** Added persistent unlock/secrets CLI flows and fail-closed private-session gating with persistent allowlist protection for sensitive collections and endpoints.
+- **Read-Only Work-Item Explorer (`TASK-04..06`):** Added `WorkItemStore` and the read-only Web UI Work-Item Explorer for browsing project work items, timelines, and dependency DAGs.
+- **Headgate Spillway Semantic Tokens (`BRAND-03`):** Mirrored the Aquifer Labs Headgate Spillway semantic color tokens and verified T4 contrast into the Observatory UI.
 
-*Built atop `v0.4.3`: statement-at-cursor SQL Workbench, full-page Pipeline Detail & live searchable logs, unified `[mcp.profiles.<name>]` RBAC, and the multi-harness `plugin/` bundle.*
+### Previous Highlights (`v0.4.4` & `v0.4.3`)
+
+- **`v0.4.4`:** Crisp screen-pixel Canvas2D Knowledge & Memory Graph (`Type | Community | Insights`), 3-pane Obsidian-compatible LLM Wiki vault (`WikiVault`) with lint diagnostics and `[[wikilinks]]`, Apache Ossie `0.3.0.dev0` & governed ingest with `.author`/`.admin` RBAC ceilings, read-only-by-default `ArisooConnectors` (`OpenBotConnector`), Arisoo (`아리수`) v3 Han River S-estuary brand identity, and hardened fail-closed security.
+- **`v0.4.3`:** Statement-at-cursor SQL Workbench, full-page Pipeline Detail & live searchable logs, unified `[mcp.profiles.<name>]` RBAC, and the multi-harness `plugin/` bundle.
 
 ---
 

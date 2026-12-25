@@ -29,18 +29,31 @@ public struct WorkItemKey: Sendable, Codable, Hashable, Equatable {
   }
 }
 
-/// Thrown when `project`/`resolved_scope` is omitted and multiple authorized work items collide.
+/// Thrown when `project`/`resolved_scope`/`collection` is omitted or collides across authorized scopes,
+/// or when an incomplete scan prevents establishing uniqueness.
 public struct WorkItemAmbiguityError: Error, Sendable {
   public let taskRef: String
   public let candidates: [WorkItemKey]
+  public let incomplete: Bool
+  public let nextCursor: String?
 
-  public init(taskRef: String, candidates: [WorkItemKey]) {
+  public init(
+    taskRef: String,
+    candidates: [WorkItemKey],
+    incomplete: Bool = false,
+    nextCursor: String? = nil
+  ) {
     self.taskRef = taskRef
     self.candidates = candidates
+    self.incomplete = incomplete
+    self.nextCursor = nextCursor
   }
 
   public var localizedDescription: String {
-    "Ambiguous work item '\(taskRef)' matches \(candidates.count) authorized scopes. Specify project and/or collection."
+    if incomplete && candidates.count <= 1 {
+      return "Cannot establish uniqueness for work item '\(taskRef)' because the scan was incomplete. Continue with cursor or specify collection and project."
+    }
+    return "Ambiguous work item '\(taskRef)' matches \(candidates.count) authorized scopes. Specify project and/or collection."
   }
 }
 
@@ -83,8 +96,13 @@ public enum TaskRefHelper {
     switch rawProvider {
     case "local":
       let upper = rawKey.uppercased()
-      if upper.hasPrefix("T-"), let num = Int(upper.dropFirst(2)), num >= 0 {
-        normalizedKey = String(format: "T-%03d", num)
+      let digits = upper.dropFirst(2)
+      if upper.hasPrefix("T-"), !digits.isEmpty, digits.allSatisfy(\.isASCII), digits.allSatisfy(\.isNumber),
+         let num = UInt64(digits)
+      {
+        let s = String(num)
+        let padded = s.count < 3 ? String(repeating: "0", count: 3 - s.count) + s : s
+        normalizedKey = "T-\(padded)"
       } else {
         return nil
       }
@@ -173,21 +191,21 @@ public enum WorkItemURLValidator {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return .invalid("empty") }
 
-    // 1. Reject control characters and backslashes on raw input.
-    for scalar in raw.unicodeScalars {
-      if scalar.value < 0x20 || scalar.value == 0x7F {
-        return .invalid("control character")
-      }
+    // 1. Reject control characters (raw or encoded) and backslashes on raw input.
+    if containsControlChar(raw) || containsControlChar(trimmed) {
+      return .invalid("control character")
+    }
+    if containsEncodedControlChar(trimmed) {
+      return .invalid("encoded control character")
     }
     if trimmed.contains("\\") {
       return .invalid("backslash")
     }
-    let lowerRaw = trimmed.lowercased()
-    if lowerRaw.contains("%2e%2e") || lowerRaw.contains("%2f..") || lowerRaw.contains("..%2f") {
-      return .invalid("encoded traversal")
-    }
-    if lowerRaw.contains("%5c") {
+    if containsEncodedBackslash(trimmed) {
       return .invalid("encoded backslash")
+    }
+    if containsEncodedTraversal(trimmed) {
+      return .invalid("encoded traversal")
     }
 
     guard let components = URLComponents(string: trimmed),
@@ -195,6 +213,30 @@ public enum WorkItemURLValidator {
       !scheme.isEmpty
     else {
       return .invalid("malformed url")
+    }
+
+    // Reject raw or percent-decoded control characters in every URL component.
+    let rawComponentFields: [String?] = [
+      components.scheme,
+      components.percentEncodedHost,
+      components.percentEncodedPath,
+      components.percentEncodedQuery,
+      components.percentEncodedFragment,
+    ]
+    for field in rawComponentFields {
+      guard let field else { continue }
+      if containsControlChar(field) || containsEncodedControlChar(field) {
+        return .invalid("control character in component")
+      }
+      if field.contains("\\") || containsEncodedBackslash(field) {
+        return .invalid("backslash in component")
+      }
+      guard let decoded = fullyPercentDecode(field) else {
+        return .invalid("invalid percent encoding")
+      }
+      if containsControlChar(decoded) || decoded.contains("\\") {
+        return .invalid("decoded control character in component")
+      }
     }
 
     // Reject userinfo (`user:pass@` or `user@`).
@@ -205,8 +247,11 @@ public enum WorkItemURLValidator {
     }
 
     // Check raw and decoded path traversal segments.
-    let decodedPath = components.path
-    if containsTraversalSegment(components.percentEncodedPath) || containsTraversalSegment(decodedPath) {
+    let decodedPath = fullyPercentDecode(components.percentEncodedPath) ?? components.path
+    if containsTraversalSegment(components.percentEncodedPath)
+      || containsTraversalSegment(components.path)
+      || containsTraversalSegment(decodedPath)
+    {
       return .invalid("path traversal")
     }
 
@@ -214,16 +259,55 @@ public enum WorkItemURLValidator {
       guard let host = components.host?.lowercased(), host == "open" else {
         return .invalid("obsidian action not allowed")
       }
+      // Reject any port (including empty trailing colon like `obsidian://open:?...`).
+      if components.port != nil || hasRawPortInAuthority(trimmed) {
+        return .invalid("obsidian port forbidden")
+      }
+      // Strictly disallow extra path segments (allow only "" or "/").
+      let rawPath = components.percentEncodedPath
+      guard (components.path.isEmpty || components.path == "/")
+        && (rawPath.isEmpty || rawPath == "/")
+      else {
+        return .invalid("obsidian extra path forbidden")
+      }
+      let rawItems = components.percentEncodedQueryItems ?? []
       let items = components.queryItems ?? []
-      for item in items {
-        let key = item.name.lowercased()
-        guard allowedObsidianQueryKeys.contains(key) else {
+      if rawItems.count != items.count {
+        return .invalid("obsidian query malformed")
+      }
+      for (rawItem, item) in zip(rawItems, items) {
+        guard let decodedKey = fullyPercentDecode(rawItem.name) else {
+          return .invalid("obsidian query key invalid encoding")
+        }
+        let key = decodedKey.lowercased()
+        guard allowedObsidianQueryKeys.contains(key),
+          !containsControlChar(decodedKey),
+          item.name.lowercased() == key
+        else {
           return .invalid("obsidian query key not allowed")
         }
-        if key == "file", let fileVal = item.value {
-          if fileVal.hasPrefix("/") || fileVal.contains("\\")
-            || fileVal.lowercased().contains("%2e%2e")
-            || containsTraversalSegment(fileVal)
+        let rawVal = rawItem.value ?? ""
+        if containsControlChar(rawVal) || containsEncodedControlChar(rawVal)
+          || rawVal.contains("\\") || containsEncodedBackslash(rawVal)
+          || containsEncodedTraversal(rawVal)
+        {
+          return .invalid("obsidian query value invalid")
+        }
+        guard let val = fullyPercentDecode(rawVal) else {
+          return .invalid("obsidian query value invalid encoding")
+        }
+        if containsControlChar(val) || val.contains("\\") {
+          return .invalid("obsidian query value control character")
+        }
+        if key == "vault" {
+          if val.contains("/") || rawVal.lowercased().contains("%2f")
+            || val.contains("..") || containsTraversalSegment(val)
+          {
+            return .invalid("obsidian vault invalid")
+          }
+        } else if key == "file" {
+          if val.hasPrefix("/") || rawVal.lowercased().hasPrefix("%2f")
+            || containsTraversalSegment(val)
           {
             return .invalid("obsidian file path invalid")
           }
@@ -238,6 +322,18 @@ public enum WorkItemURLValidator {
     }
     guard let host = components.host?.lowercased(), !host.isEmpty else {
       return .invalid("missing host")
+    }
+    if let qItems = components.percentEncodedQueryItems {
+      for qi in qItems {
+        guard let dk = fullyPercentDecode(qi.name),
+          let dv = qi.value.map({ fullyPercentDecode($0) }) ?? Optional("")
+        else {
+          return .invalid("invalid query encoding")
+        }
+        if containsControlChar(dk) || containsControlChar(dv) {
+          return .invalid("control character in query item")
+        }
+      }
     }
 
     let isLoopback = loopbackHosts.contains(host)
@@ -264,6 +360,66 @@ public enum WorkItemURLValidator {
     var allowed = CharacterSet.alphanumerics
     allowed.insert(charactersIn: "-._~")
     return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+  }
+
+  private static func containsControlChar(_ s: String) -> Bool {
+    s.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+  }
+
+  private static func containsEncodedControlChar(_ s: String) -> Bool {
+    let bytes = Array(s.utf8)
+    var i = 0
+    while i + 2 < bytes.count {
+      if bytes[i] == 0x25 { // '%'
+        if let hi = hexValue(bytes[i + 1]), let lo = hexValue(bytes[i + 2]) {
+          let val = (hi << 4) | lo
+          if val < 0x20 || val == 0x7F { return true }
+          i += 3
+          continue
+        }
+      }
+      i += 1
+    }
+    return false
+  }
+
+  private static func containsEncodedBackslash(_ s: String) -> Bool {
+    let lower = s.lowercased()
+    return lower.contains("%5c") || lower.contains("%255c")
+  }
+
+  private static func containsEncodedTraversal(_ s: String) -> Bool {
+    let lower = s.lowercased()
+    return lower.contains("%2e%2e") || lower.contains(".%2e") || lower.contains("%2e.")
+      || lower.contains("%252e%252e") || lower.contains("%2f..") || lower.contains("..%2f")
+  }
+
+  private static func fullyPercentDecode(_ s: String) -> String? {
+    var current = s
+    for _ in 0..<2 {
+      guard current.contains("%") else { return current }
+      guard let next = current.removingPercentEncoding else { return nil }
+      if next == current { return current }
+      current = next
+    }
+    return current
+  }
+
+  private static func hasRawPortInAuthority(_ raw: String) -> Bool {
+    guard let schemeEnd = raw.range(of: "://") else { return false }
+    let afterScheme = raw[schemeEnd.upperBound...]
+    let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+    let authority = afterScheme[..<authorityEnd]
+    return authority.contains(":")
+  }
+
+  private static func hexValue(_ byte: UInt8) -> UInt8? {
+    switch byte {
+    case 0x30...0x39: byte - 0x30
+    case 0x41...0x46: byte - 0x41 + 10
+    case 0x61...0x66: byte - 0x61 + 10
+    default: nil
+    }
   }
 
   private static func containsTraversalSegment(_ path: String) -> Bool {
@@ -785,6 +941,49 @@ public enum WorkItemGraphAnalyzer {
   }
 }
 
+/// Unified scan + item-level pagination cursor for work-item queries.
+struct WorkItemScanCursor: Codable, Sendable, Equatable {
+  let colIndex: Int
+  let offset: JSONValue?
+  let afterActivity: String?
+  let afterRef: String?
+  let afterCompositeID: String?
+
+  init(
+    colIndex: Int,
+    offset: JSONValue?,
+    afterActivity: String? = nil,
+    afterRef: String? = nil,
+    afterCompositeID: String? = nil
+  ) {
+    self.colIndex = colIndex
+    self.offset = offset
+    self.afterActivity = afterActivity
+    self.afterRef = afterRef
+    self.afterCompositeID = afterCompositeID
+  }
+}
+
+enum WorkItemCursorCodec {
+  static func encode(_ c: WorkItemScanCursor) -> String? {
+    guard let data = try? JSONEncoder().encode(c) else { return nil }
+    return data.base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+  }
+
+  static func decode(_ raw: String?) -> WorkItemScanCursor? {
+    guard let raw, !raw.isEmpty else { return nil }
+    var padded = raw
+      .replacingOccurrences(of: "-", with: "+")
+      .replacingOccurrences(of: "_", with: "/")
+    while padded.count % 4 != 0 { padded.append("=") }
+    guard let data = Data(base64Encoded: padded) else { return nil }
+    return try? JSONDecoder().decode(WorkItemScanCursor.self, from: data)
+  }
+}
+
 /// Internal parsed projection of a Qdrant point for work-item aggregation & traceability.
 struct WorkItemRecordProjection: Sendable {
   let id: UUID
@@ -816,30 +1015,104 @@ struct WorkItemRecordProjection: Sendable {
   let hasContradiction: Bool
   let relations: [MemoryRelation]
 
+  static func isExcludedKind(_ raw: String?) -> Bool {
+    guard let k = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !k.isEmpty else {
+      return false
+    }
+    if k.hasPrefix("artesian.control") || k.hasPrefix("artesian.compat") { return true }
+    return ["control", "compat", "pending_op", "evidence_chunk"].contains(k)
+  }
+
+  static func isStagedOrRetracted(payload: [String: JSONValue], metadata: [String: JSONValue]?) -> Bool {
+    if let state = payload["state"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+      state == "retracted" || state == "staged"
+    {
+      return true
+    }
+    let phaseKeys = ["artesian_revision_phase", "artesian.revision.phase", "phase"]
+    for pk in phaseKeys {
+      if let phase = payload[pk]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        phase == "staged"
+      {
+        return true
+      }
+      if let phase = metadata?[pk]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        phase == "staged"
+      {
+        return true
+      }
+    }
+    return false
+  }
+
+  static func resolveOwnerQualifiedScope(
+    payload: [String: JSONValue],
+    metadata: [String: JSONValue]?,
+    collection: String
+  ) -> String {
+    func nonEmpty(_ raw: String?) -> String? {
+      guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+      return t
+    }
+    func qualify(_ value: String, owner: String?) -> String {
+      guard let owner, !value.contains("/") else { return value }
+      return "\(owner)/\(value)"
+    }
+
+    let owner = nonEmpty(payload["owner"]?.stringValue)
+      ?? nonEmpty(metadata?["owner"]?.stringValue)
+      ?? nonEmpty(payload["user_id"]?.stringValue)
+      ?? nonEmpty(metadata?["user_id"]?.stringValue)
+
+    if let explicit = nonEmpty(payload["resolved_scope"]?.stringValue)
+      ?? nonEmpty(metadata?["resolved_scope"]?.stringValue)
+    {
+      return qualify(explicit, owner: owner)
+    }
+    if let wik = nonEmpty(metadata?["work_item_key"]?.stringValue) {
+      let parts = wik.components(separatedBy: "::")
+      if parts.count >= 3, let wikScope = nonEmpty(parts[1]) {
+        return qualify(wikScope, owner: owner)
+      }
+    }
+    if let ns = nonEmpty(payload["namespace_path"]?.stringValue) {
+      return qualify(ns, owner: owner)
+    }
+    if let proj = nonEmpty(payload["project"]?.stringValue) {
+      return qualify(proj, owner: owner)
+    }
+    if let rawScope = nonEmpty(payload["scope"]?.stringValue) {
+      return qualify(rawScope, owner: owner)
+    }
+    if let owner {
+      return "\(owner)/\(collection)"
+    }
+    return collection
+  }
+
   static func decode(from point: JSONValue, collection: String) -> WorkItemRecordProjection? {
     guard case .object(let obj) = point,
       let rawID = obj["id"],
       case .object(let payload) = obj["payload"]
     else { return nil }
 
+    let metaObj = payload["metadata"]?.objectValue
     let rawIDStr = idString(rawID).trimmingCharacters(in: .whitespacesAndNewlines)
     if rawIDStr == "__artesian_compat" { return nil }
     if payload["node_id"]?.stringValue == "__artesian_compat" { return nil }
     if payload["id"]?.stringValue == "__artesian_compat" { return nil }
-    let kind = payload["kind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if let kind, ["artesian.compat", "control", "evidence_chunk"].contains(kind) { return nil }
+    if isExcludedKind(payload["kind"]?.stringValue) { return nil }
+    if isExcludedKind(metaObj?["kind"]?.stringValue) { return nil }
     let entityKind = payload["entity_kind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if isExcludedKind(entityKind) { return nil }
     if let entityKind, !entityKind.isEmpty,
       !["memory", "okf_concept", "work_item"].contains(entityKind)
     {
       return nil
     }
+    if isStagedOrRetracted(payload: payload, metadata: metaObj) { return nil }
 
-    let scope = payload["namespace_path"]?.stringValue
-      ?? payload["project"]?.stringValue
-      ?? payload["scope"]?.stringValue
-      ?? collection
-    let metaObj = payload["metadata"]?.objectValue
+    let scope = resolveOwnerQualifiedScope(payload: payload, metadata: metaObj, collection: collection)
     let extDict = parseExtV2(metaObj?["artesian.v2.ext"])
     let wiObj = extDict?["work_item"]?.objectValue
 
@@ -870,7 +1143,7 @@ struct WorkItemRecordProjection: Sendable {
         let objVal = ro["object"]?.stringValue
       else { return nil }
       return MemoryRelation(
-        subject: ro["subject"]?.stringValue ?? title,
+        subject: ro["subject"]?.stringValue ?? "",
         predicate: pred,
         object: objVal,
         targetID: ro["target_id"]?.stringValue,
@@ -976,7 +1249,8 @@ enum WorkItemAggregator {
     collections: [String],
     nextCursor: String?,
     incomplete: Bool,
-    urlPolicy: WorkItemURLValidator.Policy
+    urlPolicy: WorkItemURLValidator.Policy,
+    scanWindowStart: (colIndex: Int, offset: JSONValue?) = (0, nil)
   ) -> WorkItemListResponse {
     var canonicalBuckets: [WorkItemKey: MutableBucket] = [:]
     var legacyBuckets: [WorkItemKey: MutableBucket] = [:]
@@ -1066,22 +1340,73 @@ enum WorkItemAggregator {
       return true
     }
 
-    let canonical = canonicalBuckets.values.map { $0.freeze() }
+    func isOrderedBefore(_ a: WorkItemSummary, _ b: WorkItemSummary) -> Bool {
+      let la = a.lastActivityAt ?? ""
+      let lb = b.lastActivityAt ?? ""
+      if la != lb { return la > lb }
+      if a.key.canonicalTaskRef != b.key.canonicalTaskRef {
+        return a.key.canonicalTaskRef > b.key.canonicalTaskRef
+      }
+      return a.key.compositeID < b.key.compositeID
+    }
+
+    let sortedCanonical = canonicalBuckets.values.map { $0.freeze() }
       .filter(matches)
-      .sorted { ($0.lastActivityAt ?? "", $0.key.canonicalTaskRef) > ($1.lastActivityAt ?? "", $1.key.canonicalTaskRef) }
+      .sorted(by: isOrderedBefore)
     let legacy = legacyBuckets.values.map { $0.freeze() }
       .filter(matches)
-      .sorted { ($0.lastActivityAt ?? "", $0.key.canonicalTaskRef) > ($1.lastActivityAt ?? "", $1.key.canonicalTaskRef) }
+      .sorted(by: isOrderedBefore)
 
-    let capped = Array(canonical.prefix(query.limit))
-    let truncatedByLimit = canonical.count > query.limit
+    let parsedCursor = WorkItemCursorCodec.decode(query.cursor)
+    let isItemSliceContinuation = parsedCursor?.afterCompositeID != nil
+    let remainingCanonical: [WorkItemSummary]
+    if let cur = parsedCursor,
+      let afterID = cur.afterCompositeID,
+      let afterRef = cur.afterRef
+    {
+      let afterAct = cur.afterActivity ?? ""
+      remainingCanonical = sortedCanonical.filter { item in
+        let la = item.lastActivityAt ?? ""
+        if la != afterAct { return la < afterAct }
+        if item.key.canonicalTaskRef != afterRef { return item.key.canonicalTaskRef < afterRef }
+        return item.key.compositeID > afterID
+      }
+    } else {
+      remainingCanonical = sortedCanonical
+    }
+
+    let capped = Array(remainingCanonical.prefix(query.limit))
+    let truncatedByLimit = remainingCanonical.count > query.limit
+
+    let finalNextCursor: String?
+    let finalIncomplete: Bool
+    if truncatedByLimit, let last = capped.last {
+      // ALWAYS emit a valid continuation cursor advancing past the last returned item.
+      // When the underlying Qdrant scan was also incomplete, stay on the current scan window
+      // until all buffered items are drained, then advance to `nextCursor`.
+      finalNextCursor = WorkItemCursorCodec.encode(WorkItemScanCursor(
+        colIndex: scanWindowStart.colIndex,
+        offset: scanWindowStart.offset,
+        afterActivity: last.lastActivityAt ?? "",
+        afterRef: last.key.canonicalTaskRef,
+        afterCompositeID: last.key.compositeID
+      ))
+      finalIncomplete = true
+    } else if incomplete {
+      finalNextCursor = nextCursor
+      finalIncomplete = nextCursor != nil
+    } else {
+      finalNextCursor = nil
+      finalIncomplete = false
+    }
+
     return WorkItemListResponse(
       items: capped,
-      legacyItems: legacy,
+      legacyItems: isItemSliceContinuation ? [] : legacy,
       legacyCount: legacy.count,
       collections: collections,
-      nextCursor: nextCursor,
-      incomplete: incomplete || truncatedByLimit,
+      nextCursor: finalNextCursor,
+      incomplete: finalIncomplete,
       totalScanned: records.count
     )
   }
@@ -1113,14 +1438,28 @@ enum WorkItemAggregator {
       }
     }
 
-    if candidateKeys.count > 1 && (project == nil || project?.isEmpty == true) {
+    let sortedCandidates = candidateKeys.sorted { $0.compositeID < $1.compositeID }
+    if sortedCandidates.count > 1 {
       throw WorkItemAmbiguityError(
         taskRef: targetRef,
-        candidates: candidateKeys.sorted { $0.compositeID < $1.compositeID }
+        candidates: sortedCandidates,
+        incomplete: incomplete,
+        nextCursor: nextCursor
       )
     }
 
-    guard let key = candidateKeys.sorted(by: { $0.compositeID < $1.compositeID }).first else {
+    let hasExplicitCollection = collection.map { !$0.isEmpty } ?? false
+    let hasExplicitProject = project.map { !$0.isEmpty } ?? false
+    if incomplete && (sortedCandidates.isEmpty || !hasExplicitCollection || !hasExplicitProject) {
+      throw WorkItemAmbiguityError(
+        taskRef: targetRef,
+        candidates: sortedCandidates,
+        incomplete: true,
+        nextCursor: nextCursor
+      )
+    }
+
+    guard let key = sortedCandidates.first else {
       throw ArisooError.notFound("Work item '\(targetRef)' not found.")
     }
 
@@ -1143,17 +1482,6 @@ enum WorkItemAggregator {
         let recRef = TaskRefHelper.normalizeInputRef(rec.primaryRef ?? rec.nodeID ?? rec.taskID ?? "")
         if recRef == targetRef {
           wiRecord = rec
-          // Outgoing Layer 2 edges stored on this work item
-          for rel in rec.relations {
-            let pred = rel.predicate.lowercased()
-            guard TaskRefHelper.layer2Predicates.contains(pred) else { continue }
-            let dstRef = TaskRefHelper.normalizeInputRef(rel.object)
-            let dstKey = WorkItemKey(collection: key.collection, resolvedScope: key.resolvedScope, canonicalTaskRef: dstRef)
-            appendEdge(WorkItemEdge(
-              from: key, to: dstKey, toRef: dstRef, predicate: pred,
-              direction: "out", isComputedInverse: false, source: "relation"
-            ), to: &outgoing)
-          }
           // Convenience parent_ref (computed read-time subtask_of inverse)
           if let pref = rec.parentRef {
             let pNorm = TaskRefHelper.normalizeInputRef(pref)
@@ -1164,26 +1492,37 @@ enum WorkItemAggregator {
             ), to: &incoming)
           }
         } else {
-          // Check incoming Layer 2 edges pointing to targetRef -> compute read-time inverse!
-          let otherKey = WorkItemKey(collection: key.collection, resolvedScope: key.resolvedScope, canonicalTaskRef: recRef)
-          for rel in rec.relations {
-            let pred = rel.predicate.lowercased()
-            guard TaskRefHelper.layer2Predicates.contains(pred) else { continue }
-            let dstRef = TaskRefHelper.normalizeInputRef(rel.object)
-            if dstRef == targetRef {
-              let inversePred = TaskRefHelper.readTimeInverseMap[pred] ?? pred
-              appendEdge(WorkItemEdge(
-                from: otherKey, to: key, toRef: recRef, predicate: inversePred,
-                direction: "in", isComputedInverse: true, source: "relation"
-              ), to: &incoming)
-            }
-          }
           // Overflow parent_ref fallback (>64 relations on epic!)
           if let pref = rec.parentRef, TaskRefHelper.normalizeInputRef(pref) == targetRef {
+            let otherKey = WorkItemKey(collection: key.collection, resolvedScope: key.resolvedScope, canonicalTaskRef: recRef)
             appendEdge(WorkItemEdge(
               from: otherKey, to: key, toRef: recRef, predicate: "parent_of",
               direction: "out", isComputedInverse: true, source: "parent_ref"
             ), to: &outgoing)
+          }
+        }
+
+        // Honor BOTH relation.subject and relation.object (Artesian stores blockers with
+        // subject=blocker, predicate="blocks", object=blocked task on the blocked task record).
+        for rel in rec.relations {
+          let pred = rel.predicate.lowercased()
+          guard TaskRefHelper.layer2Predicates.contains(pred) else { continue }
+          let srcRef = resolveRelationSubjectRef(rel, fallbackRef: recRef)
+          let dstRef = TaskRefHelper.normalizeInputRef(rel.object)
+          guard !srcRef.isEmpty, !dstRef.isEmpty, srcRef != dstRef else { continue }
+          if srcRef == targetRef {
+            let dstKey = WorkItemKey(collection: key.collection, resolvedScope: key.resolvedScope, canonicalTaskRef: dstRef)
+            appendEdge(WorkItemEdge(
+              from: key, to: dstKey, toRef: dstRef, predicate: pred,
+              direction: "out", isComputedInverse: false, source: "relation"
+            ), to: &outgoing)
+          } else if dstRef == targetRef {
+            let srcKey = WorkItemKey(collection: key.collection, resolvedScope: key.resolvedScope, canonicalTaskRef: srcRef)
+            let inversePred = TaskRefHelper.readTimeInverseMap[pred] ?? pred
+            appendEdge(WorkItemEdge(
+              from: srcKey, to: key, toRef: srcRef, predicate: inversePred,
+              direction: "in", isComputedInverse: true, source: "relation"
+            ), to: &incoming)
           }
         }
         continue
@@ -1259,7 +1598,7 @@ enum WorkItemAggregator {
     nextCursor: String?,
     incomplete: Bool,
     urlPolicy: WorkItemURLValidator.Policy
-  ) -> WorkItemDAGResponse {
+  ) throws -> WorkItemDAGResponse {
     var nodes: [String: WorkItemDAGNode] = [:]
     var edges: [WorkItemDAGEdge] = []
     var seenEdges = Set<String>()
@@ -1310,10 +1649,14 @@ enum WorkItemAggregator {
       for rel in rec.relations {
         let pred = rel.predicate.lowercased()
         guard TaskRefHelper.layer2Predicates.contains(pred) else { continue }
+        let srcRef = resolveRelationSubjectRef(rel, fallbackRef: ref)
         let dstRef = TaskRefHelper.normalizeInputRef(rel.object)
+        guard !srcRef.isEmpty, !dstRef.isEmpty else { continue }
+        let srcKey = WorkItemKey(collection: rec.collection, resolvedScope: rec.resolvedScope, canonicalTaskRef: srcRef)
         let dstKey = WorkItemKey(collection: rec.collection, resolvedScope: rec.resolvedScope, canonicalTaskRef: dstRef)
-        let toID = ensureNode(key: dstKey)
-        addEdge(from: fromID, to: toID, predicate: pred, layer: 2, fromParentRef: false)
+        let srcID = ensureNode(key: srcKey)
+        let dstID = ensureNode(key: dstKey)
+        addEdge(from: srcID, to: dstID, predicate: pred, layer: 2, fromParentRef: false)
       }
       // Fallback overflow parent_ref edge (parent --parent_of--> child)
       if let pref = rec.parentRef {
@@ -1328,8 +1671,26 @@ enum WorkItemAggregator {
     var resolvedFocusKey: WorkItemKey?
     if let focusRef, !focusRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       let norm = TaskRefHelper.normalizeInputRef(focusRef)
-      let matching = nodes.values.filter { $0.key.canonicalTaskRef == norm }
-      if let first = matching.sorted(by: { $0.id < $1.id }).first {
+      let matching = nodes.values.filter { $0.key.canonicalTaskRef == norm }.sorted(by: { $0.id < $1.id })
+      if matching.count > 1 {
+        throw WorkItemAmbiguityError(
+          taskRef: norm,
+          candidates: matching.map(\.key),
+          incomplete: incomplete,
+          nextCursor: nextCursor
+        )
+      }
+      let hasExplicitCollection = collection.map { !$0.isEmpty } ?? false
+      let hasExplicitProject = project.map { !$0.isEmpty } ?? false
+      if incomplete && (matching.isEmpty || !hasExplicitCollection || !hasExplicitProject) {
+        throw WorkItemAmbiguityError(
+          taskRef: norm,
+          candidates: matching.map(\.key),
+          incomplete: true,
+          nextCursor: nextCursor
+        )
+      }
+      if let first = matching.first {
         resolvedFocusKey = first.key
         let depthCap = max(1, min(maxDepth, 16))
         var adj: [String: Set<String>] = [:]
@@ -1416,6 +1777,15 @@ enum WorkItemAggregator {
     )
   }
 
+  private static func resolveRelationSubjectRef(
+    _ rel: MemoryRelation,
+    fallbackRef: String
+  ) -> String {
+    let raw = rel.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+    if raw.isEmpty { return fallbackRef }
+    return TaskRefHelper.normalizeInputRef(raw)
+  }
+
   private static func recordMatchesRef(
     _ rec: WorkItemRecordProjection,
     targetRef: String,
@@ -1428,6 +1798,7 @@ enum WorkItemAggregator {
     if let pref = rec.parentRef, TaskRefHelper.normalizeInputRef(pref) == targetRef { return true }
     if rec.relations.contains(where: {
       TaskRefHelper.normalizeInputRef($0.object) == targetRef
+        || resolveRelationSubjectRef($0, fallbackRef: "") == targetRef
     }) { return true }
     return false
   }

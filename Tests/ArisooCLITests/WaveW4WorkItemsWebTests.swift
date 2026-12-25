@@ -86,7 +86,16 @@ private final class W4MockWorkItemStore: MemoryStoreProvider, @unchecked Sendabl
     includeMemories: Bool,
     cursor: String?
   ) async throws -> WorkItemDAGResponse {
-    WorkItemDAGResponse(
+    if project == nil && focusRef == "local:T-001" {
+      throw WorkItemAmbiguityError(
+        taskRef: "local:T-001",
+        candidates: [
+          WorkItemKey(collection: "homelab", resolvedScope: "homelab/a", canonicalTaskRef: "local:T-001"),
+          WorkItemKey(collection: "homelab", resolvedScope: "homelab/b", canonicalTaskRef: "local:T-001"),
+        ]
+      )
+    }
+    return WorkItemDAGResponse(
       nodes: [
         WorkItemDAGNode(
           id: "homelab|homelab/a|local:T-001",
@@ -209,5 +218,22 @@ struct WaveW4WorkItemsWebTests {
     #expect(stDag == 200)
     let dagObj = try JSONSerialization.jsonObject(with: dagData) as? [String: Any]
     #expect(dagObj?["has_cycles"] as? Bool == true)
+
+    // 7. A3: Ambiguous DAG focus returns 409 Conflict with candidates
+    let (stDagAmbig, dagAmbigData) = try send(
+      "GET",
+      "/api/memory/work-items/dag?collection=homelab&focus_ref=local:T-001",
+      headers: proxied
+    )
+    #expect(stDagAmbig == 409)
+    let dagAmbigObj = try JSONSerialization.jsonObject(with: dagAmbigData) as? [String: Any]
+    #expect((dagAmbigObj?["candidates"] as? [[String: Any]])?.count == 2)
+
+    // 8. A1: Embedded UI clears work-item selection/state on lock and on unauthorized refresh
+    let js = EmbeddedUIScript.js
+    #expect(js.contains("function clearWorkItemState()"))
+    #expect(js.contains("function isWiSelectedAuthorized(data)"))
+    #expect(js.contains("clearWorkItemState();"))
+    #expect(js.contains("if (!state.wiSelected || !isWiSelectedAuthorized(data))"))
   }
 }

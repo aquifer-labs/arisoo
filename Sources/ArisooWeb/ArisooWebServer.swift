@@ -694,7 +694,7 @@ private struct HTTPRequest {
         if let requestedCols, !requestedCols.isEmpty, scopedCols?.isEmpty == true {
           throw HTTPFailure(403, "Private memory collection is locked.")
         }
-        let project = queryItems.first { $0.name == "project" }?.value
+        let project = queryItems.first { $0.name == "project" }?.value.flatMap { $0.isEmpty ? nil : $0 }
         let provider = queryItems.first { $0.name == "provider" }?.value
         let status = queryItems.first { $0.name == "status" }?.value
         let q = queryItems.first { $0.name == "q" }?.value ?? ""
@@ -736,9 +736,10 @@ private struct HTTPRequest {
             cursor: cursor
           ))
         } catch let ambiguity as WorkItemAmbiguityError {
-          let payload = JSONValue.object([
+          var obj: [String: JSONValue] = [
             "error": .string(ambiguity.localizedDescription),
             "task_ref": .string(ambiguity.taskRef),
+            "incomplete": .bool(ambiguity.incomplete),
             "candidates": .array(ambiguity.candidates.map { key in
               .object([
                 "collection": .string(key.collection),
@@ -746,8 +747,11 @@ private struct HTTPRequest {
                 "canonical_task_ref": .string(key.canonicalTaskRef),
               ])
             }),
-          ])
-          return HTTPResponse(status: 409, body: try JSONEncoder().encode(payload))
+          ]
+          if let nextCursor = ambiguity.nextCursor {
+            obj["next_cursor"] = .string(nextCursor)
+          }
+          return HTTPResponse(status: 409, body: try JSONEncoder().encode(JSONValue.object(obj)))
         }
       case "/api/memory/work-items/dag":
         try require("GET")
@@ -764,15 +768,34 @@ private struct HTTPRequest {
         let maxDepth = queryItems.first { $0.name == "max_depth" }?.value.flatMap(Self.decimal) ?? 4
         let includeMemories = queryItems.first { $0.name == "include_memories" }?.value == "1"
         let cursor = queryItems.first { $0.name == "cursor" }?.value
-        return try await .json(memory.workItemDAG(
-          focusRef: focusRef,
-          collection: col,
-          project: project,
-          allowedCollections: access.allowed,
-          maxDepth: max(1, min(maxDepth, 16)),
-          includeMemories: includeMemories,
-          cursor: cursor
-        ))
+        do {
+          return try await .json(memory.workItemDAG(
+            focusRef: focusRef,
+            collection: col,
+            project: project,
+            allowedCollections: access.allowed,
+            maxDepth: max(1, min(maxDepth, 16)),
+            includeMemories: includeMemories,
+            cursor: cursor
+          ))
+        } catch let ambiguity as WorkItemAmbiguityError {
+          var obj: [String: JSONValue] = [
+            "error": .string(ambiguity.localizedDescription),
+            "task_ref": .string(ambiguity.taskRef),
+            "incomplete": .bool(ambiguity.incomplete),
+            "candidates": .array(ambiguity.candidates.map { key in
+              .object([
+                "collection": .string(key.collection),
+                "resolved_scope": .string(key.resolvedScope),
+                "canonical_task_ref": .string(key.canonicalTaskRef),
+              ])
+            }),
+          ]
+          if let nextCursor = ambiguity.nextCursor {
+            obj["next_cursor"] = .string(nextCursor)
+          }
+          return HTTPResponse(status: 409, body: try JSONEncoder().encode(JSONValue.object(obj)))
+        }
       case "/api/memory/item":
         try require("GET")
         guard let memory = backend.memoryStore else {

@@ -227,6 +227,31 @@ struct WaveW4ObservatoryTests {
     #expect(!WorkItemURLValidator.validate("http://jira.oktech.example/browse/OKDWH-1", policy: policy).isValid)
     #expect(!WorkItemURLValidator.validate("http://127.0.0.1:8080/browse/T-1", policy: policy).isValid)
 
+    // A5: Tighten obsidian:// (no port, no extra path, no userinfo, vault traversal/slashes/control)
+    #expect(WorkItemURLValidator.validate("obsidian://open/?vault=notes&file=projects/foo", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open:9000?vault=notes&file=a", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open:?vault=notes&file=a", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open/extra?vault=notes&file=a", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://user@open?vault=notes&file=a", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open?vault=..&file=a", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open?vault=../escape&file=a", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open?vault=a/b&file=a", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open?vault=a%2fb&file=a", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open?vault=a%5cb&file=a", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open?vault=notes%00&file=a", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open?vault=notes&file=a%00b", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open?vault=notes&file=a%0ab", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open?vault=notes&file=a%2f..%2fb", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open?vault=notes&file=/abs/path", policy: policy).isValid)
+    #expect(!WorkItemURLValidator.validate("obsidian://open?vault=notes&file=a&heading=bad%7f", policy: policy).isValid)
+
+    // A5: Reject percent-encoded ASCII control chars (0x00..=0x1F, 0x7F) in https://
+    for ctrl in ["%00", "%09", "%0a", "%0D", "%1f", "%7F", "%2500"] {
+      #expect(!WorkItemURLValidator.validate("https://jira.oktech.example/browse/T-1\(ctrl)", policy: policy).isValid)
+      #expect(!WorkItemURLValidator.validate("https://jira.oktech.example/browse/T-1?x=\(ctrl)", policy: policy).isValid)
+      #expect(!WorkItemURLValidator.validate("https://jira.oktech.example/browse/T-1#h\(ctrl)", policy: policy).isValid)
+    }
+
     // Loopback HTTP allowed ONLY when explicitly enabled and origin allowlisted
     let devPolicy = WorkItemURLValidator.Policy(
       allowedOrigins: ["http://127.0.0.1:8080"],
@@ -347,6 +372,288 @@ struct WaveW4ObservatoryTests {
     let res = try await store.workItems(WorkItemQuery(collections: ["homelab"], maxScanPages: 1))
     #expect(res.incomplete == true)
     #expect(res.nextCursor != nil)
+  }
+
+  // MARK: - Cross-Review #2 Regression Tests (A2–A8)
+
+  @Test
+  func a6LocalTaskRefDoesNotTruncateLargeNumbers() {
+    #expect(TaskRefHelper.parseCanonical("local:T-1")?.canonical == "local:T-001")
+    #expect(TaskRefHelper.parseCanonical("local:T-42")?.canonical == "local:T-042")
+    #expect(TaskRefHelper.parseCanonical("local:T-4294967297")?.canonical == "local:T-4294967297")
+    #expect(TaskRefHelper.parseCanonical("local:T-999999999999")?.canonical == "local:T-999999999999")
+    #expect(TaskRefHelper.parseCanonical("local:T-+1") == nil)
+    #expect(TaskRefHelper.parseCanonical("local:T--1") == nil)
+    #expect(TaskRefHelper.parseCanonical("local:T-") == nil)
+  }
+
+  @Test
+  func a2OwnerQualifiedResolvedScopeIsolatesAliceAndBob() async throws {
+    let points: [String] = [
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","project":"app","user_id":"alice","node_id":"work_item:local:T-001","task_id":"local:T-001","title":"Alice Task","content":"Alice task","metadata":{"owner":"alice","resolved_scope":"alice/app"}}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"memory","project":"app","user_id":"alice","task_id":"local:T-001","title":"Alice Secret Note","content":"alice-only","created_at":"2026-12-25T10:00:00Z","metadata":{"owner":"alice","resolved_scope":"alice/app"}}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","project":"app","user_id":"bob","node_id":"work_item:local:T-001","task_id":"local:T-001","title":"Bob Task","content":"Bob task","metadata":{"owner":"bob","resolved_scope":"bob/app"}}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"memory","project":"app","user_id":"bob","task_id":"local:T-001","title":"Bob Private Note","content":"bob-only","created_at":"2026-12-25T11:00:00Z","metadata":{"owner":"bob","resolved_scope":"bob/app"}}}"#,
+    ]
+    MockW4QdrantProtocol.reset { _, _ in
+      let body = #"{"result":{"points":["# + points.joined(separator: ",") + #"],"next_page_offset":null}}"#
+      return (200, Data(body.utf8))
+    }
+    let store = QdrantMemoryStore(
+      baseURL: URL(string: "http://qdrant.test:6333")!,
+      collections: ["homelab"],
+      session: makeW4MockSession()
+    )
+
+    let list = try await store.workItems(WorkItemQuery(collections: ["homelab"]))
+    #expect(list.items.count == 2)
+    #expect(Set(list.items.map(\.key.resolvedScope)) == ["alice/app", "bob/app"])
+
+    // Omitting project throws ambiguity
+    await #expect(throws: WorkItemAmbiguityError.self) {
+      _ = try await store.workItemDetail(
+        taskRef: "local:T-001", collection: "homelab", project: nil,
+        allowedCollections: ["homelab"], includeLegacy: true, cursor: nil
+      )
+    }
+
+    // Alice and Bob timelines are completely separate
+    let alice = try await store.workItemDetail(
+      taskRef: "local:T-001", collection: "homelab", project: "alice/app",
+      allowedCollections: ["homelab"], includeLegacy: true, cursor: nil
+    )
+    #expect(alice.key.resolvedScope == "alice/app")
+    #expect(alice.timeline.map(\.title) == ["Alice Secret Note"])
+
+    let bob = try await store.workItemDetail(
+      taskRef: "local:T-001", collection: "homelab", project: "bob/app",
+      allowedCollections: ["homelab"], includeLegacy: true, cursor: nil
+    )
+    #expect(bob.key.resolvedScope == "bob/app")
+    #expect(bob.timeline.map(\.title) == ["Bob Private Note"])
+  }
+
+  @Test
+  func a3MultiCollectionExplicitProjectAndDagFocusAndIncompleteFailClosed() async throws {
+    let pA = #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","namespace_path":"shared/proj","node_id":"work_item:local:T-001","task_id":"local:T-001","title":"Col A Task","content":"A"}}"#
+    let pB = #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","namespace_path":"shared/proj","node_id":"work_item:local:T-001","task_id":"local:T-001","title":"Col B Task","content":"B"}}"#
+    MockW4QdrantProtocol.reset { req, _ in
+      if req.url?.path.contains("/col-a/") == true {
+        return (200, Data((#"{"result":{"points":["# + pA + #"],"next_page_offset":null}}"#).utf8))
+      }
+      return (200, Data((#"{"result":{"points":["# + pB + #"],"next_page_offset":null}}"#).utf8))
+    }
+    let store = QdrantMemoryStore(
+      baseURL: URL(string: "http://qdrant.test:6333")!,
+      collections: ["col-a", "col-b"],
+      session: makeW4MockSession()
+    )
+
+    // Explicit project across two collections MUST throw WorkItemAmbiguityError
+    await #expect(throws: WorkItemAmbiguityError.self) {
+      _ = try await store.workItemDetail(
+        taskRef: "local:T-001", collection: nil, project: "shared/proj",
+        allowedCollections: ["col-a", "col-b"], includeLegacy: true, cursor: nil
+      )
+    }
+
+    // Ambiguous DAG focus MUST throw WorkItemAmbiguityError
+    await #expect(throws: WorkItemAmbiguityError.self) {
+      _ = try await store.workItemDAG(
+        focusRef: "local:T-001", collection: nil, project: "shared/proj",
+        allowedCollections: ["col-a", "col-b"], maxDepth: 4, includeMemories: false, cursor: nil
+      )
+    }
+
+    // Incomplete scan MUST NOT assert uniqueness when collection or project is omitted
+    MockW4QdrantProtocol.reset { _, body in
+      let parsed = body.flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
+      let prev = parsed?.objectValue?["offset"]?.stringValue ?? "page-0"
+      let n = Int(prev.replacingOccurrences(of: "page-", with: "")) ?? 0
+      return (200, Data((#"{"result":{"points":["# + pA + #"],"next_page_offset":"page-\#(n + 1)"}}"#).utf8))
+    }
+    let incDetail = await #expect(throws: WorkItemAmbiguityError.self) {
+      _ = try await store.workItemDetail(
+        taskRef: "local:T-001", collection: nil, project: "shared/proj",
+        allowedCollections: ["col-a"], includeLegacy: true, cursor: nil
+      )
+    }
+    #expect(incDetail?.incomplete == true)
+    #expect(incDetail?.nextCursor != nil)
+
+    let incDag = await #expect(throws: WorkItemAmbiguityError.self) {
+      _ = try await store.workItemDAG(
+        focusRef: "local:T-001", collection: nil, project: "shared/proj",
+        allowedCollections: ["col-a"], maxDepth: 4, includeMemories: false, cursor: nil
+      )
+    }
+    #expect(incDag?.incomplete == true)
+    #expect(incDag?.nextCursor != nil)
+    #expect(!MockW4QdrantProtocol.requests().isEmpty)
+  }
+
+  @Test
+  func a4ExcludesVersionedControlCompatAndStagedRetractedFromTimelines() async throws {
+    let points: [String] = [
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","namespace_path":"homelab/a","node_id":"work_item:local:T-001","task_id":"local:T-001","title":"Task 1","content":"Task 1"}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"memory","namespace_path":"homelab/a","task_id":"local:T-001","title":"Visible Memory","content":"visible","state":"active","created_at":"2026-12-25T10:00:00Z"}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"kind":"artesian.control.v1","namespace_path":"homelab/a","task_id":"local:T-001","title":"Control V1","content":"skip"}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"kind":"artesian.compat.v1","namespace_path":"homelab/a","task_id":"local:T-001","title":"Compat V1","content":"skip"}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"kind":"artesian.control.v2","namespace_path":"homelab/a","task_id":"local:T-001","title":"Control V2","content":"skip"}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"metadata":{"kind":"artesian.compat.v1"},"namespace_path":"homelab/a","task_id":"local:T-001","title":"Meta Compat V1","content":"skip"}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"memory","namespace_path":"homelab/a","task_id":"local:T-001","title":"Retracted Note","content":"gone","state":"retracted"}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"memory","namespace_path":"homelab/a","task_id":"local:T-001","title":"Staged State Note","content":"draft","state":"staged"}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"memory","namespace_path":"homelab/a","task_id":"local:T-001","title":"Staged Phase Note","content":"draft","state":"archived","metadata":{"artesian_revision_phase":"staged"}}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"memory","namespace_path":"homelab/a","task_id":"local:T-001","title":"Staged Dotted Phase Note","content":"draft","state":"active","metadata":{"artesian.revision.phase":"staged"}}}"#,
+    ]
+    MockW4QdrantProtocol.reset { _, _ in
+      let body = #"{"result":{"points":["# + points.joined(separator: ",") + #"],"next_page_offset":null}}"#
+      return (200, Data(body.utf8))
+    }
+    let store = QdrantMemoryStore(
+      baseURL: URL(string: "http://qdrant.test:6333")!,
+      collections: ["homelab"],
+      session: makeW4MockSession()
+    )
+
+    // Verify QdrantMemoryStore.isMemoryPlanePoint also rejects versioned control/compat kinds
+    #expect(!QdrantMemoryStore.isMemoryPlanePoint(
+      rawID: .string("1"),
+      payload: ["kind": .string("artesian.control.v1")]
+    ))
+    #expect(!QdrantMemoryStore.isMemoryPlanePoint(
+      rawID: .string("2"),
+      payload: ["kind": .string("artesian.compat.v1")]
+    ))
+    #expect(!QdrantMemoryStore.isMemoryPlanePoint(
+      rawID: .string("3"),
+      payload: ["metadata": .object(["kind": .string("artesian.control.v2")])]
+    ))
+
+    let detail = try await store.workItemDetail(
+      taskRef: "local:T-001", collection: "homelab", project: "homelab/a",
+      allowedCollections: ["homelab"], includeLegacy: true, cursor: nil
+    )
+    #expect(detail.timeline.map(\.title) == ["Visible Memory"])
+  }
+
+  @Test
+  func a7HonorsRelationSubjectForArtesianBlockers() async throws {
+    // Artesian stores blocker edges on the BLOCKED task (T-002) with subject=T-001, object=T-002!
+    let ext1 = #"{"v":2,"work_item":{"primary_ref":"local:T-001","provider":"local","status":"doing","title":"Blocker Task"}}"#
+    let ext2 = #"{"v":2,"work_item":{"primary_ref":"local:T-002","provider":"local","status":"blocked","title":"Blocked Task"}}"#
+    let points: [String] = [
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","namespace_path":"homelab/a","node_id":"work_item:local:T-001","task_id":"local:T-001","content":"Blocker Task","metadata":{"artesian.v2.ext":\#(try jsonEscape(ext1))}}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","namespace_path":"homelab/a","node_id":"work_item:local:T-002","task_id":"local:T-002","content":"Blocked Task","relations":[{"subject":"work_item:local:T-001","predicate":"blocks","object":"work_item:local:T-002","source_node_id":"work_item:local:T-002"}],"metadata":{"artesian.v2.ext":\#(try jsonEscape(ext2))}}}"#,
+    ]
+    MockW4QdrantProtocol.reset { _, _ in
+      let body = #"{"result":{"points":["# + points.joined(separator: ",") + #"],"next_page_offset":null}}"#
+      return (200, Data(body.utf8))
+    }
+    let store = QdrantMemoryStore(
+      baseURL: URL(string: "http://qdrant.test:6333")!,
+      collections: ["homelab"],
+      session: makeW4MockSession()
+    )
+
+    let dag = try await store.workItemDAG(
+      focusRef: nil, collection: "homelab", project: "homelab/a",
+      allowedCollections: ["homelab"], maxDepth: 4, includeMemories: false, cursor: nil
+    )
+    #expect(dag.edges.count == 1)
+    #expect(dag.edges[0].from == "homelab|homelab/a|local:T-001")
+    #expect(dag.edges[0].to == "homelab|homelab/a|local:T-002")
+    #expect(dag.edges[0].predicate == "blocks")
+    let n1 = try #require(dag.nodes.first { $0.key.canonicalTaskRef == "local:T-001" })
+    let n2 = try #require(dag.nodes.first { $0.key.canonicalTaskRef == "local:T-002" })
+    #expect(n1.blocksCount == 1)
+    #expect(n1.isBlockerRoot == true)
+    #expect(n2.blockedByCount == 1)
+
+    let det2 = try await store.workItemDetail(
+      taskRef: "local:T-002", collection: "homelab", project: "homelab/a",
+      allowedCollections: ["homelab"], includeLegacy: true, cursor: nil
+    )
+    #expect(det2.outgoingEdges.isEmpty)
+    #expect(det2.incomingEdges.contains { $0.predicate == "blocked_by" && $0.isComputedInverse && $0.toRef == "local:T-001" })
+
+    let det1 = try await store.workItemDetail(
+      taskRef: "local:T-001", collection: "homelab", project: "homelab/a",
+      allowedCollections: ["homelab"], includeLegacy: true, cursor: nil
+    )
+    #expect(det1.outgoingEdges.contains { $0.predicate == "blocks" && $0.toRef == "local:T-002" })
+  }
+
+  @Test
+  func a8ResultLimitTruncationAlwaysEmitsNextCursorForFullPagination() async throws {
+    let points = (1...5).map { i -> String in
+      let ref = String(format: "local:T-%03d", i)
+      return #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","namespace_path":"homelab/a","node_id":"work_item:\#(ref)","task_id":"\#(ref)","title":"Task \#(i)","content":"Task \#(i)","created_at":"2026-12-25T10:0\#(i):00Z"}}"#
+    }
+    MockW4QdrantProtocol.reset { _, _ in
+      let body = #"{"result":{"points":["# + points.joined(separator: ",") + #"],"next_page_offset":null}}"#
+      return (200, Data(body.utf8))
+    }
+    let store = QdrantMemoryStore(
+      baseURL: URL(string: "http://qdrant.test:6333")!,
+      collections: ["homelab"],
+      session: makeW4MockSession()
+    )
+
+    var collected: [String] = []
+    var cursor: String? = nil
+    var pages = 0
+    while true {
+      pages += 1
+      #expect(pages <= 5)
+      let res = try await store.workItems(WorkItemQuery(collections: ["homelab"], limit: 2, cursor: cursor))
+      collected.append(contentsOf: res.items.map(\.key.canonicalTaskRef))
+      if res.incomplete {
+        let next = try #require(res.nextCursor)
+        #expect(!next.isEmpty)
+        cursor = next
+      } else {
+        #expect(res.nextCursor == nil)
+        break
+      }
+    }
+    #expect(pages == 3)
+    #expect(collected.count == 5)
+    #expect(Set(collected) == ["local:T-001", "local:T-002", "local:T-003", "local:T-004", "local:T-005"])
+
+    // Combined mid-scan budget + result limit truncation must reach every item across pages
+    let p1 = [
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","namespace_path":"homelab/a","node_id":"work_item:local:T-001","task_id":"local:T-001","title":"T1","content":"T1","created_at":"2026-12-25T10:01:00Z"}}"#,
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","namespace_path":"homelab/a","node_id":"work_item:local:T-002","task_id":"local:T-002","title":"T2","content":"T2","created_at":"2026-12-25T10:02:00Z"}}"#,
+    ]
+    let p2 = [
+      #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","namespace_path":"homelab/a","node_id":"work_item:local:T-003","task_id":"local:T-003","title":"T3","content":"T3","created_at":"2026-12-25T10:03:00Z"}}"#,
+    ]
+    MockW4QdrantProtocol.reset { _, body in
+      let parsed = body.flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
+      if parsed?.objectValue?["offset"]?.stringValue == "page-2" {
+        return (200, Data((#"{"result":{"points":["# + p2.joined(separator: ",") + #"],"next_page_offset":null}}"#).utf8))
+      }
+      return (200, Data((#"{"result":{"points":["# + p1.joined(separator: ",") + #"],"next_page_offset":"page-2"}}"#).utf8))
+    }
+    var combined: [String] = []
+    cursor = nil
+    pages = 0
+    while true {
+      pages += 1
+      #expect(pages <= 5)
+      let res = try await store.workItems(WorkItemQuery(collections: ["homelab"], limit: 1, cursor: cursor, maxScanPages: 1))
+      combined.append(contentsOf: res.items.map(\.key.canonicalTaskRef))
+      if res.incomplete {
+        let next = try #require(res.nextCursor)
+        #expect(!next.isEmpty)
+        cursor = next
+      } else {
+        #expect(res.nextCursor == nil)
+        break
+      }
+    }
+    #expect(Set(combined) == ["local:T-001", "local:T-002", "local:T-003"])
   }
 
   private func jsonEscape(_ raw: String) throws -> String {
