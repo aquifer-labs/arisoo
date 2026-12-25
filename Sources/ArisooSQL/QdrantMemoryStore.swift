@@ -52,6 +52,11 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let value: WorkItemListResponse
   }
 
+  private struct CachedFacets: Sendable {
+    let fetchedAt: Date
+    let value: MemoryFacets
+  }
+
   public static let defaultCacheTTL: TimeInterval = 15
 
   private let session: URLSession
@@ -60,6 +65,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   private let cacheTTL: TimeInterval
   private let telemetryCacheLock = OSAllocatedUnfairLock<[String: CachedTelemetry]>(initialState: [:])
   private let workItemsCacheLock = OSAllocatedUnfairLock<[WorkItemsCacheKey: CachedWorkItems]>(initialState: [:])
+  private let facetsCacheLock = OSAllocatedUnfairLock<[String: CachedFacets]>(initialState: [:])
 
   public nonisolated var configuredCollections: [String] { collections }
   public nonisolated var supportsLinkAndRetract: Bool { false }
@@ -213,12 +219,75 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     )
   }
 
+  private struct CollectionFacetsSnapshot: Sendable {
+    let collection: String
+    let count: Int
+    let nsHits: [(String, Int)]
+    let tagHits: [(String, Int)]
+    let rkHits: [(String, Int)]
+    let stHits: [(String, Int)]
+  }
+
+  private enum FacetsTaskResult: Sendable {
+    case count(Int)
+    case facet(String, [(String, Int)])
+  }
+
   public func facets(collections requested: [String]?) async throws -> MemoryFacets {
+    let targetCols = resolvedCollections(requested).sorted()
+    let cacheKey = targetCols.joined(separator: "\u{1F}")
+    let now = Date()
+    if let cached = facetsCacheLock.withLock({ $0[cacheKey] }),
+      now.timeIntervalSince(cached.fetchedAt) < cacheTTL
+    {
+      return cached.value
+    }
+
     let apiKey = resolveAPIKey()
-    let targetCols = resolvedCollections(requested)
     let baseFilter = Self.buildQdrantFilter(
       namespace: nil, tag: nil, recordKind: nil, state: "all", textQuery: nil
     )
+
+    let snapshots: [CollectionFacetsSnapshot] = try await withThrowingTaskGroup(
+      of: CollectionFacetsSnapshot.self
+    ) { group in
+      for col in targetCols {
+        group.addTask { [self] in
+          var count = 0
+          var nsHits: [(String, Int)] = []
+          var tagHits: [(String, Int)] = []
+          var rkHits: [(String, Int)] = []
+          var stHits: [(String, Int)] = []
+          try await withThrowingTaskGroup(of: FacetsTaskResult.self) { inner in
+            inner.addTask {
+              .count(try await self.countMemoryPoints(collection: col, filter: baseFilter, apiKey: apiKey))
+            }
+            for (key, limit) in [("namespace_path", 120), ("tags", 80), ("record_kind", 20), ("state", 10)] {
+              inner.addTask {
+                .facet(key, try await self.facet(col, key: key, limit: limit, filter: baseFilter, apiKey: apiKey))
+              }
+            }
+            for try await res in inner {
+              switch res {
+              case .count(let c): count = c
+              case .facet("namespace_path", let h): nsHits = h
+              case .facet("tags", let h): tagHits = h
+              case .facet("record_kind", let h): rkHits = h
+              case .facet("state", let h): stHits = h
+              case .facet: break
+              }
+            }
+          }
+          return CollectionFacetsSnapshot(
+            collection: col, count: count, nsHits: nsHits, tagHits: tagHits, rkHits: rkHits, stHits: stHits
+          )
+        }
+      }
+      var out: [CollectionFacetsSnapshot] = []
+      for try await snap in group { out.append(snap) }
+      return out
+    }
+
     var total = 0
     var colBuckets: [MemoryFacetBucket] = []
     var nsMap: [String: Int] = [:]
@@ -226,19 +295,13 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     var kindMap: [String: Int] = [:]
     var stateMap: [String: Int] = [:]
 
-    for col in targetCols {
-      let c = try await countMemoryPoints(collection: col, filter: baseFilter, apiKey: apiKey)
-      total += c
-      colBuckets.append(MemoryFacetBucket(value: col, count: c))
-
-      let nsHits = try await facet(col, key: "namespace_path", limit: 120, filter: baseFilter, apiKey: apiKey)
-      for (v, n) in nsHits { nsMap[v, default: 0] += n }
-      let tagHits = try await facet(col, key: "tags", limit: 80, filter: baseFilter, apiKey: apiKey)
-      for (v, n) in tagHits { tagMap[v, default: 0] += n }
-      let rkHits = try await facet(col, key: "record_kind", limit: 20, filter: baseFilter, apiKey: apiKey)
-      for (v, n) in rkHits { kindMap[v, default: 0] += n }
-      let stHits = try await facet(col, key: "state", limit: 10, filter: baseFilter, apiKey: apiKey)
-      for (v, n) in stHits { stateMap[v.lowercased(), default: 0] += n }
+    for snap in snapshots {
+      total += snap.count
+      colBuckets.append(MemoryFacetBucket(value: snap.collection, count: snap.count))
+      for (v, n) in snap.nsHits { nsMap[v, default: 0] += n }
+      for (v, n) in snap.tagHits { tagMap[v, default: 0] += n }
+      for (v, n) in snap.rkHits { kindMap[v, default: 0] += n }
+      for (v, n) in snap.stHits { stateMap[v.lowercased(), default: 0] += n }
     }
 
     func toBuckets(_ map: [String: Int], limit: Int = 80) -> [MemoryFacetBucket] {
@@ -248,7 +311,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         .map { $0 }
     }
 
-    return MemoryFacets(
+    let result = MemoryFacets(
       total: total,
       collections: colBuckets.sorted { $0.value < $1.value },
       namespaces: toBuckets(nsMap, limit: 120).map {
@@ -261,6 +324,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       recordKinds: toBuckets(kindMap, limit: 20),
       states: toBuckets(stateMap, limit: 10)
     )
+    facetsCacheLock.withLock { $0[cacheKey] = CachedFacets(fetchedAt: now, value: result) }
+    return result
   }
 
   public func getItem(
@@ -441,7 +506,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let page = try await query(MemoryQuery(
       collections: req.collections,
       namespace: req.namespace,
-      state: "all",
+      state: "active",
       query: req.query,
       limit: req.limit,
       offset: 0
@@ -459,6 +524,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   public nonisolated func invalidateTTLCaches() {
     telemetryCacheLock.withLock { $0.removeAll() }
     workItemsCacheLock.withLock { $0.removeAll() }
+    facetsCacheLock.withLock { $0.removeAll() }
   }
 
   public func invalidateCaches() async {

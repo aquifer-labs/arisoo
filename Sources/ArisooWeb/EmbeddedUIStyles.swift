@@ -3343,15 +3343,17 @@ enum EmbeddedUIStyles {
       .lv-toggles { margin-left: 0; width: 100%; justify-content: flex-start; }
       .log-line { grid-template-columns: 40px minmax(0, 1fr); gap: 8px; padding: 1px 10px 1px 6px; }
 
-      .mem-graph-topbar { flex-direction: column; align-items: stretch; gap: 6px; top: 8px; left: 8px; right: 8px; }
+      .mem-graph-canvas { display: flex; flex-direction: column; height: auto; min-height: 460px; }
+      .mem-graph-mount { position: relative; inset: auto; flex: 1 1 260px; min-height: 260px; width: 100%; }
+      .mem-graph-topbar { position: relative; top: auto; left: auto; right: auto; flex-direction: column; align-items: stretch; gap: 6px; margin: 8px 8px 0; }
       .mem-graph-controls-left { max-width: 100%; gap: 4px; }
-      .mem-edge-filters { padding: 2px; gap: 1px; align-self: flex-start; max-width: 100%; }
+      .mem-edge-filters { padding: 2px; gap: 1px; align-self: flex-start; max-width: 100%; flex-wrap: wrap; }
       .mem-edge-filters .cap-btn { height: 34px; min-height: 34px; padding: 0 9px; font-size: 12px; min-width: 0; }
-      .mem-graph-nav { justify-content: flex-end; gap: 6px; }
-      .mem-graph-nav .btn { min-height: 38px; height: 38px; padding: 0 11px; }
+      .mem-graph-nav { justify-content: flex-end; gap: 6px; margin-bottom: 6px; }
+      .mem-graph-nav .btn { min-height: 36px; height: 36px; padding: 0 11px; }
       .mem-graph-legend { display: none; }
       .mg-insights-strip { display: none; }
-      .mem-graph-footer { left: 8px; right: 8px; bottom: 8px; flex-direction: column; align-items: stretch; gap: 6px; }
+      .mem-graph-footer { position: relative; left: auto; right: auto; bottom: auto; margin: 0 8px 8px; flex-direction: column; align-items: stretch; gap: 6px; }
       .mem-graph-footer .graph-hud { align-self: flex-end; }
       .mem-graph-footer .graph-note { font-size: 11px; padding: 2px 8px; align-self: flex-start; }
       .obs-view-seg { width: 100%; flex-wrap: wrap !important; overflow-x: visible !important; }
@@ -3667,7 +3669,7 @@ enum EmbeddedUIStyles {
       color: var(--ink-2);
       white-space: nowrap;
     }
-    .ob-instance-list { max-height: 180px; overflow-y: auto; flex: 0 0 auto; }
+    .ob-instance-list { max-height: 280px; overflow-y: auto; flex: 0 0 auto; }
     .ob-inst-btn {
       display: flex;
       flex-direction: column;
