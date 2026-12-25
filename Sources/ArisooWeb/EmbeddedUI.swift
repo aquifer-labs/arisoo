@@ -316,7 +316,10 @@ enum EmbeddedUI {
                   <button type="button" class="cap-btn active" data-view="graph">Graph</button>
                   <button type="button" class="cap-btn" data-view="wiki">Wiki</button>
                   <button type="button" class="cap-btn" data-view="telemetry">Flow &amp; Lifecycle</button>
+                  <button type="button" class="cap-btn" data-view="dreams">Dreams</button>
                   <button type="button" class="cap-btn" data-view="timeline">Timeline</button>
+                  <button type="button" class="cap-btn" data-view="okf">OKF</button>
+                  <button type="button" class="cap-btn" data-view="work-items">Work Items</button>
                   <button type="button" class="cap-btn" data-view="list">List</button>
                 </div>
                 <div class="capsule-group glass seg" id="mem-filter" role="group" aria-label="Memory state">
@@ -396,7 +399,10 @@ enum EmbeddedUI {
               <article id="wiki-page-card" class="obs-card wiki-page-card"></article>
             </div>
             <div id="mem-telemetry-wrap" class="mem-scroll-pane" hidden></div>
+            <div id="mem-dreams-wrap" class="mem-scroll-pane" hidden></div>
             <div id="mem-timeline-wrap" class="mem-scroll-pane" hidden></div>
+            <div id="mem-okf-wrap" class="mem-scroll-pane" hidden></div>
+            <div id="mem-work-items-wrap" class="mem-scroll-pane" hidden></div>
           </div>
           <aside id="mem-inspector" class="inspector-sheet" aria-label="Knowledge reader"></aside>
         </section>

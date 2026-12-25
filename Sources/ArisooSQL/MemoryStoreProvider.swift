@@ -101,6 +101,21 @@ public struct MemoryEntry: Sendable, Codable {
   public var nodeID: String?
   public var supersedesID: String?
   public var relations: [MemoryRelation]
+  public var okfType: String?
+  public var trustTier: String?
+  public var staleAfter: String?
+  public var expiresAt: String?
+  public var eventStart: String?
+  public var eventEnd: String?
+  public var supersededBy: String?
+  public var derivedFrom: String?
+  public var revisionOf: String?
+  public var taskID: String?
+  public var sessionID: String?
+  public var agentID: String?
+  public var verified: [String]
+  public var sources: [String]
+  public var hasContradiction: Bool
 
   public init(
     id: UUID = UUID(),
@@ -122,7 +137,22 @@ public struct MemoryEntry: Sendable, Codable {
     accessCount: Int? = nil,
     nodeID: String? = nil,
     supersedesID: String? = nil,
-    relations: [MemoryRelation] = []
+    relations: [MemoryRelation] = [],
+    okfType: String? = nil,
+    trustTier: String? = nil,
+    staleAfter: String? = nil,
+    expiresAt: String? = nil,
+    eventStart: String? = nil,
+    eventEnd: String? = nil,
+    supersededBy: String? = nil,
+    derivedFrom: String? = nil,
+    revisionOf: String? = nil,
+    taskID: String? = nil,
+    sessionID: String? = nil,
+    agentID: String? = nil,
+    verified: [String] = [],
+    sources: [String] = [],
+    hasContradiction: Bool = false
   ) {
     self.id = id
     self.namespace = namespace
@@ -144,6 +174,21 @@ public struct MemoryEntry: Sendable, Codable {
     self.nodeID = nodeID
     self.supersedesID = supersedesID
     self.relations = relations
+    self.okfType = okfType
+    self.trustTier = trustTier
+    self.staleAfter = staleAfter
+    self.expiresAt = expiresAt
+    self.eventStart = eventStart
+    self.eventEnd = eventEnd
+    self.supersededBy = supersededBy
+    self.derivedFrom = derivedFrom
+    self.revisionOf = revisionOf
+    self.taskID = taskID
+    self.sessionID = sessionID
+    self.agentID = agentID
+    self.verified = verified
+    self.sources = sources
+    self.hasContradiction = hasContradiction
   }
 
   public var displayNamespace: String {
@@ -151,7 +196,7 @@ public struct MemoryEntry: Sendable, Codable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, namespace, title, content, revision, archived, collection, tags, tier, scope, state, relations
+    case id, namespace, title, content, revision, archived, collection, tags, tier, scope, state, relations, verified, sources
     case evidenceRef = "evidence_ref"
     case recordKind = "record_kind"
     case isDream = "is_dream"
@@ -161,6 +206,19 @@ public struct MemoryEntry: Sendable, Codable {
     case nodeID = "node_id"
     case supersedesID = "supersedes_id"
     case displayNamespace = "display_namespace"
+    case okfType = "okf_type"
+    case trustTier = "trust_tier"
+    case staleAfter = "stale_after"
+    case expiresAt = "expires_at"
+    case eventStart = "event_start"
+    case eventEnd = "event_end"
+    case supersededBy = "superseded_by"
+    case derivedFrom = "derived_from"
+    case revisionOf = "revision_of"
+    case taskID = "task_id"
+    case sessionID = "session_id"
+    case agentID = "agent_id"
+    case hasContradiction = "has_contradiction"
   }
 
   public func encode(to encoder: any Encoder) throws {
@@ -186,6 +244,21 @@ public struct MemoryEntry: Sendable, Codable {
     try c.encodeIfPresent(nodeID, forKey: .nodeID)
     try c.encodeIfPresent(supersedesID, forKey: .supersedesID)
     try c.encode(relations, forKey: .relations)
+    try c.encodeIfPresent(okfType, forKey: .okfType)
+    try c.encodeIfPresent(trustTier, forKey: .trustTier)
+    try c.encodeIfPresent(staleAfter, forKey: .staleAfter)
+    try c.encodeIfPresent(expiresAt, forKey: .expiresAt)
+    try c.encodeIfPresent(eventStart, forKey: .eventStart)
+    try c.encodeIfPresent(eventEnd, forKey: .eventEnd)
+    try c.encodeIfPresent(supersededBy, forKey: .supersededBy)
+    try c.encodeIfPresent(derivedFrom, forKey: .derivedFrom)
+    try c.encodeIfPresent(revisionOf, forKey: .revisionOf)
+    try c.encodeIfPresent(taskID, forKey: .taskID)
+    try c.encodeIfPresent(sessionID, forKey: .sessionID)
+    try c.encodeIfPresent(agentID, forKey: .agentID)
+    if !verified.isEmpty { try c.encode(verified, forKey: .verified) }
+    if !sources.isEmpty { try c.encode(sources, forKey: .sources) }
+    if hasContradiction { try c.encode(hasContradiction, forKey: .hasContradiction) }
   }
 
   public init(from decoder: any Decoder) throws {
@@ -210,6 +283,21 @@ public struct MemoryEntry: Sendable, Codable {
     nodeID = try c.decodeIfPresent(String.self, forKey: .nodeID)
     supersedesID = try c.decodeIfPresent(String.self, forKey: .supersedesID)
     relations = try c.decodeIfPresent([MemoryRelation].self, forKey: .relations) ?? []
+    okfType = try c.decodeIfPresent(String.self, forKey: .okfType)
+    trustTier = try c.decodeIfPresent(String.self, forKey: .trustTier)
+    staleAfter = try c.decodeIfPresent(String.self, forKey: .staleAfter)
+    expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt)
+    eventStart = try c.decodeIfPresent(String.self, forKey: .eventStart)
+    eventEnd = try c.decodeIfPresent(String.self, forKey: .eventEnd)
+    supersededBy = try c.decodeIfPresent(String.self, forKey: .supersededBy)
+    derivedFrom = try c.decodeIfPresent(String.self, forKey: .derivedFrom)
+    revisionOf = try c.decodeIfPresent(String.self, forKey: .revisionOf)
+    taskID = try c.decodeIfPresent(String.self, forKey: .taskID)
+    sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID)
+    agentID = try c.decodeIfPresent(String.self, forKey: .agentID)
+    verified = try c.decodeIfPresent([String].self, forKey: .verified) ?? []
+    sources = try c.decodeIfPresent([String].self, forKey: .sources) ?? []
+    hasContradiction = try c.decodeIfPresent(Bool.self, forKey: .hasContradiction) ?? false
   }
 }
 
@@ -538,6 +626,12 @@ public struct MemoryGraphNode: Sendable, Codable, Equatable {
   public var updatedAt: String?
   public var supersedesID: String?
   public var snippet: String?
+  public var tier: String?
+  public var okfType: String?
+  public var trustTier: String?
+  public var staleAfter: String?
+  public var expiresAt: String?
+  public var hasContradiction: Bool?
 
   public init(
     id: String,
@@ -558,7 +652,13 @@ public struct MemoryGraphNode: Sendable, Codable, Equatable {
     createdAt: String? = nil,
     updatedAt: String? = nil,
     supersedesID: String? = nil,
-    snippet: String? = nil
+    snippet: String? = nil,
+    tier: String? = nil,
+    okfType: String? = nil,
+    trustTier: String? = nil,
+    staleAfter: String? = nil,
+    expiresAt: String? = nil,
+    hasContradiction: Bool? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -579,10 +679,16 @@ public struct MemoryGraphNode: Sendable, Codable, Equatable {
     self.updatedAt = updatedAt
     self.supersedesID = supersedesID
     self.snippet = snippet
+    self.tier = tier
+    self.okfType = okfType
+    self.trustTier = trustTier
+    self.staleAfter = staleAfter
+    self.expiresAt = expiresAt
+    self.hasContradiction = hasContradiction
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, kind, label, namespace, collection, archived, tags, degree, state, snippet
+    case id, kind, label, namespace, collection, archived, tags, degree, state, snippet, tier
     case displayNamespace = "display_namespace"
     case recordKind = "record_kind"
     case clusterKey = "cluster_key"
@@ -592,6 +698,11 @@ public struct MemoryGraphNode: Sendable, Codable, Equatable {
     case createdAt = "created_at"
     case updatedAt = "updated_at"
     case supersedesID = "supersedes_id"
+    case okfType = "okf_type"
+    case trustTier = "trust_tier"
+    case staleAfter = "stale_after"
+    case expiresAt = "expires_at"
+    case hasContradiction = "has_contradiction"
   }
 }
 
@@ -650,6 +761,24 @@ public protocol MemoryStoreProvider: Sendable {
   func graph(_ req: MemoryGraphRequest) async throws -> MemoryGraph
   func telemetry(collections: [String]?) async throws -> MemoryStoreTelemetry
   func streamCollectionCounts(collections: [String]?) async throws -> [String: Int]
+  func workItems(_ filter: WorkItemQuery) async throws -> WorkItemListResponse
+  func workItemDetail(
+    taskRef: String,
+    collection: String?,
+    project: String?,
+    allowedCollections: [String]?,
+    includeLegacy: Bool,
+    cursor: String?
+  ) async throws -> WorkItemDetailResponse
+  func workItemDAG(
+    focusRef: String?,
+    collection: String?,
+    project: String?,
+    allowedCollections: [String]?,
+    maxDepth: Int,
+    includeMemories: Bool,
+    cursor: String?
+  ) async throws -> WorkItemDAGResponse
 }
 
 public extension MemoryStoreProvider {
@@ -832,6 +961,33 @@ public extension MemoryStoreProvider {
     }
     return counts
   }
+
+  func workItems(_ filter: WorkItemQuery) async throws -> WorkItemListResponse {
+    WorkItemListResponse(items: [], legacyItems: [], legacyCount: 0, collections: filter.collections ?? configuredCollections)
+  }
+
+  func workItemDetail(
+    taskRef: String,
+    collection: String?,
+    project: String?,
+    allowedCollections: [String]?,
+    includeLegacy: Bool,
+    cursor: String?
+  ) async throws -> WorkItemDetailResponse {
+    throw ArisooError.notFound("Work item '\(taskRef)' not found.")
+  }
+
+  func workItemDAG(
+    focusRef: String?,
+    collection: String?,
+    project: String?,
+    allowedCollections: [String]?,
+    maxDepth: Int,
+    includeMemories: Bool,
+    cursor: String?
+  ) async throws -> WorkItemDAGResponse {
+    WorkItemDAGResponse(nodes: [], edges: [], includeMemories: includeMemories)
+  }
 }
 
 /// Deterministic bounded graph builder shared by `FileMemoryStore` and `QdrantMemoryStore`.
@@ -887,7 +1043,13 @@ public enum MemoryGraphBuilder {
         createdAt: entry.createdAt,
         updatedAt: entry.updatedAt,
         supersedesID: entry.supersedesID,
-        snippet: ArtesianTelemetryReader.cleanSnippet(entry.content, maxLength: 180)
+        snippet: ArtesianTelemetryReader.cleanSnippet(entry.content, maxLength: 180),
+        tier: entry.tier,
+        okfType: entry.okfType,
+        trustTier: entry.trustTier,
+        staleAfter: entry.staleAfter,
+        expiresAt: entry.expiresAt,
+        hasContradiction: entry.hasContradiction || entry.relations.contains { $0.predicate.lowercased() == "contradicts" }
       )
     }
 

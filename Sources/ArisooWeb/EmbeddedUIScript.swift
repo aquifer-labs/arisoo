@@ -443,9 +443,19 @@ enum EmbeddedUIScript {
         connAgents: new Map(),
         connRoutines: new Map(),
         memGraphAutoClustered: false,
-        memEdgeTypes: { relation: true, supersedes: true, evidence: true, shared_tag: false, clusters: true },
+        memEdgeTypes: { relation: true, supersedes: true, evidence: true, shared_tag: false, clusters: false },
         memTelemetry: null,
         memTimelineFilter: 'all',
+        memTimelineClock: 'created_at',
+        wiMode: 'list',
+        wiProvider: '',
+        wiStatus: '',
+        wiQuery: '',
+        wiData: null,
+        wiDAG: null,
+        wiSelected: null,
+        wiIncludeMemories: false,
+        wiCursor: null,
         memSse: null,
         memSseStatus: 'idle',
         memSseFingerprint: '',
@@ -3424,23 +3434,27 @@ enum EmbeddedUIScript {
 
       // 5. MEMORY OBSERVATORY (EventSource Live Sync + Retina Canvas2D Force Graph + Flow & Lifecycle + Timeline + List)
       let memTimer;
+      // ARI-11: Unified namespace formatter matching Swift MemoryNamespaceFormatter.display()
       const cleanDisplayNs = (ns, collection) => {
         const raw = String(ns || '').trim();
         if (!raw) return 'general';
-        const parts = raw.split('/').filter(Boolean);
-        const col = String(collection || '').toLowerCase();
-        // Collapse trailing redundant personal/general wrapper under homelab/arisoo
-        if (parts.length >= 3 && parts[parts.length - 1].toLowerCase() === 'general' && parts[parts.length - 2].toLowerCase() === 'personal') {
-          parts.splice(parts.length - 2, 2);
-        } else if (parts.length >= 2 && parts[parts.length - 1].toLowerCase() === 'general' && parts[0].toLowerCase() === 'homelab') {
-          parts.pop();
+        const parts = raw.split('/');
+        if (parts.length >= 4 && parts[0] === 'homelab' && parts[1] === 'shared' && parts[2] === 'personal') {
+          return ['homelab', ...parts.slice(3)].join('/');
         }
-        // Strip leading collection/home/personal wrapper when redundant
-        if (parts.length > 1 && col && parts[0].toLowerCase() === col) parts.shift();
-        if (parts.length > 1 && (parts[0] === 'personal' || parts[0] === 'shared') && (col === 'homelab' || col === 'personal' || col === 'bots')) {
-          parts.shift();
+        if (parts.length >= 4 && parts[0] === 'homelab' && parts[parts.length - 2] === 'personal' && parts[parts.length - 1] === 'general') {
+          return parts.slice(0, -2).join('/');
         }
-        return parts.join('/') || raw;
+        if (parts.length >= 4 && parts[0] === 'bots' && parts[2] === 'personal') {
+          return [parts[0], parts[1], ...parts.slice(3)].join('/');
+        }
+        if (parts.length >= 4 && parts[0] === 'personal' && parts[2] === 'personal') {
+          return [parts[0], parts[1], ...parts.slice(3)].join('/');
+        }
+        if (parts.length >= 5 && parts[0] === 'personal' && parts[2] === 'work') {
+          return raw;
+        }
+        return raw;
       };
       const memNsLabel = (ns, collection, displayNs) => {
         const s = displayNs ? String(displayNs) : cleanDisplayNs(ns, collection);
@@ -4154,6 +4168,12 @@ enum EmbeddedUIScript {
             ns: raw.display_namespace || cleanDisplayNs(raw.namespace, raw.collection),
             state: nState,
             isDream,
+            tier: raw.tier || '',
+            okfType: raw.okf_type || '',
+            trustTier: raw.trust_tier || '',
+            staleAfter: raw.stale_after || '',
+            expiresAt: raw.expires_at || '',
+            hasContradiction: Boolean(raw.has_contradiction),
             accessCount: access,
             snippet: raw.snippet || '',
             clusterKey: cKey,
@@ -4347,8 +4367,8 @@ enum EmbeddedUIScript {
           });
         }
 
-        // 1. Subtle community/cluster backdrops (screen-space coordinates, crisp 1px stroke)
-        if (!state.memGraphFocus && memSim.clusters.size > 1 && mode !== 'type') {
+        // 1. Subtle community/cluster backdrops (OFF by default per ARI-06)
+        if (state.memEdgeTypes.clusters && !state.memGraphFocus && memSim.clusters.size > 1 && mode !== 'type') {
           memSim.clusters.forEach((cl, key) => {
             const members = nodes.filter(n => n.clusterKey === key);
             if (members.length < 2) return;
@@ -4379,13 +4399,25 @@ enum EmbeddedUIScript {
           });
         }
 
-        // 2. Curved directed edges in screen space
+        // 2. Curved directed edges in screen space (8-predicate palette per ARI-06)
+        const PRED_COLOR = {
+          supersedes: T.isDark ? '#38BDF8' : '#0369A1',
+          contradicts: T.isDark ? '#FCA5A5' : '#991B1B',
+          corroborates: T.isDark ? '#86EFAC' : '#166534',
+          extends: T.isDark ? '#93C5FD' : '#1D4ED8',
+          complements: T.isDark ? '#C4B5FD' : '#5B21B6',
+          derived_from: T.isDark ? '#9CB0C0' : '#475569',
+          evidenced_by: T.isDark ? '#2DD4BF' : '#0F766E',
+          part_of: T.isDark ? '#FCD34D' : '#92400E',
+        };
         memSim.edges.forEach(e => {
           const ax = toSX(e.from.x), ay = toSY(e.from.y);
           const bx = toSX(e.to.x), by = toSY(e.to.y);
           const br = nodeSR(e.to);
           const isHot = focusId && (e.from.id === focusId || e.to.id === focusId);
           const isDim = focusId && !isHot;
+          const pred = String(e.label || e.kind || '').toLowerCase();
+          const predColor = PRED_COLOR[pred] || null;
           const isCross = mode === 'insights' && (crossEdgeSet.has(`${e.from.id}|${e.to.id}`) || crossEdgeSet.has(`${e.to.id}|${e.from.id}`) || (e.from.clusterKey !== e.to.clusterKey));
           const dx = bx - ax, dy = by - ay;
           const dist = Math.max(1, Math.hypot(dx, dy));
@@ -4399,8 +4431,9 @@ enum EmbeddedUIScript {
 
           ctx.save();
           ctx.beginPath();
-          if (isCross) ctx.setLineDash([6, 4]);
-          else if (e.kind === 'supersedes') ctx.setLineDash([5, 4]);
+          if (isCross || pred === 'contradicts') ctx.setLineDash([6, 4]);
+          else if (e.kind === 'supersedes' || pred === 'derived_from') ctx.setLineDash([5, 4]);
+          else if (pred === 'evidenced_by') ctx.setLineDash([2, 3]);
           else if (e.kind === 'shared_tag') ctx.setLineDash([2, 4]);
           ctx.moveTo(ax, ay);
           ctx.quadraticCurveTo(mx, my, ex, ey);
@@ -4409,13 +4442,13 @@ enum EmbeddedUIScript {
             ctx.lineWidth = isHot ? 2.4 : 1.7;
             ctx.globalAlpha = isDim ? 0.14 : 0.88;
           } else if (isHot) {
-            ctx.strokeStyle = e.kind === 'supersedes' ? T.warn : (e.kind === 'evidence' ? T.ok : T.accent);
-            ctx.lineWidth = 2;
+            ctx.strokeStyle = predColor || (e.kind === 'supersedes' ? T.warn : (e.kind === 'evidence' ? T.ok : T.accent));
+            ctx.lineWidth = pred === 'contradicts' ? 2.4 : 2;
             ctx.globalAlpha = 0.95;
           } else {
-            ctx.strokeStyle = e.kind === 'supersedes' ? T.warn : (e.kind === 'evidence' ? T.ok : T.edge);
-            ctx.lineWidth = e.kind === 'shared_tag' ? 0.9 : 1.2;
-            ctx.globalAlpha = isDim ? 0.10 : (mode === 'insights' ? 0.28 : (e.kind === 'shared_tag' ? 0.36 : 0.56));
+            ctx.strokeStyle = predColor || (e.kind === 'supersedes' ? T.warn : (e.kind === 'evidence' ? T.ok : T.edge));
+            ctx.lineWidth = e.kind === 'shared_tag' ? 0.9 : (pred === 'contradicts' ? 1.8 : 1.25);
+            ctx.globalAlpha = isDim ? 0.10 : (mode === 'insights' ? 0.28 : (e.kind === 'shared_tag' ? 0.36 : 0.62));
           }
           ctx.stroke();
           ctx.setLineDash([]);
@@ -4430,6 +4463,17 @@ enum EmbeddedUIScript {
             ctx.closePath();
             ctx.fillStyle = ctx.strokeStyle;
             ctx.fill();
+            // Inline directional edge label on hover/select
+            if (isHot && e.label && dist > 56) {
+              ctx.font = `600 10px ${GRAPH_FONT_STACK}`;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillStyle = T.surface;
+              const tw = ctx.measureText(e.label).width + 6;
+              ctx.fillRect(mx - tw / 2, my - 7, tw, 14);
+              ctx.fillStyle = predColor || T.ink;
+              ctx.fillText(e.label, mx, my);
+            }
           }
           ctx.restore();
         });
@@ -4483,9 +4527,76 @@ enum EmbeddedUIScript {
             ctx.lineWidth = isSel || isHover ? 2 : 1.4;
             ctx.stroke();
           } else {
-            ctx.beginPath();
-            ctx.arc(0, 0, sr, 0, Math.PI * 2);
-            if (mode === 'insights' && isGap) {
+            // ARI-06: Tier shapes (T0 dashed circle, T1 hollow ring + TTL arc, T2 solid + decay ring, T3 hexagonal shield + trust ring, T4 ghost dot 0.75)
+            const tierLow = String(n.tier || '').toLowerCase();
+            const isT4 = n.state === 'archived' || n.state === 'retracted' || tierLow === 't4' || tierLow.includes('archive');
+            const isT3 = tierLow === 't3' || tierLow === 'l3-project' || String(n.okfType || '').length > 0;
+            const isT0 = tierLow === 't0' || tierLow === 'working';
+            const isT1 = tierLow === 't1' || tierLow === 'l1-atom' || tierLow === 'short_term';
+
+            if (isT4) {
+              ctx.globalAlpha = isDim ? 0.12 : 0.75;
+              ctx.beginPath();
+              ctx.arc(0, 0, Math.max(4, sr * 0.85), 0, Math.PI * 2);
+              ctx.fillStyle = T.isDark ? '#94A3B8' : '#475569';
+              ctx.fill();
+              if (n.state === 'retracted') {
+                ctx.strokeStyle = T.err;
+                ctx.lineWidth = 1.6;
+                ctx.beginPath();
+                ctx.moveTo(-sr * 0.6, sr * 0.6); ctx.lineTo(sr * 0.6, -sr * 0.6);
+                ctx.stroke();
+              }
+            } else if (isT3) {
+              // Hexagonal shield + outer trust ring (exempt from decay)
+              const drawHex = r => {
+                ctx.beginPath();
+                for (let k = 0; k < 6; k++) {
+                  const a = (Math.PI / 3) * k - Math.PI / 6;
+                  const px = Math.cos(a) * r, py = Math.sin(a) * r;
+                  if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+                }
+                ctx.closePath();
+              };
+              drawHex(sr + 3);
+              ctx.strokeStyle = String(n.trustTier || '').toLowerCase().includes('human')
+                ? (T.isDark ? '#86EFAC' : '#166534')
+                : (T.isDark ? '#93C5FD' : '#1D4ED8');
+              ctx.lineWidth = 1.8;
+              ctx.stroke();
+              drawHex(sr);
+              ctx.fillStyle = T.isDark ? '#172554' : '#DBEAFE';
+              ctx.fill();
+              ctx.strokeStyle = T.isDark ? '#93C5FD' : '#1D4ED8';
+              ctx.lineWidth = 1.5;
+              ctx.stroke();
+            } else if (isT0) {
+              ctx.beginPath();
+              ctx.arc(0, 0, sr, 0, Math.PI * 2);
+              ctx.fillStyle = T.isDark ? '#1E293B' : '#EEF2F6';
+              ctx.fill();
+              ctx.setLineDash([3, 2.5]);
+              ctx.strokeStyle = T.isDark ? '#CBD5E1' : '#334155';
+              ctx.lineWidth = 1.6;
+              ctx.stroke();
+              ctx.setLineDash([]);
+            } else if (isT1) {
+              // Hollow ring + TTL countdown arc
+              ctx.beginPath();
+              ctx.arc(0, 0, sr, 0, Math.PI * 2);
+              ctx.fillStyle = T.surface;
+              ctx.fill();
+              ctx.strokeStyle = T.isDark ? '#7DD3FC' : '#0369A1';
+              ctx.lineWidth = 2;
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.arc(0, 0, sr + 2.5, -Math.PI / 2, Math.PI * 0.85);
+              ctx.strokeStyle = T.isDark ? '#38BDF8' : '#0284C7';
+              ctx.lineWidth = 1.4;
+              ctx.stroke();
+            } else if (mode === 'insights' && isGap) {
+              ctx.beginPath();
+              ctx.arc(0, 0, sr, 0, Math.PI * 2);
               ctx.fillStyle = T.surface;
               ctx.fill();
               ctx.setLineDash([3, 2.5]);
@@ -4493,40 +4604,22 @@ enum EmbeddedUIScript {
               ctx.lineWidth = 1.8;
               ctx.stroke();
               ctx.setLineDash([]);
-            } else if (n.isDream) {
-              ctx.fillStyle = T.surface;
-              ctx.fill();
-              ctx.strokeStyle = T.run;
-              ctx.lineWidth = 2;
-              ctx.stroke();
-              ctx.beginPath();
-              ctx.arc(0, 0, Math.max(2.5, sr * 0.42), 0, Math.PI * 2);
-              ctx.fillStyle = T.run;
-              ctx.fill();
-            } else if (n.state === 'archived') {
-              ctx.fillStyle = T.surface;
-              ctx.fill();
-              ctx.setLineDash([3, 2.5]);
-              ctx.strokeStyle = T.ink3;
-              ctx.lineWidth = 1.5;
-              ctx.stroke();
-              ctx.setLineDash([]);
-            } else if (n.state === 'retracted') {
-              ctx.fillStyle = T.surface;
-              ctx.fill();
-              ctx.strokeStyle = T.err;
-              ctx.lineWidth = 1.7;
-              ctx.stroke();
-              ctx.beginPath();
-              ctx.moveTo(-sr * 0.6, sr * 0.6);
-              ctx.lineTo(sr * 0.6, -sr * 0.6);
-              ctx.stroke();
             } else {
-              ctx.fillStyle = isSel ? T.accentFill : fill;
+              // T2 solid filled circle + bounded decay ring
+              ctx.beginPath();
+              ctx.arc(0, 0, sr, 0, Math.PI * 2);
+              ctx.fillStyle = isSel ? T.accentFill : (n.isDream ? (T.isDark ? '#2DD4BF' : '#0F766E') : fill);
               ctx.fill();
               ctx.strokeStyle = T.surface;
               ctx.lineWidth = 1.4;
               ctx.stroke();
+              if (n.accessCount > 0 || tierLow === 't2' || tierLow === 'l2-scenario') {
+                ctx.beginPath();
+                ctx.arc(0, 0, sr + 2.4, -Math.PI / 2, Math.PI * 1.15);
+                ctx.strokeStyle = T.isDark ? '#5EEAD4' : '#0F766E';
+                ctx.lineWidth = 1.3;
+                ctx.stroke();
+              }
             }
           }
           ctx.restore();
@@ -4969,20 +5062,55 @@ enum EmbeddedUIScript {
         const stateFacets = normalizeFacetArray(t.facets?.state || t.states);
         const byState = new Map(stateFacets.map(x => [String(x.value).toLowerCase(), x.count]));
         const activeCount = t.summary?.active ?? byState.get('active') ?? 0;
-        const dreamCount = t.summary?.dream_sampled ?? t.summary?.dream ?? t.dream_count ?? t.dreamCount ?? 0;
+        const dreamCount = t.summary?.dream_sampled ?? t.summary?.dream ?? 0;
         const archivedCount = t.summary?.archived ?? byState.get('archived') ?? 0;
         const retractedCount = t.summary?.retracted ?? byState.get('retracted') ?? 0;
+        const tiersSampled = t.summary?.tiers_sampled || {};
         const totalStage = Math.max(1, activeCount + dreamCount + archivedCount + retractedCount);
 
+        // ARI-07: 5-Tier Lifecycle Funnel (T0 -> T4) + sampled tiers breakdown
         const flowCard = el('div', null, 'obs-card');
         const flowHead = el('div', null, 'pd-strip-head');
-        flowHead.append(el('h3', 'Memory Lifecycle Flow'));
-        if (t.summary?.sample_size) flowHead.append(el('span', `Dream count from ${fmtNum(t.summary.sample_size)}-point sample`, 'muted num'));
+        flowHead.append(el('h3', '5-Tier Lifecycle Funnel (T0 → T4)'));
+        if (t.summary?.sample_size) flowHead.append(el('span', `Sampled ${fmtNum(t.summary.sample_size)} points`, 'muted num'));
         flowCard.append(flowHead);
+        const tierGrid = el('div', null, 'obs-tier-grid');
+        const t0c = Number(tiersSampled['t0'] || tiersSampled['working'] || 0);
+        const t1c = Number(tiersSampled['l1-atom'] || tiersSampled['t1'] || tiersSampled['short_term'] || 0);
+        const t2c = Number(tiersSampled['l2-scenario'] || tiersSampled['t2'] || tiersSampled['long_term'] || 0);
+        const t3c = Number(tiersSampled['l3-project'] || tiersSampled['t3'] || tiersSampled['okf'] || 0);
+        const t4c = archivedCount + retractedCount;
+        [['T0 Working', t0c, 't0'], ['T1 Short-Term', t1c, 't1'], ['T2 Long-Term', t2c, 't2'], ['T3 OKF Canonical', t3c, 't3'], ['T4 Cold Archive', t4c, 't4']].forEach(([lbl, val, cls]) => {
+          const st = el('div', null, 'obs-stage');
+          st.append(el('span', lbl, 'obs-tier-pill ' + cls), el('span', fmtNum(val), 'obs-stage-v num'));
+          tierGrid.append(st);
+        });
+        flowCard.append(tierGrid);
+
+        // Watchlists computed from loaded memory entries
+        const nowMs = Date.now();
+        const sevenDaysMs = 7 * 86400000;
+        const expiring = state.memItems.filter(m => m.expires_at && (new Date(m.expires_at).getTime() - nowMs) < sevenDaysMs && new Date(m.expires_at).getTime() > 0).length;
+        const staleOKF = state.memItems.filter(m => m.stale_after && new Date(m.stale_after).getTime() <= nowMs).length;
+        const contradictions = state.memItems.filter(m => m.has_contradiction || (m.relations || []).some(r => String(r.predicate || '').toLowerCase() === 'contradicts')).length;
+        const lowDecay = state.memItems.filter(m => !m.archived && (m.access_count ?? 0) === 0).length;
+        const watchRow = el('div', null, 'obs-watchlist-row');
+        [
+          ['Expiring <7d', expiring, 'stale'],
+          ['Stale OKF', staleOKF, 'unverified'],
+          ['Contradictions (7d SLA)', contradictions, 'contradicts'],
+          ['Low-Decay (0 accesses)', lowDecay, 'machine'],
+        ].forEach(([lbl, cnt, cls]) => {
+          const c = el('div', null, 'pd-kpi');
+          c.append(el('span', lbl, 'obs-status-chip ' + cls), el('span', fmtNum(cnt), 'pd-kpi-v num'));
+          watchRow.append(c);
+        });
+        flowCard.append(watchRow);
+
         const flowGrid = el('div', null, 'obs-stage-flow');
         [
           ['Active', activeCount, 'active'],
-          ['Dream / Consolidated', dreamCount, 'dream'],
+          ['Dream Sampled', dreamCount, 'dream'],
           ['Archived', archivedCount, 'archived'],
           ['Retracted', retractedCount, 'retracted'],
         ].forEach(([lbl, val, cls]) => {
@@ -4996,12 +5124,83 @@ enum EmbeddedUIScript {
         });
         flowCard.append(flowGrid);
 
-        // Artesian Token Savings Card
+        // ARI-05: telemetry_v2 Cross-Harness Dashboard Card
+        const tv2 = t.telemetry_v2 || null;
+        const tv2Card = el('div', null, 'obs-card');
+        const tv2Head = el('div', null, 'pd-strip-head');
+        tv2Head.append(el('h3', 'Cross-Harness Trigger Telemetry (telemetry_v2)'));
+        if (t.stats_dir) tv2Head.append(el('span', t.stats_dir, 'muted mono'));
+        tv2Card.append(tv2Head);
+        if (!tv2 || tv2.available === false) {
+          tv2Card.append(el('div', 'No telemetry_v2.json found in stats directory.', 'muted'));
+        } else {
+          const r2uDisplay = tv2.recall_to_use_ratio == null
+            ? 'N/A'
+            : (Number(tv2.recall_to_use_ratio) * 100).toFixed(1) + '%';
+          const kpis2 = el('div', null, 'pd-kpis');
+          const mk2 = (k, v, s) => {
+            const c = el('div', null, 'pd-kpi');
+            c.append(el('span', k, 'pd-kpi-k'), el('span', v, 'pd-kpi-v num'), el('span', s, 'pd-kpi-s'));
+            return c;
+          };
+          kpis2.append(
+            mk2('Recall-to-Use', r2uDisplay, `${fmtCompact(tv2.mark_used_calls || 0)} used / ${fmtCompact(tv2.read_calls_with_hits || 0)} hits`),
+            mk2('Candidate Backlog', tv2.candidate_queue_backlog == null ? 'N/A' : fmtNum(tv2.candidate_queue_backlog), 'Queued candidates'),
+            mk2('Writes / Skips', `${fmtCompact(tv2.write_calls || 0)} / ${fmtCompact(tv2.skip_calls || 0)}`, `${fmtCompact(tv2.reject_calls || 0)} rejected`),
+            mk2('Corpus Baseline', fmtCompact(tv2.tokens_corpus_baseline || 0), 'Tokens baseline')
+          );
+          tv2Card.append(kpis2);
+          const harnesses = tv2.by_harness && typeof tv2.by_harness === 'object' ? Object.entries(tv2.by_harness) : [];
+          if (harnesses.length) {
+            const sc = el('div', null, 'table-scroll hug');
+            const tbl = el('table', null, 'dt');
+            const hr = tbl.createTHead().insertRow();
+            ['Harness', 'Triggered', 'Rate', 'Reads', 'Writes', 'Mark Used', 'Capability'].forEach(h => hr.append(el('th', h)));
+            const tb = tbl.createTBody();
+            harnesses.sort((a, b) => a[0].localeCompare(b[0])).forEach(([name, h]) => {
+              const tr = tb.insertRow();
+              const rateStr = h.trigger_rate == null ? 'N/A' : (Number(h.trigger_rate) * 100).toFixed(1) + '%';
+              tr.append(
+                el('td', name, 'mono'),
+                el('td', `${h.sessions_triggered ?? 0} / ${h.sessions_total ?? 0}`, 'num'),
+                el('td', rateStr, 'num'),
+                el('td', fmtCompact(h.read_calls ?? 0), 'num'),
+                el('td', fmtCompact(h.write_calls ?? 0), 'num'),
+                el('td', fmtCompact(h.mark_used_calls ?? 0), 'num'),
+                el('td', h.capability_status || '-', 'muted')
+              );
+            });
+            sc.append(tbl);
+            tv2Card.append(sc);
+          }
+          const hooks = tv2.hook_latencies && typeof tv2.hook_latencies === 'object' ? Object.entries(tv2.hook_latencies) : [];
+          if (hooks.length) {
+            const hLbl = el('div', 'Hook Latencies (p50 / p95 ms)', 'mem-facet-lbl');
+            const sc = el('div', null, 'table-scroll hug');
+            const tbl = el('table', null, 'dt');
+            const hr = tbl.createTHead().insertRow();
+            ['Hook', 'p50 (ms)', 'p95 (ms)', 'Count'].forEach(h => hr.append(el('th', h)));
+            const tb = tbl.createTBody();
+            hooks.sort((a, b) => a[0].localeCompare(b[0])).forEach(([hook, l]) => {
+              const tr = tb.insertRow();
+              tr.append(
+                el('td', hook, 'mono'),
+                el('td', l.p50_ms == null ? 'N/A' : Number(l.p50_ms).toFixed(1), 'num'),
+                el('td', l.p95_ms == null ? 'N/A' : Number(l.p95_ms).toFixed(1), 'num'),
+                el('td', fmtCompact(l.count ?? 0), 'num muted')
+              );
+            });
+            sc.append(tbl);
+            tv2Card.append(hLbl, sc);
+          }
+        }
+
+        // Artesian Token Savings Card (incl. by_op, by_session, judge_cost_total, by_judge)
         const art = t.token_savings || t.artesian || t.tokenSavings || null;
         const artCard = el('div', null, 'obs-card');
         artCard.append(el('h3', 'Artesian Token Savings'));
         if (!art || art.available === false) {
-          artCard.append(el('div', 'No ~/.artesian/token_savings.json telemetry found.', 'muted'));
+          artCard.append(el('div', 'No token_savings.json telemetry found.', 'muted'));
         } else {
           const kpis = el('div', null, 'pd-kpis');
           const mk = (k, v, s) => {
@@ -5016,11 +5215,12 @@ enum EmbeddedUIScript {
           const pct = art.savings_ratio != null
             ? (Number(art.savings_ratio) * 100).toFixed(1) + '%'
             : (baseline > 0 ? ((saved / baseline) * 100).toFixed(1) + '%' : '-');
+          const judgeCostStr = art.judge_cost_total == null ? 'N/A' : '$' + Number(art.judge_cost_total).toFixed(4);
           kpis.append(
             mk('Calls', fmtCompact(calls), art.last_ts ? 'Last ' + relTime(art.last_ts) : 'All recorded ops'),
             mk('Tokens Saved', fmtCompact(saved), `${pct} reduction`),
             mk('Returned Tokens', fmtCompact(returned), 'Compact payloads'),
-            mk('Baseline Tokens', fmtCompact(baseline), 'Uncompressed estimate')
+            mk('Judge Cost Total', judgeCostStr, `${Object.keys(art.by_judge || {}).length} judge(s)`)
           );
           artCard.append(kpis);
           const byOp = art.by_op && typeof art.by_op === 'object' ? Object.entries(art.by_op) : [];
@@ -5043,15 +5243,55 @@ enum EmbeddedUIScript {
             sc.append(tbl);
             artCard.append(sc);
           }
+          const bySession = art.by_session && typeof art.by_session === 'object' ? Object.entries(art.by_session) : [];
+          if (bySession.length) {
+            artCard.append(el('div', 'By Session', 'mem-facet-lbl'));
+            const sc = el('div', null, 'table-scroll hug');
+            const tbl = el('table', null, 'dt');
+            const hr = tbl.createTHead().insertRow();
+            ['Session', 'Calls', 'Saved', 'Returned'].forEach(h => hr.append(el('th', h)));
+            const tb = tbl.createTBody();
+            bySession.slice(0, 12).forEach(([sid, v]) => {
+              const tr = tb.insertRow();
+              tr.append(
+                el('td', String(sid).slice(0, 18), 'mono'),
+                el('td', fmtCompact(v.calls ?? 0), 'num'),
+                el('td', fmtCompact(v.saved_total ?? 0), 'num'),
+                el('td', fmtCompact(v.returned_total ?? 0), 'num muted')
+              );
+            });
+            sc.append(tbl);
+            artCard.append(sc);
+          }
+          const byJudge = art.by_judge && typeof art.by_judge === 'object' ? Object.entries(art.by_judge) : [];
+          if (byJudge.length) {
+            artCard.append(el('div', 'By Judge', 'mem-facet-lbl'));
+            const sc = el('div', null, 'table-scroll hug');
+            const tbl = el('table', null, 'dt');
+            const hr = tbl.createTHead().insertRow();
+            ['Judge', 'Calls', 'Cost', 'Tokens'].forEach(h => hr.append(el('th', h)));
+            const tb = tbl.createTBody();
+            byJudge.slice(0, 10).forEach(([jName, jv]) => {
+              const tr = tb.insertRow();
+              tr.append(
+                el('td', jName, 'mono'),
+                el('td', fmtCompact(jv.calls ?? 0), 'num'),
+                el('td', '$' + Number(jv.cost_total ?? 0).toFixed(4), 'num'),
+                el('td', fmtCompact(jv.tokens_total ?? 0), 'num muted')
+              );
+            });
+            sc.append(tbl);
+            artCard.append(sc);
+          }
         }
 
-        // Breakdown Grid
+        // Breakdown Grid (includes tiers_sampled explicitly!)
         const grid = el('div', null, 'obs-grid');
         grid.append(
+          renderObsBars('Sampled Tiers', normalizeFacetArray(tiersSampled)),
           renderObsBars('Collections', normalizeFacetArray(t.collection_counts || t.collections)),
           renderObsBars('Entity Kinds', normalizeFacetArray(t.facets?.entity_kind || t.entity_kinds)),
-          renderObsBars('Record Kinds', normalizeFacetArray(t.facets?.record_kind || t.record_kinds)),
-          renderObsBars('Scopes', normalizeFacetArray(t.facets?.scope || t.scopes))
+          renderObsBars('Record Kinds', normalizeFacetArray(t.facets?.record_kind || t.record_kinds))
         );
 
         // Recent sanitized lifecycle / eviction events
@@ -5062,7 +5302,7 @@ enum EmbeddedUIScript {
         if (le.redacted) evHead.append(el('span', 'Redacted (locked session)', 'pd-chip'));
         else if (le.total != null) evHead.append(el('span', `${fmtNum(le.total)} total`, 'muted num'));
         evCard.append(evHead);
-        const events = le.recent || t.events || t.recent_events || t.evictions || [];
+        const events = le.recent || [];
         if (!events.length) {
           evCard.append(el('div', 'No recent eviction or lifecycle events.', 'muted'));
         } else {
@@ -5076,8 +5316,8 @@ enum EmbeddedUIScript {
             const target = ev.record_id || ev.node_id ? String(ev.record_id || ev.node_id).slice(0, 12) : (ev.redacted ? '(redacted)' : '-');
             const strength = ev.retrieval_strength != null ? Number(ev.retrieval_strength).toFixed(2) : '-';
             tr.append(
-              el('td', ev.ts || ev.timestamp ? relTime(ev.ts || ev.timestamp) : '-', 'muted num'),
-              el('td', ev.action || ev.event || '-', 'mono'),
+              el('td', ev.ts ? relTime(ev.ts) : '-', 'muted num'),
+              el('td', ev.action || '-', 'mono'),
               el('td', ev.reason || '-', 'muted'),
               el('td', target, 'mono muted'),
               el('td', strength, 'num dim')
@@ -5087,10 +5327,469 @@ enum EmbeddedUIScript {
           evCard.append(sc);
         }
 
-        host.replaceChildren(flowCard, artCard, grid, evCard);
+        host.replaceChildren(flowCard, tv2Card, artCard, grid, evCard);
       }
 
-      // Memory Timeline View (Chronological grouped feed)
+      // ARI-08 View 3: Dreaming & Consolidation Queue (read-only diffs + CLI copy actions)
+      function renderMemoryDreams() {
+        const host = byId('mem-dreams-wrap');
+        if (!host) return;
+        const t = state.memTelemetry;
+        if (!t) {
+          emptyBox(host, 'Dream queue unavailable', 'Waiting for /api/memory/telemetry.');
+          return;
+        }
+        const parts = [];
+        const upCard = el('div', null, 'obs-card');
+        upCard.append(el('h3', 'Upkeep State Snapshots (upkeep-state*.json)'));
+        const ups = t.upkeep_states || [];
+        if (!ups.length) {
+          upCard.append(el('div', 'No upkeep-state*.json files found.', 'muted'));
+        } else {
+          const sc = el('div', null, 'table-scroll hug');
+          const tbl = el('table', null, 'dt');
+          const hr = tbl.createTHead().insertRow();
+          ['File', 'Status', 'Last Run', 'Scanned', 'Candidates', 'Archived', 'Errors'].forEach(h => hr.append(el('th', h)));
+          const tb = tbl.createTBody();
+          ups.forEach(u => {
+            const tr = tb.insertRow();
+            tr.append(
+              el('td', u.file, 'mono'),
+              el('td', u.status || '-'),
+              el('td', u.last_run ? relTime(u.last_run) : '-', 'muted num'),
+              el('td', fmtNum(u.scanned || 0), 'num'),
+              el('td', fmtNum(u.candidates || 0), 'num'),
+              el('td', fmtNum(u.archived || 0), 'num'),
+              el('td', fmtNum(u.errors || 0), 'num')
+            );
+          });
+          sc.append(tbl);
+          upCard.append(sc);
+        }
+        parts.push(upCard);
+
+        const qCard = el('div', null, 'obs-card');
+        const qHead = el('div', null, 'pd-strip-head');
+        qHead.append(el('h3', 'Qualify Queue (qualify.jsonl)'));
+        const q = t.qualify || {};
+        if (q.redacted) qHead.append(el('span', 'Redacted (locked)', 'pd-chip'));
+        else qHead.append(el('span', `${fmtNum(q.total || 0)} entries · Read-only`, 'muted num'));
+        qCard.append(qHead);
+        const qRecent = q.recent || [];
+        if (!qRecent.length) {
+          qCard.append(el('div', 'No qualify.jsonl entries found.', 'muted'));
+        } else {
+          qRecent.slice(0, 20).forEach(item => {
+            const box = el('div', null, 'obs-stage');
+            const top = el('div', null, 'pd-strip-head');
+            top.append(
+              el('span', `${item.decision || 'pending'}${item.score != null ? ` · score ${Number(item.score).toFixed(2)}` : ''}`, 'obs-status-chip ' + (item.decision === 'accept' || item.decision === 'promote' ? 'human' : (item.decision === 'reject' ? 'contradicts' : 'unverified'))),
+              el('span', item.ts ? relTime(item.ts) : '', 'muted num')
+            );
+            box.append(top, el('div', item.reason || '-', 'muted'));
+            if (item.candidate_snippet || item.baseline_snippet) {
+              const dg = el('div', null, 'obs-diff-grid');
+              const left = el('div', null, 'obs-diff-pane'); left.append(el('strong', 'Baseline: '), el('span', item.baseline_snippet || '(none)'));
+              const right = el('div', null, 'obs-diff-pane'); right.append(el('strong', 'Candidate: '), el('span', item.candidate_snippet || '(none)'));
+              dg.append(left, right);
+              box.append(dg);
+            }
+            const acts = el('div', null, 'insp-foot');
+            const nid = item.node_id || '<node_id>';
+            const mkCopy = (label, cmd) => {
+              const b = el('button', label, 'btn capsule sm'); b.type = 'button';
+              b.title = 'Arisoo is strictly read-only against Qdrant. Copies Artesian CLI command.';
+              b.addEventListener('click', () => copyText(cmd, `Copied: ${label}`));
+              return b;
+            };
+            acts.append(
+              mkCopy('Copy Approve CLI', `artesian memory approve ${nid}`),
+              mkCopy('Copy Pin Immutable', `artesian memory pin ${nid} --immutable`),
+              mkCopy('Copy Defer CLI', `artesian memory defer ${nid} --exclude-from-dream`)
+            );
+            box.append(acts);
+            qCard.append(box);
+          });
+        }
+        parts.push(qCard);
+
+        const dCard = el('div', null, 'obs-card');
+        dCard.append(el('h3', 'Dream Bundles (DREAMS.md)'));
+        const dr = t.dreams || {};
+        if (!dr.available || !(dr.entries || []).length) {
+          dCard.append(el('div', 'No DREAMS.md proposals found.', 'muted'));
+        } else {
+          dr.entries.forEach(entry => {
+            const box = el('div', null, 'obs-stage');
+            const head = el('div', null, 'pd-strip-head');
+            head.append(el('strong', entry.heading));
+            if (entry.proposal_kind) head.append(el('span', entry.proposal_kind, 'obs-status-chip machine'));
+            box.append(head);
+            if (entry.summary) box.append(el('div', entry.summary, 'muted'));
+            dCard.append(box);
+          });
+        }
+        parts.push(dCard);
+        host.replaceChildren(...parts);
+      }
+
+      // ARI-10 View 5: OKF v0.3 Conformance & 4-Graph Bridge
+      function renderMemoryOKF() {
+        const host = byId('mem-okf-wrap');
+        if (!host) return;
+        const items = state.memItems || [];
+        let human = 0, machine = 0, unverified = 0, missingEv = 0, stale = 0;
+        const nowMs = Date.now();
+        items.forEach(m => {
+          const tt = String(m.trust_tier || '').toLowerCase();
+          const hasHuman = tt.includes('human') || (m.verified || []).some(v => String(v).startsWith('human:'));
+          if (hasHuman) human++;
+          else if (tt.includes('machine') || (m.verified || []).length) machine++;
+          else unverified++;
+          if (String(m.record_kind || '').toLowerCase() === 'record' && !m.evidence_ref && !(m.sources || []).length) {
+            missingEv++;
+          }
+          if (m.stale_after && new Date(m.stale_after).getTime() <= nowMs) stale++;
+        });
+
+        const confCard = el('div', null, 'obs-card');
+        const head = el('div', null, 'pd-strip-head');
+        head.append(el('h3', 'OKF v0.3 Conformance'), el('span', 'Pinned OKF v0.3 · lockfile checked', 'obs-status-chip machine'));
+        confCard.append(head);
+        const kpis = el('div', null, 'obs-watchlist-row');
+        [
+          ['Human Reviewed', human, 'human'],
+          ['Machine Confirmed', machine, 'machine'],
+          ['Unverified', unverified, 'unverified'],
+          ['Missing evidence_ref', missingEv, missingEv > 0 ? 'contradicts' : 'human'],
+        ].forEach(([lbl, val, cls]) => {
+          const c = el('div', null, 'pd-kpi');
+          c.append(el('span', lbl, 'obs-status-chip ' + cls), el('span', fmtNum(val), 'pd-kpi-v num'));
+          kpis.append(c);
+        });
+        confCard.append(kpis);
+        if (stale > 0) confCard.append(el('div', `${stale} record(s) past stale_after review date.`, 'obs-status-chip stale'));
+
+        const bridgeCard = el('div', null, 'obs-card');
+        bridgeCard.append(el('h3', '4-Graph Bridge'));
+        const bg = el('div', null, 'obs-bridge-grid');
+        const mkBridge = (title, desc, btnLabel, onClick) => {
+          const c = el('div', null, 'obs-stage');
+          c.append(el('strong', title), el('div', desc, 'muted'));
+          const b = el('button', btnLabel, 'btn capsule sm'); b.type = 'button';
+          b.addEventListener('click', onClick);
+          c.append(b);
+          return c;
+        };
+        bg.append(
+          mkBridge('Memory Graph', 'Clean epistemic T0–T4 graph with 8 curated predicates.', 'Open Graph', () => { state.memView = 'graph'; state.memGraphSource = 'memory'; renderMemory(); }),
+          mkBridge('WikiVault', 'Karpathy LLM Wiki & 3-pane markdown reader.', 'Open Wiki', () => { state.memView = 'wiki'; renderMemory(); }),
+          mkBridge('SQL Lineage', 'DuckLake table/model dependency DAG.', 'Open Lineage', () => { switchSpace('assets'); }),
+          mkBridge('Graphify', state.graphifySummary?.available ? `${fmtNum(state.graphifySummary.nodes || 0)} nodes available.` : 'Read-only Graphify bridge.', 'Open Wiki Graph', () => { state.memView = 'graph'; state.memGraphSource = 'wiki'; renderMemory(); })
+        );
+        bridgeCard.append(bg);
+        host.replaceChildren(confCard, bridgeCard);
+      }
+
+      // TASK-05: Read-Only Work-Item Explorer & Task-to-Memory Traceability UI
+      function isSafeExternalURLClient(raw) {
+        if (!raw) return false;
+        try {
+          const u = new URL(String(raw));
+          if (u.username || u.password) return false;
+          if (/[\r\n\t\\]/.test(raw) || /%2e%2e/i.test(raw)) return false;
+          if (u.protocol === 'https:') return true;
+          if (u.protocol === 'obsidian:' && u.hostname.toLowerCase() === 'open') {
+            for (const k of u.searchParams.keys()) {
+              if (!['vault', 'file', 'heading'].includes(k.toLowerCase())) return false;
+            }
+            return true;
+          }
+          return false;
+        } catch (_) { return false; }
+      }
+
+      function renderValidatedLink(url, validFlag, fallbackText) {
+        if (validFlag && url && isSafeExternalURLClient(url)) {
+          const a = document.createElement('a');
+          a.href = url;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.className = 'wi-ext-link';
+          a.textContent = url;
+          return a;
+        }
+        return el('span', fallbackText || url || 'No external link', 'wi-ext-inert');
+      }
+
+      async function loadWorkItems(appendCursor) {
+        const qs = new URLSearchParams({ limit: '100' });
+        if (state.memCol) qs.set('collection', state.memCol);
+        if (state.memNs) qs.set('project', state.memNs);
+        if (state.wiProvider) qs.set('provider', state.wiProvider);
+        if (state.wiStatus) qs.set('status', state.wiStatus);
+        if (state.wiQuery) qs.set('q', state.wiQuery);
+        if (appendCursor) qs.set('cursor', appendCursor);
+        const data = await api('memory/work-items?' + qs);
+        if (appendCursor && state.wiData) {
+          state.wiData = {
+            ...data,
+            items: [...(state.wiData.items || []), ...(data.items || [])],
+            legacy_items: [...(state.wiData.legacy_items || []), ...(data.legacy_items || [])],
+          };
+        } else {
+          state.wiData = data;
+        }
+      }
+
+      async function loadWorkItemDAG(focusRef) {
+        const qs = new URLSearchParams({
+          max_depth: '4',
+          include_memories: state.wiIncludeMemories ? '1' : '0',
+        });
+        if (state.memCol) qs.set('collection', state.memCol);
+        if (state.memNs) qs.set('project', state.memNs);
+        if (focusRef) qs.set('focus_ref', focusRef);
+        state.wiDAG = await api('memory/work-items/dag?' + qs);
+      }
+
+      async function loadWorkItemDetail(key) {
+        const qs = new URLSearchParams({
+          task_ref: key.canonical_task_ref,
+          collection: key.collection,
+          project: key.resolved_scope,
+        });
+        state.wiSelected = await api('memory/work-items/detail?' + qs);
+        renderWorkItems();
+      }
+
+      function renderWorkItems() {
+        const host = byId('mem-work-items-wrap');
+        if (!host) return;
+        const toolbar = el('div', null, 'wi-toolbar');
+        const seg = el('div', null, 'capsule-group glass seg');
+        [['list', 'List'], ['board', 'Board'], ['dag', 'Dependency DAG'], ['timeline', 'Traceability']].forEach(([m, lbl]) => {
+          const b = el('button', lbl, 'cap-btn' + (state.wiMode === m ? ' active' : ''));
+          b.type = 'button';
+          b.addEventListener('click', async () => {
+            state.wiMode = m;
+            if (m === 'dag') await loadWorkItemDAG(state.wiSelected?.key?.canonical_task_ref);
+            renderWorkItems();
+          });
+          seg.append(b);
+        });
+        const qIn = el('input', null, 'input');
+        qIn.type = 'search';
+        qIn.placeholder = 'Filter task_ref or title…';
+        qIn.value = state.wiQuery;
+        qIn.style.maxWidth = '220px';
+        qIn.addEventListener('change', async () => { state.wiQuery = qIn.value.trim(); await loadWorkItems(); renderWorkItems(); });
+        toolbar.append(seg, qIn);
+
+        const parts = [toolbar];
+        const data = state.wiData;
+        if (!data) {
+          emptyBox(host, 'Loading work items…', 'Scanning scoped work_item records.');
+          return;
+        }
+        if (data.incomplete) {
+          const banner = el('div', null, 'wi-banner-partial');
+          banner.append(el('span', 'Partial — Load more (scan budget reached before all pages finished)'));
+          if (data.next_cursor) {
+            const moreBtn = el('button', 'Load more', 'btn capsule prominent sm');
+            moreBtn.type = 'button';
+            moreBtn.addEventListener('click', async () => { await loadWorkItems(data.next_cursor); renderWorkItems(); });
+            banner.append(moreBtn);
+          }
+          parts.push(banner);
+        }
+
+        const items = data.items || [];
+        if (state.wiMode === 'dag') {
+          const dag = state.wiDAG || { nodes: [], edges: [], has_cycles: false, cycles: [] };
+          const dagCard = el('div', null, 'wi-dag-wrap');
+          const dBar = el('div', null, 'wi-toolbar');
+          const memToggle = el('label'); memToggle.style.display = 'inline-flex'; memToggle.style.gap = '6px'; memToggle.style.alignItems = 'center'; memToggle.style.fontSize = '12.5px';
+          const cb = el('input'); cb.type = 'checkbox'; cb.checked = state.wiIncludeMemories;
+          cb.addEventListener('change', async () => { state.wiIncludeMemories = cb.checked; await loadWorkItemDAG(state.wiSelected?.key?.canonical_task_ref); renderWorkItems(); });
+          memToggle.append(cb, el('span', 'Overlay Layer 1 Memory Nodes (focused only)'));
+          dBar.append(memToggle);
+          if (dag.has_cycles) dBar.append(el('span', `Cycle warning (${(dag.cycles || []).length})`, 'obs-status-chip contradicts'));
+          dagCard.append(dBar);
+
+          const stack = el('div', null, 'wi-dag-stack');
+          (dag.nodes || []).forEach(n => {
+            const c = el('div', null, 'wi-card' + (n.in_cycle ? ' cycle' : ''));
+            c.append(el('div', n.key?.canonical_task_ref || n.label, 'wi-ref'), el('div', n.label), el('div', `blocked_by: ${n.blocked_by_count} · blocks: ${n.blocks_count}${n.in_cycle ? ' · CYCLE' : ''}`, 'wi-meta'));
+            stack.append(c);
+          });
+          dagCard.append(stack);
+
+          const svgWrap = el('div', null, 'wi-dag-svg-desktop');
+          const nodes = dag.nodes || [];
+          const edges = dag.edges || [];
+          if (!nodes.length) {
+            svgWrap.append(el('div', 'No work_item DAG edges found.', 'muted'));
+          } else {
+            const w = 780, h = Math.max(240, Math.ceil(nodes.length / 4) * 96 + 40);
+            const ns = 'http://www.w3.org/2000/svg';
+            const svg = document.createElementNS(ns, 'svg');
+            svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+            svg.style.width = '100%'; svg.style.height = h + 'px';
+            const pos = new Map();
+            nodes.forEach((n, i) => {
+              const col = i % 4, row = Math.floor(i / 4);
+              pos.set(n.id, { x: 24 + col * 188, y: 24 + row * 88 });
+            });
+            edges.forEach(e => {
+              const a = pos.get(e.from), b = pos.get(e.to);
+              if (!a || !b) return;
+              const line = document.createElementNS(ns, 'line');
+              line.setAttribute('x1', a.x + 84); line.setAttribute('y1', a.y + 26);
+              line.setAttribute('x2', b.x + 84); line.setAttribute('y2', b.y + 26);
+              const stroke = e.predicate === 'blocks' ? '#991B1B' : (e.predicate === 'implemented_by' ? '#0F766E' : '#475569');
+              line.setAttribute('stroke', stroke);
+              line.setAttribute('stroke-width', e.predicate === 'blocks' ? '2.2' : '1.4');
+              if (e.predicate === 'relates_to') line.setAttribute('stroke-dasharray', '5,4');
+              else if (e.predicate === 'duplicates') line.setAttribute('stroke-dasharray', '2,3');
+              svg.append(line);
+            });
+            nodes.forEach(n => {
+              const p = pos.get(n.id);
+              const g = document.createElementNS(ns, 'g');
+              const rect = document.createElementNS(ns, 'rect');
+              rect.setAttribute('x', p.x); rect.setAttribute('y', p.y);
+              rect.setAttribute('width', '168'); rect.setAttribute('height', '52'); rect.setAttribute('rx', '8');
+              rect.setAttribute('fill', n.kind === 'memory' ? 'var(--at-tier-t2-bg)' : 'var(--surface)');
+              rect.setAttribute('stroke', n.in_cycle ? '#DC2626' : (n.is_blocker_root ? '#0284C7' : 'var(--line-strong)'));
+              if (n.in_cycle) rect.setAttribute('stroke-dasharray', '4,3');
+              rect.setAttribute('stroke-width', n.in_cycle ? '2' : '1.2');
+              const txt = document.createElementNS(ns, 'text');
+              txt.setAttribute('x', p.x + 10); txt.setAttribute('y', p.y + 20);
+              txt.setAttribute('font-size', '11'); txt.setAttribute('font-weight', '600');
+              txt.setAttribute('fill', 'var(--at-cerulean-text)');
+              txt.textContent = String(n.key?.canonical_task_ref || n.label).slice(0, 22);
+              const sub = document.createElementNS(ns, 'text');
+              sub.setAttribute('x', p.x + 10); sub.setAttribute('y', p.y + 38);
+              sub.setAttribute('font-size', '10.5'); sub.setAttribute('fill', 'var(--ink-2)');
+              sub.textContent = n.kind === 'memory' ? 'part_of memory' : `${n.status || 'todo'} · bb:${n.blocked_by_count}`;
+              g.append(rect, txt, sub);
+              if (n.kind === 'work_item') {
+                g.style.cursor = 'pointer';
+                g.addEventListener('click', () => loadWorkItemDetail(n.key));
+              }
+              svg.append(g);
+            });
+            svgWrap.append(svg);
+          }
+          dagCard.append(svgWrap);
+          parts.push(dagCard);
+        } else if (state.wiMode === 'timeline' && state.wiSelected) {
+          const det = state.wiSelected;
+          const card = el('div', null, 'obs-card');
+          card.append(el('h3', `${det.key.canonical_task_ref} · ${det.title || det.key.resolved_scope}`));
+          const linkRow = el('div', null, 'wi-meta');
+          linkRow.append(el('span', det.provider, 'mem-pill'), el('span', det.key.collection, 'mem-pill'), el('span', det.key.resolved_scope, 'mono'));
+          if (det.source_locator) {
+            const cp = el('button', `Copy path: ${det.source_locator}`, 'btn capsule sm'); cp.type = 'button';
+            cp.addEventListener('click', () => copyText(det.source_locator, 'Copied local task path'));
+            linkRow.append(cp);
+          } else {
+            linkRow.append(renderValidatedLink(det.external_url, det.external_url_valid, det.key.canonical_task_ref));
+          }
+          card.append(linkRow);
+          if ((det.incoming_edges || []).length || (det.outgoing_edges || []).length) {
+            const erow = el('div', null, 'hop-list');
+            (det.incoming_edges || []).forEach(e => erow.append(el('span', `← ${e.predicate}${e.is_computed_inverse ? ' (inverse)' : ''}: ${e.to_ref}`, 'hop-chip')));
+            (det.outgoing_edges || []).forEach(e => erow.append(el('span', `→ ${e.predicate}: ${e.to_ref}`, 'hop-chip')));
+            card.append(erow);
+          }
+          (det.timeline || []).forEach(ev => {
+            const row = el('div', null, 'obs-stage');
+            row.append(
+              el('strong', `${ev.title} (${ev.link_kind})`),
+              el('div', `${ev.session_id || 'no-session'} · ${ev.agent_id || 'unknown-agent'} · ${ev.timestamp || ''}`, 'wi-meta'),
+              el('div', String(ev.content || '').slice(0, 260), 'muted')
+            );
+            if (ev.evidence_ref || (ev.sources || []).length) {
+              row.append(el('div', `Evidence: ${ev.evidence_ref || ev.sources.join(', ')}`, 'obs-status-chip machine'));
+            }
+            card.append(row);
+          });
+          parts.push(card);
+        } else if (state.wiMode === 'board') {
+          const board = el('div', null, 'wi-kanban');
+          ['todo', 'doing', 'blocked', 'done'].forEach(colStatus => {
+            const col = el('div', null, 'wi-col');
+            const colItems = items.filter(x => String(x.status || 'todo').toLowerCase() === colStatus);
+            const ch = el('div', null, 'wi-col-head');
+            ch.append(el('span', colStatus.toUpperCase()), el('span', fmtNum(colItems.length), 'num'));
+            col.append(ch);
+            colItems.forEach(item => {
+              const card = el('button', null, 'wi-card'); card.type = 'button';
+              card.append(
+                el('div', item.key.canonical_task_ref, 'wi-ref'),
+                el('div', item.title),
+                el('div', `${item.key.collection} / ${item.key.resolved_scope} · part_of:${item.part_of_count} · assoc:${item.associated_count}`, 'wi-meta')
+              );
+              card.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(item.key); });
+              col.append(card);
+            });
+            board.append(col);
+          });
+          parts.push(board);
+        } else {
+          const listCard = el('div', null, 'obs-card');
+          if (!items.length) {
+            listCard.append(el('div', 'No canonical work items found in authorized scopes.', 'muted'));
+          } else {
+            const sc = el('div', null, 'table-scroll hug');
+            const tbl = el('table', null, 'dt');
+            const hr = tbl.createTHead().insertRow();
+            ['Task Ref', 'Provider', 'Status', 'Scope', 'Title', 'Links', 'External'].forEach(h => hr.append(el('th', h)));
+            const tb = tbl.createTBody();
+            items.forEach(item => {
+              const tr = tb.insertRow();
+              const refBtn = el('button', item.key.canonical_task_ref, 'wi-ref'); refBtn.type = 'button';
+              refBtn.style.background = 'transparent'; refBtn.style.border = '0'; refBtn.style.padding = '0';
+              refBtn.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(item.key); });
+              const refTd = document.createElement('td'); refTd.append(refBtn);
+              const extTd = document.createElement('td'); extTd.append(renderValidatedLink(item.external_url, item.external_url_valid, item.source_locator || '—'));
+              tr.append(
+                refTd,
+                el('td', item.provider, 'mono'),
+                el('td', item.status),
+                el('td', `${item.key.collection} / ${item.key.resolved_scope}`, 'mono muted'),
+                el('td', item.title),
+                el('td', `p:${item.part_of_count} a:${item.associated_count}`, 'num muted'),
+                extTd
+              );
+            });
+            sc.append(tbl);
+            listCard.append(sc);
+          }
+          parts.push(listCard);
+        }
+
+        const legacy = data.legacy_items || [];
+        if (legacy.length) {
+          const det = document.createElement('details');
+          det.className = 'wi-legacy-details';
+          const sum = document.createElement('summary');
+          sum.textContent = `Legacy / Unprefixed (${legacy.length})`;
+          det.append(sum);
+          legacy.forEach(li => {
+            const row = el('div', `${li.key.collection} / ${li.key.resolved_scope} — ${li.key.canonical_task_ref} (${li.associated_count} memories)`, 'wi-meta');
+            row.style.marginTop = '6px';
+            det.append(row);
+          });
+          parts.push(det);
+        }
+
+        host.replaceChildren(...parts);
+      }
+
+      // ARI-09 View 4: Multi-Hop Supersession & Bitemporal Timeline
       function renderMemoryTimeline() {
         const host = byId('mem-timeline-wrap');
         if (!host) return;
@@ -5101,15 +5800,25 @@ enum EmbeddedUIScript {
           b.addEventListener('click', () => { state.memTimelineFilter = k; renderMemoryTimeline(); });
           filters.append(b);
         });
+        const clockBtn = el('button', state.memTimelineClock === 'event' ? 'Clock: event_start/end' : 'Clock: created_at', 'btn capsule sm');
+        clockBtn.type = 'button';
+        clockBtn.addEventListener('click', () => {
+          state.memTimelineClock = state.memTimelineClock === 'event' ? 'created_at' : 'event';
+          renderMemoryTimeline();
+        });
+        filters.append(clockBtn);
 
         const entries = [];
         if (state.memTimelineFilter !== 'event') {
           state.memItems.forEach(m => {
             const isDream = Boolean(m.is_dream || String(m.tier || '').toLowerCase() === 'dream' || String(m.state || '').toLowerCase() === 'dream');
             if (state.memTimelineFilter === 'dream' && !isDream) return;
+            const tsVal = state.memTimelineClock === 'event'
+              ? (m.event_start || m.event_end || m.created_at || '')
+              : (m.created_at || m.updated_at || '');
             entries.push({
               kind: isDream ? 'dream' : (m.archived ? 'archived' : 'memory'),
-              ts: m.updated_at || m.created_at || '',
+              ts: tsVal,
               title: m.title || m.id.slice(0, 10),
               desc: String(m.content || '').slice(0, 200),
               col: m.collection || '',
@@ -5119,25 +5828,44 @@ enum EmbeddedUIScript {
           });
         }
         if (state.memTimelineFilter === 'all' || state.memTimelineFilter === 'event') {
-          const evs = state.memTelemetry?.lifecycle_events?.recent || state.memTelemetry?.events || state.memTelemetry?.recent_events || state.memTelemetry?.evictions || [];
+          const evs = state.memTelemetry?.lifecycle_events?.recent || [];
           evs.forEach(ev => {
             entries.push({
               kind: 'event',
-              ts: ev.ts || ev.timestamp || '',
-              title: `${ev.action || ev.event || 'lifecycle'}${ev.reason ? ' · ' + ev.reason : ''}`,
-              desc: ev.record_id || ev.node_id ? `Target ${String(ev.record_id || ev.node_id).slice(0, 12)}` : (ev.redacted ? 'Redacted lifecycle event' : (ev.summary || ev.note || '')),
-              col: ev.collection || '',
-              ns: ev.scope || '',
+              ts: ev.ts || '',
+              title: `${ev.action || 'lifecycle'}${ev.reason ? ' · ' + ev.reason : ''}`,
+              desc: ev.record_id || ev.node_id ? `Target ${String(ev.record_id || ev.node_id).slice(0, 12)}` : (ev.redacted ? 'Redacted lifecycle event' : ''),
+              col: '',
+              ns: '',
               item: null,
             });
           });
         }
 
         entries.sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
+        const chainItems = (state.memItems || []).filter(m => m.supersedes_id || m.superseded_by || m.revision_of || m.derived_from);
+        const parts = [filters];
+        if (chainItems.length) {
+          const chCard = el('div', null, 'obs-card');
+          chCard.append(el('h3', `Multi-Hop Supersession & Lineage Chains (${chainItems.length})`));
+          chainItems.slice(0, 12).forEach(m => {
+            const cn = el('div', null, 'obs-chain-node' + (m.archived ? ' t4' : ''));
+            const links = [
+              m.supersedes_id ? `supersedes → ${m.supersedes_id}` : '',
+              m.superseded_by ? `superseded_by → ${m.superseded_by}` : '',
+              m.revision_of ? `revision_of → ${m.revision_of}` : '',
+              m.derived_from ? `derived_from → ${m.derived_from}` : '',
+            ].filter(Boolean).join(' · ');
+            cn.append(el('strong', m.title), el('span', links, 'mono muted'));
+            chCard.append(cn);
+          });
+          parts.push(chCard);
+        }
         if (!entries.length) {
           const empty = el('div', null, 'empty-state');
           empty.append(el('h3', 'No timeline entries'), el('p', 'Try another filter or adjust your collection/state selection.'));
-          host.replaceChildren(filters, empty);
+          parts.push(empty);
+          host.replaceChildren(...parts);
           return;
         }
 
@@ -5156,8 +5884,6 @@ enum EmbeddedUIScript {
           if (!groups.has(label)) groups.set(label, []);
           groups.get(label).push(en);
         });
-
-        const parts = [filters];
         groups.forEach((list, dayLabel) => {
           const grp = el('div', null, 'tl-group');
           grp.append(el('div', dayLabel, 'tl-day'));
@@ -5348,7 +6074,8 @@ enum EmbeddedUIScript {
           const nh = el('div', 'Connected', 'mem-facet-lbl');
           const nlist = el('div', null, 'hop-list');
           neigh.forEach(n => {
-            const chip = el('button', `${n.relation}: ${String(n.label).slice(0, 32)}`, 'hop-chip'); chip.type = 'button';
+            const arrow = n.direction === 'in' ? '← ' : '→ ';
+            const chip = el('button', `${arrow}${n.relation}: ${String(n.label).slice(0, 32)}`, 'hop-chip'); chip.type = 'button';
             chip.addEventListener('click', () => {
               if (n.kind === 'memory') { state.memSelectedId = n.id; loadMemoryDetail(n.id, m.collection); }
               else if (n.kind === 'evidence') {
@@ -5922,10 +6649,29 @@ enum EmbeddedUIScript {
         if (wikiWrap) wikiWrap.hidden = state.memView !== 'wiki';
         const telWrap = byId('mem-telemetry-wrap');
         if (telWrap) telWrap.hidden = state.memView !== 'telemetry';
+        const dreamsWrap = byId('mem-dreams-wrap');
+        if (dreamsWrap) dreamsWrap.hidden = state.memView !== 'dreams';
         const tlWrap = byId('mem-timeline-wrap');
         if (tlWrap) tlWrap.hidden = state.memView !== 'timeline';
+        const okfWrap = byId('mem-okf-wrap');
+        if (okfWrap) okfWrap.hidden = state.memView !== 'okf';
+        const wiWrap = byId('mem-work-items-wrap');
+        if (wiWrap) wiWrap.hidden = state.memView !== 'work-items';
         if (state.memView !== 'graph') stopMemSim();
         syncObsSidebar();
+
+        if (state.memView === 'work-items') {
+          try {
+            await loadWorkItems();
+            if (state.wiMode === 'dag') await loadWorkItemDAG(state.wiSelected?.key?.canonical_task_ref);
+          } catch (err) {
+            if (wiWrap) emptyBox(wiWrap, 'Work items unavailable', err?.message || 'Error');
+            return;
+          }
+          if (seq !== state.memoryRenderSeq) return;
+          renderWorkItems();
+          return;
+        }
 
         if (state.memView === 'wiki') {
           state.obsSidebarSrc = 'wiki';
@@ -5981,7 +6727,7 @@ enum EmbeddedUIScript {
 
         try {
           const calls = [api('memory/facets?' + fQs), api('memory?' + qQs), api('memory/status')];
-          const needTelemetry = state.memView === 'telemetry' || state.memView === 'timeline';
+          const needTelemetry = state.memView === 'telemetry' || state.memView === 'timeline' || state.memView === 'dreams';
           if (needTelemetry) calls.push(api('memory/telemetry'));
           const results = await Promise.allSettled(calls);
           const fRes = results[0], pRes = results[1], sRes = results[2], tRes = results[3];
@@ -6027,6 +6773,14 @@ enum EmbeddedUIScript {
             renderMemoryTelemetry();
             return;
           }
+          if (state.memView === 'dreams') {
+            renderMemoryDreams();
+            return;
+          }
+          if (state.memView === 'okf') {
+            renderMemoryOKF();
+            return;
+          }
           if (state.memView === 'timeline') {
             renderMemoryTimeline();
             return;
@@ -6036,7 +6790,7 @@ enum EmbeddedUIScript {
               q: state.memSearch,
               limit: '220',
               shared_tags: state.memEdgeTypes.shared_tag ? '1' : '0',
-              clusters: '1',
+              clusters: state.memEdgeTypes.clusters ? '1' : '0',
             });
             if (state.memCol) gQs.set('collection', state.memCol);
             if (state.memNs) gQs.set('namespace', state.memNs);
@@ -6044,7 +6798,6 @@ enum EmbeddedUIScript {
             const gData = await api('memory/graph?' + gQs);
             if (seq !== state.memoryRenderSeq) return;
             state.memGraph = gData;
-            if (gData.autoSharedTags) state.memEdgeTypes.shared_tag = true;
             byId('mem-edge-filters').querySelectorAll('button[data-edge]').forEach(btn => {
               btn.classList.toggle('active', state.memEdgeTypes[btn.dataset.edge] !== false);
             });
@@ -6110,7 +6863,7 @@ enum EmbeddedUIScript {
         state.memView = b.dataset.view;
         state.memGraphFocus = null;
         if (b.dataset.view === 'wiki') state.obsSidebarSrc = 'wiki';
-        else if (b.dataset.view === 'list' || b.dataset.view === 'telemetry' || b.dataset.view === 'timeline') state.obsSidebarSrc = 'memory';
+        else if (['list', 'telemetry', 'timeline', 'dreams', 'okf', 'work-items'].includes(b.dataset.view)) state.obsSidebarSrc = 'memory';
         renderMemory();
       }));
       byId('obs-source-mode')?.querySelectorAll('button[data-src]').forEach(b => b.addEventListener('click', () => {

@@ -22,6 +22,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   private let apiKeyEnv: String?
   private let apiKeyFile: String?
   private let cliCommand: String?
+  private let urlPolicy: WorkItemURLValidator.Policy
   private struct TierSampleCache: Sendable {
     let fetchedAt: Date
     let dreamCount: Int
@@ -42,6 +43,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     apiKeyEnv: String? = nil,
     apiKeyFile: String? = nil,
     cliCommand: String? = nil,
+    allowedOrigins: [String] = [],
+    allowLoopbackHTTP: Bool = false,
     timeoutSeconds: TimeInterval = 5,
     session: URLSession? = nil
   ) {
@@ -50,6 +53,10 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     self.apiKeyEnv = apiKeyEnv
     self.apiKeyFile = apiKeyFile
     self.cliCommand = cliCommand
+    self.urlPolicy = WorkItemURLValidator.Policy(
+      allowedOrigins: allowedOrigins,
+      allowLoopbackHTTP: allowLoopbackHTTP
+    )
     if let session {
       self.session = session
     } else {
@@ -498,6 +505,228 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     return counts
   }
 
+  // MARK: - TASK-04 Read-Only Work-Item Queries (ZERO Qdrant writes!)
+
+  private struct WorkItemScanCursor: Codable {
+    let colIndex: Int
+    let offset: JSONValue?
+  }
+
+  private static func encodeScanCursor(_ c: WorkItemScanCursor) -> String? {
+    guard let data = try? JSONEncoder().encode(c) else { return nil }
+    return data.base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+  }
+
+  private static func decodeScanCursor(_ raw: String?) -> WorkItemScanCursor? {
+    guard let raw, !raw.isEmpty else { return nil }
+    var padded = raw
+      .replacingOccurrences(of: "-", with: "+")
+      .replacingOccurrences(of: "_", with: "/")
+    while padded.count % 4 != 0 { padded.append("=") }
+    guard let data = Data(base64Encoded: padded) else { return nil }
+    return try? JSONDecoder().decode(WorkItemScanCursor.self, from: data)
+  }
+
+  private static func buildWorkItemScanFilter(project: String?) -> JSONValue {
+    var must: [JSONValue] = [
+      .object([
+        "should": .array([
+          .object([
+            "key": .string("entity_kind"),
+            "match": .object(["any": .array([.string("memory"), .string("okf_concept"), .string("work_item")])]),
+          ]),
+          .object(["is_empty": .object(["key": .string("entity_kind")])]),
+        ]),
+      ]),
+    ]
+    let mustNot: [JSONValue] = [
+      .object([
+        "key": .string("entity_kind"),
+        "match": .object(["any": .array([
+          .string("control"),
+          .string("evidence_chunk"),
+          .string("artesian.compat"),
+        ])]),
+      ]),
+      .object([
+        "key": .string("kind"),
+        "match": .object(["any": .array([
+          .string("artesian.compat"),
+          .string("control"),
+          .string("evidence_chunk"),
+        ])]),
+      ]),
+      .object(["key": .string("id"), "match": .object(["value": .string("__artesian_compat")])]),
+      .object(["key": .string("node_id"), "match": .object(["value": .string("__artesian_compat")])]),
+    ]
+    if let project, !project.isEmpty {
+      must.append(.object([
+        "key": .string("namespace_path"),
+        "match": .object(["value": .string(project)]),
+      ]))
+    }
+    return .object(["must": .array(must), "must_not": .array(mustNot)])
+  }
+
+  private func scanWorkItemRecords(
+    collections targetCols: [String],
+    project: String?,
+    cursor: String?,
+    maxPages: Int
+  ) async throws -> (records: [WorkItemRecordProjection], nextCursor: String?, incomplete: Bool) {
+    let apiKey = resolveAPIKey()
+    let sortedCols = targetCols.sorted()
+    guard !sortedCols.isEmpty else { return ([], nil, false) }
+    let start = Self.decodeScanCursor(cursor)
+    var colIndex = max(0, start?.colIndex ?? 0)
+    var nextOffset = start?.offset
+    var pagesUsed = 0
+    var records: [WorkItemRecordProjection] = []
+    let filter = Self.buildWorkItemScanFilter(project: project)
+
+    while colIndex < sortedCols.count {
+      let col = sortedCols[colIndex]
+      var seenOffsets = Set<String>()
+      var finishedCol = false
+      while pagesUsed < maxPages {
+        pagesUsed += 1
+        var reqObj: [String: JSONValue] = [
+          "limit": .integer(250),
+          "with_payload": .bool(true),
+          "with_vector": .bool(false),
+          "filter": filter,
+        ]
+        if let nextOffset, nextOffset != .null {
+          reqObj["offset"] = nextOffset
+        }
+        let data = try await sendJSON(
+          method: "POST",
+          path: "collections/\(encodePath(col))/points/scroll",
+          body: .object(reqObj),
+          apiKey: apiKey,
+          errorPrefix: "Qdrant work-item scroll failed for '\(col)'"
+        )
+        let decoded = try JSONDecoder().decode(JSONValue.self, from: data)
+        let resultObj = decoded.objectValue?["result"]?.objectValue
+        let points = resultObj?["points"]?.arrayValue ?? []
+        for point in points {
+          if let rec = WorkItemRecordProjection.decode(from: point, collection: col) {
+            records.append(rec)
+          }
+        }
+        guard let pageCursor = resultObj?["next_page_offset"], pageCursor != .null else {
+          finishedCol = true
+          nextOffset = nil
+          break
+        }
+        let cKey = Self.idString(pageCursor)
+        guard seenOffsets.insert(cKey).inserted else {
+          finishedCol = true
+          nextOffset = nil
+          break
+        }
+        nextOffset = pageCursor
+      }
+      if finishedCol {
+        colIndex += 1
+      } else {
+        // Page budget reached mid-scan: return resume cursor + incomplete: true (zero silent truncation!)
+        let resume = Self.encodeScanCursor(WorkItemScanCursor(colIndex: colIndex, offset: nextOffset))
+        return (records, resume, true)
+      }
+    }
+    return (records, nil, false)
+  }
+
+  public func workItems(_ filter: WorkItemQuery) async throws -> WorkItemListResponse {
+    let targetCols = resolvedCollections(filter.collections)
+    let scan = try await scanWorkItemRecords(
+      collections: targetCols,
+      project: filter.project,
+      cursor: filter.cursor,
+      maxPages: filter.maxScanPages
+    )
+    return WorkItemAggregator.buildList(
+      records: scan.records,
+      query: filter,
+      collections: targetCols.sorted(),
+      nextCursor: scan.nextCursor,
+      incomplete: scan.incomplete,
+      urlPolicy: urlPolicy
+    )
+  }
+
+  public func workItemDetail(
+    taskRef: String,
+    collection: String?,
+    project: String?,
+    allowedCollections: [String]?,
+    includeLegacy: Bool,
+    cursor: String?
+  ) async throws -> WorkItemDetailResponse {
+    var allowed = resolvedCollections(allowedCollections)
+    if let col = collection, !col.isEmpty {
+      guard allowed.contains(col) else {
+        throw ArisooError.securityViolation("Private memory collection '\(col)' is locked or not permitted.")
+      }
+      allowed = [col]
+    }
+    let scan = try await scanWorkItemRecords(
+      collections: allowed,
+      project: project,
+      cursor: cursor,
+      maxPages: 40
+    )
+    return try WorkItemAggregator.buildDetail(
+      records: scan.records,
+      taskRef: taskRef,
+      collection: collection,
+      project: project,
+      includeLegacy: includeLegacy,
+      nextCursor: scan.nextCursor,
+      incomplete: scan.incomplete,
+      urlPolicy: urlPolicy
+    )
+  }
+
+  public func workItemDAG(
+    focusRef: String?,
+    collection: String?,
+    project: String?,
+    allowedCollections: [String]?,
+    maxDepth: Int,
+    includeMemories: Bool,
+    cursor: String?
+  ) async throws -> WorkItemDAGResponse {
+    var allowed = resolvedCollections(allowedCollections)
+    if let col = collection, !col.isEmpty {
+      guard allowed.contains(col) else {
+        throw ArisooError.securityViolation("Private memory collection '\(col)' is locked or not permitted.")
+      }
+      allowed = [col]
+    }
+    let scan = try await scanWorkItemRecords(
+      collections: allowed,
+      project: project,
+      cursor: cursor,
+      maxPages: 40
+    )
+    return WorkItemAggregator.buildDAG(
+      records: scan.records,
+      focusRef: focusRef,
+      collection: collection,
+      project: project,
+      maxDepth: maxDepth,
+      includeMemories: includeMemories,
+      nextCursor: scan.nextCursor,
+      incomplete: scan.incomplete,
+      urlPolicy: urlPolicy
+    )
+  }
+
   private func sampleTierAndDream(collection: String, apiKey: String?) async -> TierSampleCache {
     let now = Date()
     if let cached = tierSampleCache[collection], now.timeIntervalSince(cached.fetchedAt) < 30 {
@@ -837,6 +1066,34 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let accessCount = payload["access_count"]?.intValue
     let nodeID = payload["node_id"]?.stringValue ?? payload["source_node_id"]?.stringValue
     let supersedesID = payload["supersedes_id"]?.stringValue
+    let extDict: [String: JSONValue]? = {
+      guard let rawExt = metaObj?["artesian.v2.ext"] else { return nil }
+      if let obj = rawExt.objectValue { return obj }
+      if let str = rawExt.stringValue, let data = str.data(using: .utf8),
+        let dec = try? JSONDecoder().decode(JSONValue.self, from: data)
+      {
+        return dec.objectValue
+      }
+      return nil
+    }()
+    let okfType = payload["okf_type"]?.stringValue ?? metaObj?["okf_type"]?.stringValue
+    let trustTier = payload["trust_tier"]?.stringValue ?? extDict?["trust_tier"]?.stringValue
+    let staleAfter = payload["stale_after"]?.stringValue ?? extDict?["stale_after"]?.stringValue
+    let expiresAt = payload["expires_at"]?.stringValue ?? extDict?["expires_at"]?.stringValue
+    let eventStart = payload["event_start"]?.stringValue ?? extDict?["event_start"]?.stringValue
+    let eventEnd = payload["event_end"]?.stringValue ?? extDict?["event_end"]?.stringValue
+    let supersededBy = payload["superseded_by"]?.stringValue ?? extDict?["superseded_by"]?.stringValue
+    let derivedFrom = payload["derived_from"]?.stringValue ?? extDict?["derived_from"]?.stringValue
+    let revisionOf = payload["revision_of"]?.stringValue ?? extDict?["revision_of"]?.stringValue
+    let taskID = payload["task_id"]?.stringValue
+    let sessionID = payload["session_id"]?.stringValue
+    let agentID = payload["agent_id"]?.stringValue
+    let verified = (payload["verified"]?.arrayValue ?? extDict?["verified"]?.arrayValue ?? []).compactMap { item -> String? in
+      item.stringValue ?? item.objectValue?["by"]?.stringValue
+    }
+    let sources = (payload["sources"]?.arrayValue ?? extDict?["sources"]?.arrayValue ?? []).compactMap { item -> String? in
+      item.stringValue ?? item.objectValue?["resource"]?.stringValue
+    }
     // ARI-01: `source_node_id` is the asserting source, NOT `target_id`.
     let relations: [MemoryRelation] = (payload["relations"]?.arrayValue ?? []).compactMap { item in
       guard let ro = item.objectValue,
@@ -851,6 +1108,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         sourceNodeID: ro["source_node_id"]?.stringValue
       )
     }
+    let hasContradiction = relations.contains { $0.predicate.lowercased() == "contradicts" }
     let entry = MemoryEntry(
       id: id,
       namespace: ns,
@@ -871,7 +1129,22 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       accessCount: accessCount,
       nodeID: nodeID,
       supersedesID: supersedesID,
-      relations: relations
+      relations: relations,
+      okfType: okfType,
+      trustTier: trustTier,
+      staleAfter: staleAfter,
+      expiresAt: expiresAt,
+      eventStart: eventStart,
+      eventEnd: eventEnd,
+      supersededBy: supersededBy,
+      derivedFrom: derivedFrom,
+      revisionOf: revisionOf,
+      taskID: taskID,
+      sessionID: sessionID,
+      agentID: agentID,
+      verified: verified,
+      sources: sources,
+      hasContradiction: hasContradiction
     )
     return (entry, rawID)
   }

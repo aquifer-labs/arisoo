@@ -2,7 +2,7 @@ import Foundation
 
 /// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
 public enum ArisooVersion {
-  public static let current = "0.4.5"
+  public static let current = "0.5.0"
 }
 
 /// Declarative rolling retention policy applied before DuckLake maintenance compaction.
@@ -118,6 +118,8 @@ public struct MemoryConfig: Sendable, Codable, Equatable {
   public var apiKeyFile: String?
   public var unlockSecret: String?
   public var cliCommand: String?
+  public var allowedOrigins: [String]
+  public var allowLoopbackHTTP: Bool
 
   public init(
     qdrantURL: String,
@@ -126,7 +128,9 @@ public struct MemoryConfig: Sendable, Codable, Equatable {
     apiKeyEnv: String? = nil,
     apiKeyFile: String? = nil,
     unlockSecret: String? = nil,
-    cliCommand: String? = nil
+    cliCommand: String? = nil,
+    allowedOrigins: [String] = [],
+    allowLoopbackHTTP: Bool = false
   ) {
     self.qdrantURL = qdrantURL
     self.collections = collections
@@ -135,6 +139,8 @@ public struct MemoryConfig: Sendable, Codable, Equatable {
     self.apiKeyFile = apiKeyFile
     self.unlockSecret = unlockSecret
     self.cliCommand = cliCommand
+    self.allowedOrigins = allowedOrigins
+    self.allowLoopbackHTTP = allowLoopbackHTTP
   }
 }
 
@@ -414,7 +420,9 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
         apiKeyEnv: memory["api_key_env"]?.stringValue,
         apiKeyFile: memory["api_key_file"]?.stringValue,
         unlockSecret: memory["unlock_secret"]?.stringValue,
-        cliCommand: memory["cli_command"]?.stringValue
+        cliCommand: memory["cli_command"]?.stringValue,
+        allowedOrigins: memory["allowed_origins"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+        allowLoopbackHTTP: memory["allow_loopback_http"]?.boolValue ?? false
       )
     }
 

@@ -412,7 +412,9 @@ struct LiveWebBackend: ArisooWebBackend {
         collections: mem.collections,
         apiKeyEnv: mem.apiKeyEnv,
         apiKeyFile: mem.apiKeyFile,
-        cliCommand: mem.cliCommand
+        cliCommand: mem.cliCommand,
+        allowedOrigins: mem.allowedOrigins,
+        allowLoopbackHTTP: mem.allowLoopbackHTTP
       )
     } else {
       memoryStore = FileMemoryStore(file: URL(

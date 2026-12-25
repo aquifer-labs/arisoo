@@ -642,11 +642,24 @@ private struct HTTPRequest {
         }
         let telemetryDir = backend.artesianTelemetryDirectory
         let tokenSavings = ArtesianTelemetryReader.readTokenSavings(in: telemetryDir)
+        let redact = !access.unlocked
         let lifecycle = ArtesianTelemetryReader.readLifecycleEvents(
           in: telemetryDir,
-          redactPrivateDetails: !access.unlocked,
+          redactPrivateDetails: redact,
           recentLimit: 25
         )
+        let upkeepStates = ArtesianTelemetryReader.readUpkeepStates(in: telemetryDir)
+        let qualify = ArtesianTelemetryReader.readQualifySummary(
+          in: telemetryDir,
+          redactPrivateDetails: redact,
+          recentLimit: 30
+        )
+        let dreams = ArtesianTelemetryReader.readDreamsSummary(
+          in: telemetryDir,
+          redactPrivateDetails: redact,
+          limit: 20
+        )
+        let telemetryV2 = ArtesianTelemetryReader.readTelemetryV2(in: telemetryDir)
         let resp = MemoryTelemetryResponse(
           available: true,
           unlocked: access.unlocked,
@@ -658,9 +671,108 @@ private struct HTTPRequest {
           summary: storeTelemetry.summary,
           tokenSavings: tokenSavings,
           lifecycleEvents: lifecycle,
+          upkeepStates: upkeepStates,
+          qualify: qualify,
+          dreams: dreams,
+          telemetryV2: telemetryV2,
+          statsDir: telemetryDir.path,
           generatedAt: ISO8601DateFormatter().string(from: .now)
         )
         return try .json(resp)
+      case "/api/memory/work-items":
+        try require("GET")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        let access = await memoryAccess(using: backend, store: memory)
+        let requestedCols = queryItems.first { $0.name == "collection" }?.value
+          .flatMap { $0.isEmpty ? nil : [$0] }
+        if let requestedCols, requestedCols.contains(where: access.locked.contains) {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        let scopedCols = access.intersect(requestedCols)
+        if let requestedCols, !requestedCols.isEmpty, scopedCols?.isEmpty == true {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        let project = queryItems.first { $0.name == "project" }?.value
+        let provider = queryItems.first { $0.name == "provider" }?.value
+        let status = queryItems.first { $0.name == "status" }?.value
+        let q = queryItems.first { $0.name == "q" }?.value ?? ""
+        let limit = queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 100
+        let cursor = queryItems.first { $0.name == "cursor" }?.value
+        return try await .json(memory.workItems(WorkItemQuery(
+          collections: scopedCols,
+          project: project,
+          provider: provider,
+          status: status,
+          query: q,
+          limit: max(1, min(limit, 500)),
+          cursor: cursor
+        )))
+      case "/api/memory/work-items/detail":
+        try require("GET")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        guard let taskRef = queryItems.first(where: { $0.name == "task_ref" })?.value?
+          .trimmingCharacters(in: .whitespacesAndNewlines),
+          !taskRef.isEmpty
+        else { throw HTTPFailure.badRequest("Expected task_ref query parameter.") }
+        let access = await memoryAccess(using: backend, store: memory)
+        let col = queryItems.first { $0.name == "collection" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        if let col, access.locked.contains(col) {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        let project = queryItems.first { $0.name == "project" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        let includeLegacy = queryItems.first { $0.name == "include_legacy" }?.value != "0"
+        let cursor = queryItems.first { $0.name == "cursor" }?.value
+        do {
+          return try await .json(memory.workItemDetail(
+            taskRef: taskRef,
+            collection: col,
+            project: project,
+            allowedCollections: access.allowed,
+            includeLegacy: includeLegacy,
+            cursor: cursor
+          ))
+        } catch let ambiguity as WorkItemAmbiguityError {
+          let payload = JSONValue.object([
+            "error": .string(ambiguity.localizedDescription),
+            "task_ref": .string(ambiguity.taskRef),
+            "candidates": .array(ambiguity.candidates.map { key in
+              .object([
+                "collection": .string(key.collection),
+                "resolved_scope": .string(key.resolvedScope),
+                "canonical_task_ref": .string(key.canonicalTaskRef),
+              ])
+            }),
+          ])
+          return HTTPResponse(status: 409, body: try JSONEncoder().encode(payload))
+        }
+      case "/api/memory/work-items/dag":
+        try require("GET")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        let access = await memoryAccess(using: backend, store: memory)
+        let col = queryItems.first { $0.name == "collection" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        if let col, access.locked.contains(col) {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        let project = queryItems.first { $0.name == "project" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        let focusRef = queryItems.first { $0.name == "focus_ref" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        let maxDepth = queryItems.first { $0.name == "max_depth" }?.value.flatMap(Self.decimal) ?? 4
+        let includeMemories = queryItems.first { $0.name == "include_memories" }?.value == "1"
+        let cursor = queryItems.first { $0.name == "cursor" }?.value
+        return try await .json(memory.workItemDAG(
+          focusRef: focusRef,
+          collection: col,
+          project: project,
+          allowedCollections: access.allowed,
+          maxDepth: max(1, min(maxDepth, 16)),
+          includeMemories: includeMemories,
+          cursor: cursor
+        ))
       case "/api/memory/item":
         try require("GET")
         guard let memory = backend.memoryStore else {
@@ -1795,6 +1907,7 @@ private struct HTTPResponse {
     case 403: "Forbidden"
     case 404: "Not Found"
     case 405: "Method Not Allowed"
+    case 409: "Conflict"
     case 501: "Not Implemented"
     default: "Internal Server Error"
     }
