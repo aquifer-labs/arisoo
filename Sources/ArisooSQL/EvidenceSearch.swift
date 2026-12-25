@@ -8,6 +8,21 @@ public protocol EvidencePointerClient: Sendable {
     -> [EvidenceSearch.Pointer]
 }
 
+/// Explicit scope-to-catalog binding so evidence search never fabricates `lake_<tenant>`.
+public struct EvidenceScopeBinding: Sendable, Codable, Equatable {
+  public let scope: String
+  public let tenant: String
+  public let domain: String
+  public let catalog: String
+
+  public init(scope: String, tenant: String, domain: String, catalog: String) {
+    self.scope = scope
+    self.tenant = tenant
+    self.domain = domain
+    self.catalog = catalog
+  }
+}
+
 public struct EvidenceSearch: Sendable {
   public struct Pointer: Sendable {
     public let documentID: String
@@ -29,6 +44,51 @@ public struct EvidenceSearch: Sendable {
     self.engine = engine
     self.catalog = catalog
     self.pointers = pointers
+  }
+
+  /// Resolves an explicit `scope` string against configured bindings (fail-closed, no `lake_<tenant>` synthesis).
+  public static func resolveScopeBinding(
+    scope: String,
+    bindings: [EvidenceScopeBinding]
+  ) throws -> EvidenceScopeBinding {
+    let trimmed = scope.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+      let match = bindings.first(where: { $0.scope == trimmed })
+    else {
+      throw ArisooError.tenantViolation("Unknown or unbound evidence scope '\(trimmed)'.")
+    }
+    guard TenantScope.isValidIdentifier(match.tenant),
+      TenantScope.isValidIdentifier(match.domain),
+      TenantScope.isValidIdentifier(match.catalog)
+    else {
+      throw ArisooError.invalidConfig("Invalid evidence scope binding for '\(trimmed)'.")
+    }
+    return match
+  }
+
+  /// Searches the scoped corpus using an explicit `EvidenceScopeBinding` map.
+  public static func search(
+    scope: String,
+    bindings: [EvidenceScopeBinding],
+    engine: ArisooEngine,
+    pointers: (any EvidencePointerClient)? = nil,
+    query: String,
+    level: Int,
+    limit: Int,
+    maxRounds: Int = 2,
+    documentID: String? = nil
+  ) async throws -> JSONValue {
+    let resolved = try resolveScopeBinding(scope: scope, bindings: bindings)
+    let searcher = EvidenceSearch(engine: engine, catalog: resolved.catalog, pointers: pointers)
+    return try await searcher.search(
+      query: query,
+      tenant: resolved.tenant,
+      domain: resolved.domain,
+      level: level,
+      limit: limit,
+      maxRounds: maxRounds,
+      documentID: documentID
+    )
   }
 
   /// Searches the scoped corpus and returns document pointers, matching snippets, or full chunks.

@@ -124,7 +124,7 @@ private func webRoundTrip(
 @Suite("Arisoo v0.4.4 Security & Connectors")
 struct ArisooConnectorsV044Tests {
   @Test func versionIs044AndConfigParsesWikiConnectorsGraphify() throws {
-    #expect(ArisooVersion.current == "0.4.4")
+    #expect(ArisooVersion.current == "0.4.5")
 
     let toml = """
       project_name = "v044-test"

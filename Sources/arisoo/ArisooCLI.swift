@@ -73,6 +73,8 @@ struct ArisooCLI {
         try await ConnectorsCommand.run(args: rest)
       case "wiki":
         try await WikiCommand.run(args: rest)
+      case "secrets":
+        try runSecrets(args: rest)
       case "semantic":
         guard rest.first == "sync-metabase", let url = flag("--url", in: rest) else {
           throw ArisooError.invalidConfig("Usage: arisoo semantic sync-metabase --url <url> [--apply] [--config path]")
@@ -126,6 +128,7 @@ struct ArisooCLI {
         arisoo semantic sync-metabase --url <url> [--apply] [--config path]
         arisoo connectors <list|status|agents|routines> [--connector id] [--agent id] [--json] [--config path]
         arisoo wiki <build|lint|search> [--tenant id] [--query q] [--limit n] [--json] [--config path]
+        arisoo secrets <get <name>|list> [--namespace ns] [--json] [--config path]
         arisoo oura auth --tenant <tenant> [--host 127.0.0.1|localhost] [--port 8765] [--path /oura-callback] [--config path]
         arisoo backup [--dest dir] [--pg-container name | --pg-dsn dsn] [--volume-uuid uuid] [--config path]
         arisoo tenant <list|verify|init|bootstrap> [--config path]
@@ -195,6 +198,65 @@ struct ArisooCLI {
 
   static func loadConfig(from args: [String]) throws -> ArisooConfig {
     try ArisooConfig.load(from: defaultConfigPath(from: args))
+  }
+
+  /// Implements `arisoo secrets <get <name>|list>` cleanly (values only on `get`, never on `list`).
+  static func runSecrets(args: [String]) throws {
+    guard let sub = args.first else {
+      throw ArisooError.invalidConfig(
+        "Usage: arisoo secrets <get <name>|list> [--namespace ns] [--json] [--config path]"
+      )
+    }
+    let rest = Array(args.dropFirst())
+    let config = try loadConfig(from: rest)
+    let namespace = flag("--namespace", in: rest)
+    let asJSON = hasFlag("--json", in: rest)
+
+    switch sub {
+    case "get":
+      var skipNext = false
+      var positional: String?
+      for arg in rest {
+        if skipNext { skipNext = false; continue }
+        if arg == "--config" || arg == "--namespace" { skipNext = true; continue }
+        if arg.hasPrefix("-") { continue }
+        positional = arg
+        break
+      }
+      guard let name = positional, !name.isEmpty else {
+        throw ArisooError.invalidConfig(
+          "Usage: arisoo secrets get <name> [--namespace ns] [--config path]"
+        )
+      }
+      let value: String?
+      if let namespace, !namespace.isEmpty {
+        value = try config.makeKeychainProvider().secret(named: name, namespace: namespace)
+      } else {
+        value = try config.makeSecretProvider().secret(named: name)
+      }
+      guard let value, !value.isEmpty else {
+        throw ArisooError.secretNotFound(name)
+      }
+      print(value)
+
+    case "list":
+      let all = try config.makeKeychainProvider().listSecretDescriptorsThrowing()
+      let filtered = namespace.map { ns in all.filter { $0.namespace == ns } } ?? all
+      if asJSON {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        print(String(decoding: try encoder.encode(filtered), as: UTF8.self))
+      } else {
+        for item in filtered {
+          print("\(item.namespace)/\(item.name)")
+        }
+      }
+
+    default:
+      throw ArisooError.invalidConfig(
+        "Unknown secrets subcommand '\(sub)'. Use: get, list."
+      )
+    }
   }
 
   static func makeReadWriteEngine(

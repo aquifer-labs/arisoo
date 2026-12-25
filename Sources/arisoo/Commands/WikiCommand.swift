@@ -57,17 +57,186 @@ enum WikiCommand {
     return (domains, out)
   }
 
+  static func configuredEntitiesForVault(
+    config: ArisooConfig,
+    tenant: String,
+    entries: [SemanticCatalog.Entry]
+  ) -> [WikiVault.EntityInput] {
+    var out: [WikiVault.EntityInput] = []
+    var seen = Set<String>()
+
+    func appendEntity(_ entity: WikiVault.EntityInput) {
+      guard seen.insert(entity.slug).inserted else { return }
+      out.append(entity)
+    }
+
+    if tenant == "shared" {
+      for id in config.connectors.keys.sorted() {
+        guard let conn = config.connectors[id], conn.enabled else { continue }
+        let title = conn.displayName ?? conn.id
+        appendEntity(WikiVault.EntityInput(
+          slug: "connector-\(conn.id.lowercased())",
+          title: title,
+          summary: "Configured \(conn.kind) connector (read-only: \(!conn.allowMutations)).",
+          tags: ["connector", conn.kind.lowercased()]
+        ))
+      }
+      for id in config.tenants.keys.sorted() {
+        guard let tc = config.tenants[id] else { continue }
+        let doms = tc.domains.sorted().joined(separator: ", ")
+        appendEntity(WikiVault.EntityInput(
+          slug: "tenant-\(id.lowercased())",
+          title: id,
+          summary: "Tenant catalog '\(tc.catalogAlias)'\(doms.isEmpty ? "" : " (domains: \(doms))").",
+          tags: ["tenant"] + tc.domains.map { $0.lowercased() }
+        ))
+      }
+    } else if let tc = config.tenants[tenant] {
+      for domain in tc.domains.sorted() {
+        appendEntity(WikiVault.EntityInput(
+          slug: "domain-\(domain.lowercased())",
+          title: domain,
+          summary: "Configured domain '\(domain)' in tenant '\(tenant)' (catalog '\(tc.catalogAlias)').",
+          tags: ["domain", domain.lowercased()]
+        ))
+      }
+    }
+
+    for entry in entries {
+      let dsList = entry.datasets ?? []
+      for ds in dsList {
+        let slug = "dataset-\(entry.domain.lowercased())-\(ds.name.lowercased())"
+        let desc = ds.description ?? "Ossie dataset '\(ds.name)' from semantic entry '\(entry.id)'."
+        let srcName = ds.source.qualifiedTableName
+        appendEntity(WikiVault.EntityInput(
+          slug: slug,
+          title: ds.name,
+          summary: desc,
+          tags: ["dataset", entry.domain.lowercased()],
+          sources: srcName.map { [$0] } ?? []
+        ))
+      }
+    }
+
+    out.sort { $0.slug < $1.slug }
+    return out
+  }
+
+  static func configuredSourcesForVault(
+    config: ArisooConfig,
+    tenant: String
+  ) -> [WikiVault.SourceInput] {
+    guard tenant == "shared" else { return [] }
+    var out: [WikiVault.SourceInput] = []
+    var seen = Set<String>()
+
+    for src in config.sources {
+      let slug = "source-\(src.name.lowercased())"
+      guard seen.insert(slug).inserted else { continue }
+      out.append(WikiVault.SourceInput(
+        slug: slug,
+        title: src.name,
+        kind: src.kind.rawValue,
+        digest: "config:\(src.name):\(src.kind.rawValue)",
+        excerpt: "Federated source '\(src.name)' (\(src.kind.rawValue), readOnly=\(src.readOnly)).",
+        tags: ["federated", src.kind.rawValue]
+      ))
+    }
+
+    for spec in config.freshnessSources {
+      let clean = spec.source.replacingOccurrences(of: ".", with: "-").lowercased()
+      let slug = "freshness-\(clean)"
+      guard seen.insert(slug).inserted else { continue }
+      let slaText = spec.maxAgeMinutes.map { "\($0)m SLA" } ?? "no SLA"
+      out.append(WikiVault.SourceInput(
+        slug: slug,
+        title: spec.source,
+        kind: "freshness_source",
+        digest: "freshness:\(spec.source)",
+        excerpt: "Observed source '\(spec.source)' (\(slaText)\(spec.job.map { ", job: \($0)" } ?? "")).",
+        tags: ["freshness"]
+      ))
+    }
+
+    out.sort { $0.slug < $1.slug }
+    return out
+  }
+
+  static func artesianSummariesForVault(
+    config: ArisooConfig,
+    tenant: String,
+    telemetryDir: URL? = nil
+  ) -> [WikiVault.ArtesianSummary] {
+    guard tenant == "shared" else { return [] }
+    var out: [WikiVault.ArtesianSummary] = []
+
+    let resolvedTelemetryDir: URL? = telemetryDir ?? {
+      let local = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+        .appendingPathComponent("telemetry")
+      if FileManager.default.fileExists(atPath: local.path) { return local }
+      return config.memory != nil ? ArtesianTelemetryReader.defaultDirectory : nil
+    }()
+
+    if let dir = resolvedTelemetryDir {
+      let savings = ArtesianTelemetryReader.readTokenSavings(in: dir)
+      if savings.available {
+        let pct = Int((savings.savingsRatio * 100.0).rounded())
+        out.append(WikiVault.ArtesianSummary(
+          slug: "artesian-token-savings",
+          title: "Artesian Token Savings",
+          body: "Recorded \(savings.calls) calls, saving \(savings.savedTotal) of \(savings.baselineTotal) tokens (\(pct)%).",
+          tags: ["artesian", "telemetry"]
+        ))
+      }
+
+      let lifecycle = ArtesianTelemetryReader.readLifecycleEvents(
+        in: dir,
+        redactPrivateDetails: true,
+        recentLimit: 5
+      )
+      if lifecycle.available {
+        out.append(WikiVault.ArtesianSummary(
+          slug: "artesian-lifecycle",
+          title: "Artesian Memory Lifecycle",
+          body: "Recorded \(lifecycle.total) lifecycle events across \(lifecycle.byAction.count) action types.",
+          tags: ["artesian", "lifecycle"]
+        ))
+      }
+    }
+
+    if let mem = config.memory, !mem.collections.isEmpty {
+      let priv = Set(mem.privateCollections)
+      let visible = mem.collections.filter { !priv.contains($0) }.sorted()
+      if !visible.isEmpty {
+        out.append(WikiVault.ArtesianSummary(
+          slug: "artesian-collections",
+          title: "Configured Memory Collections",
+          body: "Shared memory collections: \(visible.joined(separator: ", ")).",
+          tags: ["artesian", "memory"]
+        ))
+      }
+    }
+
+    return out
+  }
+
   static func compileVault(config: ArisooConfig, tenant: String = "shared") throws -> WikiVault.CompileReport {
     let url = try vaultURL(for: config, tenant: tenant)
     let vault = try WikiVault(rootURL: url)
     let catalog = try makeSemanticCatalog(for: config)
     let (domains, entries) = semanticEntriesForVault(config: config, tenant: tenant, catalog: catalog)
     let scope = tenant == "shared" ? "shared" : (domains.first ?? tenant)
+    let entities = configuredEntitiesForVault(config: config, tenant: tenant, entries: entries)
+    let sources = configuredSourcesForVault(config: config, tenant: tenant)
+    let artesianSummaries = artesianSummariesForVault(config: config, tenant: tenant)
     let input = WikiVault.CompileInput(
       tenant: tenant,
       scope: scope,
+      entities: entities,
+      sources: sources,
       semanticCatalog: catalog,
-      semanticEntries: entries
+      semanticEntries: entries,
+      artesianSummaries: artesianSummaries
     )
     return try vault.compile(input)
   }

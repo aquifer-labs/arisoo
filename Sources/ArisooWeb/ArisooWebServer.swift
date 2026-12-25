@@ -537,15 +537,23 @@ private struct HTTPRequest {
       case "/api/memory/status":
         try require("GET")
         let priv = backend.privateMemoryCollections
-        let unlocked = await hasPrivateAccess(using: backend)
+        let hasFull = await hasPrivateAccess(using: backend)
+        let settings = await backend.privateSessionSettings()
+        let kept = settings.keepOpenEnabled
+          ? Set(settings.keptOpenCollections).intersection(priv)
+          : Set<String>()
+        let effectiveLocked = (priv.isEmpty || hasFull) ? [] : priv.filter { !kept.contains($0) }
         let configured = backend.memoryStore?.configuredCollections ?? []
         let hint = await backend.memoryUnlockHint()
         var obj: [String: JSONValue] = [
           "available": .bool(backend.memoryStore != nil),
-          "unlocked": .bool(priv.isEmpty ? true : unlocked),
+          "unlocked": .bool(priv.isEmpty || effectiveLocked.isEmpty),
           "collections": .array(configured.map(JSONValue.string)),
           "privateCollections": .array(priv.map(JSONValue.string)),
-          "lockedCollections": .array((priv.isEmpty || unlocked ? [] : priv).map(JSONValue.string)),
+          "lockedCollections": .array(effectiveLocked.map(JSONValue.string)),
+          "keptOpenCollections": .array(Array(kept).sorted().map(JSONValue.string)),
+          "keepOpenEnabled": .bool(settings.keepOpenEnabled),
+          "supportsLinkAndRetract": .bool(backend.memoryStore?.supportsLinkAndRetract ?? false),
         ]
         if let hint { obj["unlock_hint"] = hint }
         return try .json(JSONValue.object(obj))
@@ -703,13 +711,20 @@ private struct HTTPRequest {
           let req = try? JSONDecoder().decode(MemoryCreateRequest.self, from: body)
         else { throw HTTPFailure.badRequest("Invalid memory store payload.") }
         let access = await memoryAccess(using: backend, store: memory)
-        if let col = req.collection, access.locked.contains(col) {
-          throw HTTPFailure(403, "Private memory collection is locked.")
+        // PRE-02: require explicit, permitted collection (never default to allowed.first).
+        guard let col = req.collection?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !col.isEmpty
+        else {
+          throw HTTPFailure.badRequest("An explicit memory collection is required.")
+        }
+        guard !access.locked.contains(col),
+          access.allowed == nil || access.allowed!.contains(col),
+          memory.configuredCollections.isEmpty || memory.configuredCollections.contains(col)
+        else {
+          throw HTTPFailure(403, "Memory collection '\(col)' is locked or not permitted.")
         }
         var adjusted = req
-        if adjusted.collection == nil, let first = access.allowed?.first {
-          adjusted.collection = first
-        }
+        adjusted.collection = col
         return try await .json(memory.create(adjusted))
       case "/api/memory/revise":
         try require("POST")
@@ -717,8 +732,13 @@ private struct HTTPRequest {
           let update = try? JSONDecoder().decode(MemoryReviseRequest.self, from: body)
         else { throw HTTPFailure.badRequest("Invalid memory revision.") }
         let access = await memoryAccess(using: backend, store: memory)
-        if let col = update.collection, access.locked.contains(col) {
-          throw HTTPFailure(403, "Private memory collection is locked.")
+        if let col = update.collection?.trimmingCharacters(in: .whitespacesAndNewlines), !col.isEmpty {
+          guard !access.locked.contains(col),
+            access.allowed == nil || access.allowed!.contains(col),
+            memory.configuredCollections.isEmpty || memory.configuredCollections.contains(col)
+          else {
+            throw HTTPFailure(403, "Memory collection '\(col)' is locked or not permitted.")
+          }
         }
         return try await .json(memory.reviseExtended(update, allowedCollections: access.allowed))
       case "/api/memory/link":
@@ -727,32 +747,147 @@ private struct HTTPRequest {
           let req = try? JSONDecoder().decode(MemoryLinkRequest.self, from: body)
         else { throw HTTPFailure.badRequest("Invalid memory link payload.") }
         let access = await memoryAccess(using: backend, store: memory)
-        if let col = req.collection, access.locked.contains(col) {
-          throw HTTPFailure(403, "Private memory collection is locked.")
+        if let col = req.collection?.trimmingCharacters(in: .whitespacesAndNewlines), !col.isEmpty {
+          guard !access.locked.contains(col),
+            access.allowed == nil || access.allowed!.contains(col),
+            memory.configuredCollections.isEmpty || memory.configuredCollections.contains(col)
+          else {
+            throw HTTPFailure(403, "Memory collection '\(col)' is locked or not permitted.")
+          }
+        }
+        guard memory.supportsLinkAndRetract else {
+          throw HTTPFailure(
+            501,
+            "Memory link mutations are disabled on read-only Qdrant until Artesian journal-backed CAS ships."
+          )
         }
         return try await .json(memory.link(req, allowedCollections: access.allowed))
+      case "/api/memory/retract":
+        try require("POST")
+        guard let memory = backend.memoryStore,
+          let req = try? JSONDecoder().decode(MemoryRetractRequest.self, from: body)
+        else { throw HTTPFailure.badRequest("Invalid memory retract payload.") }
+        let access = await memoryAccess(using: backend, store: memory)
+        if let col = req.collection?.trimmingCharacters(in: .whitespacesAndNewlines), !col.isEmpty {
+          guard !access.locked.contains(col),
+            access.allowed == nil || access.allowed!.contains(col),
+            memory.configuredCollections.isEmpty || memory.configuredCollections.contains(col)
+          else {
+            throw HTTPFailure(403, "Memory collection '\(col)' is locked or not permitted.")
+          }
+        }
+        guard memory.supportsLinkAndRetract else {
+          throw HTTPFailure(
+            501,
+            "Memory retract mutations are disabled on read-only Qdrant until Artesian journal-backed CAS ships."
+          )
+        }
+        return try await .json(memory.retract(
+          id: req.id, collection: req.collection, allowedCollections: access.allowed
+        ))
       case "/api/memory/unlock":
         try require("POST")
         guard let req = try? JSONDecoder().decode(MemoryUnlockRequest.self, from: body),
-          !req.token.isEmpty
+          !req.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { throw HTTPFailure.badRequest("Unlock token is required.") }
         guard await backend.verifyMemoryUnlockToken(req.token),
           let key = await backend.memorySessionSigningKey()
         else { throw HTTPFailure(403, "Invalid unlock token.") }
-        let exp = Int(Date().timeIntervalSince1970) + 86_400
+        let remember = req.remember ?? true
+        let ttl = remember ? 31_536_000 : 86_400
+        let exp = Int(Date().timeIntervalSince1970) + ttl
         let cookieVal = Self.signSessionCookie(exp: exp, key: key)
         let secureFlag = headers["x-forwarded-proto"]?.lowercased() == "https" ? "; Secure" : ""
-        let setCookie = "arisoo_mem_session=\(cookieVal); HttpOnly; SameSite=Strict; Path=/api; Max-Age=86400\(secureFlag)"
-        var resp = try HTTPResponse.json(JSONValue.object(["unlocked": .bool(true)]))
+        let maxAgePart = remember ? "; Max-Age=\(ttl)" : ""
+        let setCookie = "arisoo_mem_session=\(cookieVal); HttpOnly; SameSite=Strict; Path=/api\(maxAgePart)\(secureFlag)"
+        var resp = try HTTPResponse.json(JSONValue.object([
+          "unlocked": .bool(true),
+          "remember": .bool(remember),
+        ]))
         resp.setCookies = [setCookie]
         return resp
       case "/api/memory/lock":
         try require("POST")
+        _ = try? await backend.updatePrivateSessionSettings(
+          PrivateSessionSettings(keptOpenCollections: [], keepOpenEnabled: false)
+        )
         var resp = try HTTPResponse.json(JSONValue.object(["unlocked": .bool(false)]))
         resp.setCookies = [
           "arisoo_mem_session=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0",
           "arisoo_mem_session=; HttpOnly; SameSite=Strict; Path=/api/memory; Max-Age=0",
         ]
+        return resp
+      case "/api/settings/private-session":
+        if method == "GET" {
+          guard await hasPrivateAccess(using: backend) else {
+            throw HTTPFailure(403, "Private session is locked. Unlock to inspect private session settings.")
+          }
+          let priv = backend.privateMemoryCollections
+          let settings = await backend.privateSessionSettings()
+          let methodLabel = await hasValidUnlockCookie(using: backend) ? "cookie" : "loopback"
+          let kept = settings.keepOpenEnabled
+            ? Set(settings.keptOpenCollections).intersection(priv)
+            : Set<String>()
+          let hint = await backend.memoryUnlockHint()
+          var obj: [String: JSONValue] = [
+            "unlocked": .bool(true),
+            "unlock_method": .string(methodLabel),
+            "private_collections": .array(priv.map(JSONValue.string)),
+            "locked_collections": .array([]),
+            "kept_open_collections": .array(Array(kept).sorted().map(JSONValue.string)),
+            "keep_open_enabled": .bool(settings.keepOpenEnabled),
+          ]
+          if let hint { obj["unlock_hint"] = hint }
+          var resp = try HTTPResponse.json(JSONValue.object(obj))
+          resp.cacheControl = "no-store"
+          return resp
+        }
+        try require("POST")
+        guard let req = try? JSONDecoder().decode(PrivateSessionUpdateRequest.self, from: body) else {
+          throw HTTPFailure.badRequest("Invalid private session payload.")
+        }
+        let hasExistingAuth = await hasPrivateAccess(using: backend)
+        var tokenVerified = false
+        if !hasExistingAuth {
+          guard let token = req.token,
+            !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            await backend.verifyMemoryUnlockToken(token)
+          else {
+            throw HTTPFailure(403, "Private session is locked. Provide a valid unlock token to update settings.")
+          }
+          tokenVerified = true
+        }
+        let desiredCols = req.keptOpenCollections ?? []
+        let desiredEnabled = req.keepOpenEnabled ?? !desiredCols.isEmpty
+        let updated = try await backend.updatePrivateSessionSettings(
+          PrivateSessionSettings(
+            keptOpenCollections: desiredCols,
+            keepOpenEnabled: desiredEnabled
+          )
+        )
+        let priv = backend.privateMemoryCollections
+        let effectiveLocked = priv.filter { !updated.keepOpenEnabled || !updated.keptOpenCollections.contains($0) }
+        let obj: [String: JSONValue] = [
+          "ok": .bool(true),
+          "unlocked": .bool(true),
+          "private_collections": .array(priv.map(JSONValue.string)),
+          "locked_collections": .array(effectiveLocked.map(JSONValue.string)),
+          "kept_open_collections": .array(updated.keptOpenCollections.map(JSONValue.string)),
+          "keep_open_enabled": .bool(updated.keepOpenEnabled),
+        ]
+        var resp = try HTTPResponse.json(JSONValue.object(obj))
+        resp.cacheControl = "no-store"
+        if tokenVerified, let key = await backend.memorySessionSigningKey() {
+          let remember = req.remember ?? true
+          let ttl = remember ? 31_536_000 : 86_400
+          let exp = Int(Date().timeIntervalSince1970) + ttl
+          let cookieVal = Self.signSessionCookie(exp: exp, key: key)
+          let secureFlag = headers["x-forwarded-proto"]?.lowercased() == "https" ? "; Secure" : ""
+          let maxAgePart = remember ? "; Max-Age=\(ttl)" : ""
+          resp.setCookies = [
+            "arisoo_mem_session=\(cookieVal); HttpOnly; SameSite=Strict; Path=/api\(maxAgePart)\(secureFlag)"
+          ]
+        }
         return resp
       case "/api/sources":
         try require("GET")
@@ -1284,11 +1419,16 @@ private struct HTTPRequest {
     return lower == "shared" || lower == sharedAlias.lowercased()
   }
 
-  private func hasPrivateAccess(using backend: any ArisooWebBackend) async -> Bool {
-    if let cookie = cookieValue(named: "arisoo_mem_session"),
+  private func hasValidUnlockCookie(using backend: any ArisooWebBackend) async -> Bool {
+    guard let cookie = cookieValue(named: "arisoo_mem_session"),
       let key = await backend.memorySessionSigningKey(),
       Self.verifySessionCookie(cookie, key: key)
-    {
+    else { return false }
+    return true
+  }
+
+  private func hasPrivateAccess(using backend: any ArisooWebBackend) async -> Bool {
+    if await hasValidUnlockCookie(using: backend) {
       return true
     }
     return isTrustedLocalLoopbackRequest
@@ -1304,9 +1444,18 @@ private struct HTTPRequest {
     if await hasPrivateAccess(using: backend) {
       return MemoryAccess(unlocked: true, allowed: nil, locked: [])
     }
+    let settings = await backend.privateSessionSettings()
+    let keptOpen: Set<String> = settings.keepOpenEnabled
+      ? Set(settings.keptOpenCollections).intersection(priv)
+      : []
+    let effectiveLocked = priv.filter { !keptOpen.contains($0) }
     let all = store.configuredCollections
-    let allowed = all.isEmpty ? nil : all.filter { !priv.contains($0) }
-    return MemoryAccess(unlocked: false, allowed: allowed, locked: priv)
+    // PRE-02: fail closed (empty allowlist) if no collections are configured.
+    if effectiveLocked.isEmpty {
+      return MemoryAccess(unlocked: true, allowed: all.isEmpty ? nil : all, locked: [])
+    }
+    let allowed = all.isEmpty ? [] : all.filter { !effectiveLocked.contains($0) }
+    return MemoryAccess(unlocked: false, allowed: allowed, locked: effectiveLocked)
   }
 
   private func cookieValue(named name: String) -> String? {
@@ -1354,6 +1503,26 @@ private struct HTTPRequest {
 
 private struct MemoryUnlockRequest: Decodable {
   let token: String
+  let remember: Bool?
+}
+
+private struct MemoryRetractRequest: Decodable {
+  let id: UUID
+  let collection: String?
+}
+
+private struct PrivateSessionUpdateRequest: Decodable {
+  let keptOpenCollections: [String]?
+  let keepOpenEnabled: Bool?
+  let token: String?
+  let remember: Bool?
+
+  enum CodingKeys: String, CodingKey {
+    case keptOpenCollections = "kept_open_collections"
+    case keepOpenEnabled = "keep_open_enabled"
+    case token
+    case remember
+  }
 }
 
 private struct MemoryPageEnvelope: Encodable {
@@ -1626,6 +1795,7 @@ private struct HTTPResponse {
     case 403: "Forbidden"
     case 404: "Not Found"
     case 405: "Method Not Allowed"
+    case 501: "Not Implemented"
     default: "Internal Server Error"
     }
     var head = "HTTP/1.1 \(status) \(reason)\r\n"

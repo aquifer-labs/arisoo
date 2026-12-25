@@ -408,6 +408,7 @@ enum EmbeddedUI {
             <div class="side-list" id="set-nav">
               <button type="button" class="side-item active" data-sec="tenants">Tenants &amp; Sources</button>
               <button type="button" class="side-item" data-sec="access">Access &amp; MCP</button>
+              <button type="button" class="side-item" data-sec="private-session">Private Session</button>
               <button type="button" class="side-item" data-sec="connectors">Connectors</button>
               <button type="button" class="side-item" data-sec="secrets">Secrets (Keychain)</button>
               <button type="button" class="side-item" data-sec="vars">Variables</button>

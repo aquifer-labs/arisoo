@@ -56,22 +56,26 @@ public struct MemoryRelation: Sendable, Codable, Equatable {
   public var predicate: String
   public var object: String
   public var targetID: String?
+  public var sourceNodeID: String?
 
   public init(
     subject: String,
     predicate: String,
     object: String,
-    targetID: String? = nil
+    targetID: String? = nil,
+    sourceNodeID: String? = nil
   ) {
     self.subject = subject
     self.predicate = predicate
     self.object = object
     self.targetID = targetID
+    self.sourceNodeID = sourceNodeID
   }
 
   enum CodingKeys: String, CodingKey {
     case subject, predicate, object
-    case targetID = "source_node_id"
+    case targetID = "target_id"
+    case sourceNodeID = "source_node_id"
   }
 }
 
@@ -633,6 +637,7 @@ public struct MemoryGraph: Sendable, Codable {
 /// Resolves memory for an already-authorized control-plane session.
 public protocol MemoryStoreProvider: Sendable {
   var configuredCollections: [String] { get }
+  var supportsLinkAndRetract: Bool { get }
   func search(namespace: String?, query: String, archived: Bool) async throws -> [MemoryEntry]
   func revise(id: UUID, revision: UUID, content: String?, archive: Bool) async throws -> MemoryEntry
   func query(_ filter: MemoryQuery) async throws -> MemorySearchPage
@@ -641,6 +646,7 @@ public protocol MemoryStoreProvider: Sendable {
   func create(_ req: MemoryCreateRequest) async throws -> MemoryEntry
   func reviseExtended(_ req: MemoryReviseRequest, allowedCollections: [String]?) async throws -> MemoryEntry
   func link(_ req: MemoryLinkRequest, allowedCollections: [String]?) async throws -> MemoryEntry
+  func retract(id: UUID, collection: String?, allowedCollections: [String]?) async throws -> MemoryEntry
   func graph(_ req: MemoryGraphRequest) async throws -> MemoryGraph
   func telemetry(collections: [String]?) async throws -> MemoryStoreTelemetry
   func streamCollectionCounts(collections: [String]?) async throws -> [String: Int]
@@ -648,6 +654,14 @@ public protocol MemoryStoreProvider: Sendable {
 
 public extension MemoryStoreProvider {
   var configuredCollections: [String] { [] }
+  var supportsLinkAndRetract: Bool { true }
+  func retract(
+    id: UUID, collection: String?, allowedCollections: [String]?
+  ) async throws -> MemoryEntry {
+    throw ArisooError.securityViolation(
+      "Memory retraction is disabled until journal-backed CAS is enabled."
+    )
+  }
   func query(_ filter: MemoryQuery) async throws -> MemorySearchPage {
     let wantArchived: [Bool] = switch filter.state.lowercased() {
     case "archived": [true]
@@ -889,8 +903,7 @@ public enum MemoryGraphBuilder {
     for entry in capped {
       let from = entry.id.uuidString
       if let sup = entry.supersedesID, !sup.isEmpty {
-        let target = byNodeID[sup] ?? byID[sup] ?? byID[sup.lowercased()]
-        if let target {
+        if let target = resolveReference(sup, byNodeID: byNodeID, byID: byID) {
           addEdge(from: from, to: target, kind: "supersedes", label: "supersedes")
         }
       }
@@ -905,8 +918,7 @@ public enum MemoryGraphBuilder {
         }
       }
       for rel in entry.relations {
-        let resolvedTarget = rel.targetID.flatMap { byNodeID[$0] ?? byID[$0] ?? byID[$0.lowercased()] }
-        if let target = resolvedTarget {
+        if let target = resolveRelationTarget(rel, byNodeID: byNodeID, byID: byID) {
           addEdge(from: from, to: target, kind: "relation", label: rel.predicate)
         } else if !rel.object.isEmpty {
           let label = String(rel.object.prefix(42))
@@ -1047,39 +1059,112 @@ public enum MemoryGraphBuilder {
     )
   }
 
+  private static func resolveReference(
+    _ raw: String,
+    byNodeID: [String: String],
+    byID: [String: String]
+  ) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    var candidates = [trimmed]
+    if trimmed.hasPrefix("node:") {
+      let stripped = String(trimmed.dropFirst(5))
+      if !stripped.isEmpty { candidates.append(stripped) }
+    }
+    for cand in candidates {
+      if let hit = byNodeID[cand] ?? byID[cand] ?? byID[cand.lowercased()] {
+        return hit
+      }
+    }
+    return nil
+  }
+
+  private static func resolveRelationTarget(
+    _ rel: MemoryRelation,
+    byNodeID: [String: String],
+    byID: [String: String]
+  ) -> String? {
+    if let tid = rel.targetID, let hit = resolveReference(tid, byNodeID: byNodeID, byID: byID) {
+      return hit
+    }
+    if !rel.object.isEmpty, let hit = resolveReference(rel.object, byNodeID: byNodeID, byID: byID) {
+      return hit
+    }
+    return nil
+  }
+
   public static func neighbors(
     for entry: MemoryEntry, among all: [MemoryEntry]
   ) -> [MemoryNeighborSummary] {
     var out: [MemoryNeighborSummary] = []
-    let byID = Dictionary(
-      all.map { ($0.id.uuidString.lowercased(), $0) },
-      uniquingKeysWith: { first, _ in first }
-    )
-    let byNode = Dictionary(
-      all.compactMap { e in e.nodeID.map { ($0, e) } },
-      uniquingKeysWith: { first, _ in first }
-    )
+    var seen = Set<String>()
+    func appendUnique(_ item: MemoryNeighborSummary) {
+      let sig = "\(item.id)|\(item.relation)|\(item.direction)"
+      if seen.insert(sig).inserted { out.append(item) }
+    }
+
+    var byID: [String: MemoryEntry] = [:]
+    var byIDKey: [String: String] = [:]
+    var byNode: [String: MemoryEntry] = [:]
+    var byNodeKey: [String: String] = [:]
+    for candidate in all {
+      let key = candidate.id.uuidString
+      let lower = key.lowercased()
+      if byID[lower] == nil {
+        byID[lower] = candidate
+        byIDKey[key] = key
+        byIDKey[lower] = key
+      }
+      if let nid = candidate.nodeID, !nid.isEmpty, byNode[nid] == nil {
+        byNode[nid] = candidate
+        byNodeKey[nid] = key
+      }
+    }
+
     if let ev = entry.evidenceRef, !ev.isEmpty {
-      out.append(MemoryNeighborSummary(
+      appendUnique(MemoryNeighborSummary(
         id: ev, kind: "evidence", label: ev, relation: "evidence", direction: "out"
       ))
     }
     if let sup = entry.supersedesID, !sup.isEmpty {
-      let t = byNode[sup] ?? byID[sup.lowercased()]
-      out.append(MemoryNeighborSummary(
+      let resolvedKey = resolveReference(sup, byNodeID: byNodeKey, byID: byIDKey)
+      let t = resolvedKey.flatMap { byID[$0.lowercased()] }
+      appendUnique(MemoryNeighborSummary(
         id: t?.id.uuidString ?? sup, kind: "memory",
         label: t?.title ?? sup, relation: "supersedes", direction: "out"
       ))
     }
     for rel in entry.relations {
-      let t = rel.targetID.flatMap { byNode[$0] ?? byID[$0.lowercased()] }
-      out.append(MemoryNeighborSummary(
+      let resolvedKey = resolveRelationTarget(rel, byNodeID: byNodeKey, byID: byIDKey)
+      let t = resolvedKey.flatMap { byID[$0.lowercased()] }
+      appendUnique(MemoryNeighborSummary(
         id: t?.id.uuidString ?? rel.object,
         kind: t == nil ? "entity" : "memory",
         label: t?.title ?? rel.object,
         relation: rel.predicate,
         direction: "out"
       ))
+    }
+
+    // Incoming (bidirectional) neighbors: any other entry pointing to `entry`.
+    let selfKey = entry.id.uuidString
+    for other in all where other.id != entry.id {
+      if let sup = other.supersedesID, !sup.isEmpty,
+        resolveReference(sup, byNodeID: byNodeKey, byID: byIDKey) == selfKey
+      {
+        appendUnique(MemoryNeighborSummary(
+          id: other.id.uuidString, kind: "memory",
+          label: other.title, relation: "supersedes", direction: "in"
+        ))
+      }
+      for rel in other.relations {
+        if resolveRelationTarget(rel, byNodeID: byNodeKey, byID: byIDKey) == selfKey {
+          appendUnique(MemoryNeighborSummary(
+            id: other.id.uuidString, kind: "memory",
+            label: other.title, relation: rel.predicate, direction: "in"
+          ))
+        }
+      }
     }
     return out
   }

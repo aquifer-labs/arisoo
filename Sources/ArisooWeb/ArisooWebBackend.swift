@@ -2,6 +2,22 @@ import ArisooCore
 import ArisooSQL
 import Foundation
 
+/// Persisted keep-open allowlist for private memory collections (`0600` local state file).
+public struct PrivateSessionSettings: Sendable, Codable, Equatable {
+  public var keptOpenCollections: [String]
+  public var keepOpenEnabled: Bool
+
+  public init(keptOpenCollections: [String] = [], keepOpenEnabled: Bool = false) {
+    self.keptOpenCollections = keptOpenCollections
+    self.keepOpenEnabled = keepOpenEnabled
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case keptOpenCollections = "kept_open_collections"
+    case keepOpenEnabled = "keep_open_enabled"
+  }
+}
+
 /// Supplies project data and control-plane operations for the Arisoo web server.
 public protocol ArisooWebBackend: Sendable {
   var projectName: String { get }
@@ -13,6 +29,8 @@ public protocol ArisooWebBackend: Sendable {
   func verifyMemoryUnlockToken(_ token: String) async -> Bool
   func memorySessionSigningKey() async -> Data?
   func memoryUnlockHint() async -> JSONValue?
+  func privateSessionSettings() async -> PrivateSessionSettings
+  func updatePrivateSessionSettings(_ settings: PrivateSessionSettings) async throws -> PrivateSessionSettings
   func health() async -> JSONValue
   func listJobs() async -> [JobSpec]
   func jobDetail(id: String) async throws -> JSONValue
@@ -113,6 +131,12 @@ public extension ArisooWebBackend {
   func verifyMemoryUnlockToken(_ token: String) async -> Bool { false }
   func memorySessionSigningKey() async -> Data? { nil }
   func memoryUnlockHint() async -> JSONValue? { nil }
+  func privateSessionSettings() async -> PrivateSessionSettings { PrivateSessionSettings() }
+  func updatePrivateSessionSettings(
+    _ settings: PrivateSessionSettings
+  ) async throws -> PrivateSessionSettings {
+    settings
+  }
 
   func jobDetail(id: String) async throws -> JSONValue {
     let jobs = await listJobs()

@@ -2,9 +2,15 @@ import ArisooCore
 import CryptoKit
 import Foundation
 
-/// Reads, searches, facets, links, and updates memory entries in Qdrant over REST
-/// without third-party dependencies.
+/// Reads, searches, facets, and builds graphs over memory entries in Qdrant over REST
+/// (strictly read-only against Qdrant). Mutations route through the configured Artesian CLI;
+/// direct `PUT /points` and `POST /points/payload` calls are disabled.
 public actor QdrantMemoryStore: MemoryStoreProvider {
+  private struct CacheKey: Hashable, Sendable {
+    let collection: String
+    let id: UUID
+  }
+
   private struct PointRef: Sendable {
     let collection: String
     let pointID: JSONValue
@@ -24,10 +30,11 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   }
 
   private let session: URLSession
-  private var cache: [UUID: PointRef] = [:]
+  private var cache: [CacheKey: PointRef] = [:]
   private var tierSampleCache: [String: TierSampleCache] = [:]
 
   public nonisolated var configuredCollections: [String] { collections }
+  public nonisolated var supportsLinkAndRetract: Bool { false }
 
   public init(
     baseURL: URL,
@@ -35,17 +42,22 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     apiKeyEnv: String? = nil,
     apiKeyFile: String? = nil,
     cliCommand: String? = nil,
-    timeoutSeconds: TimeInterval = 5
+    timeoutSeconds: TimeInterval = 5,
+    session: URLSession? = nil
   ) {
     self.baseURL = baseURL
     self.collections = collections
     self.apiKeyEnv = apiKeyEnv
     self.apiKeyFile = apiKeyFile
     self.cliCommand = cliCommand
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.timeoutIntervalForRequest = timeoutSeconds
-    cfg.timeoutIntervalForResource = timeoutSeconds * 2
-    self.session = URLSession(configuration: cfg)
+    if let session {
+      self.session = session
+    } else {
+      let cfg = URLSessionConfiguration.ephemeral
+      cfg.timeoutIntervalForRequest = timeoutSeconds
+      cfg.timeoutIntervalForResource = timeoutSeconds * 2
+      self.session = URLSession(configuration: cfg)
+    }
   }
 
   public func search(
@@ -71,6 +83,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let apiKey = resolveAPIKey()
     let targetCols = resolvedCollections(filter.collections)
     let wantTrim = filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let wantState = filter.state.lowercased()
     let perColFetch = max(filter.limit + filter.offset + 20, 80)
     var collected: [MemoryEntry] = []
     var totalEstimate = 0
@@ -84,18 +97,18 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         state: filter.state,
         textQuery: wantTrim.isEmpty ? nil : wantTrim
       )
-      let points: [JSONValue]
+      var points: [JSONValue] = []
       do {
         points = try await scrollMemoryPoints(
           collection: collection,
           filter: qFilter,
-          limit: min(perColFetch, 250),
+          limit: perColFetch,
           apiKey: apiKey
         )
         if wantTrim.isEmpty {
-          totalEstimate += (try? await countMemoryPoints(
+          totalEstimate += try await countMemoryPoints(
             collection: collection, filter: qFilter, apiKey: apiKey
-          )) ?? points.count
+          )
         }
       } catch {
         // Fallback when Qdrant rejects match.text (missing text index) or complex filter.
@@ -111,24 +124,35 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         points = try await scrollMemoryPoints(
           collection: collection,
           filter: baseFilter,
-          limit: 250,
+          limit: max(perColFetch, 500),
           apiKey: apiKey
         )
       }
 
       for point in points {
         guard let (entry, rawID) = decodePoint(point, collection: collection) else { continue }
+        let entryState = (entry.state ?? (entry.archived ? "archived" : "active")).lowercased()
+        switch wantState {
+        case "active":
+          if entry.archived || entryState == "archived" || entryState == "retracted" { continue }
+        case "archived":
+          if !entry.archived && entryState != "archived" { continue }
+        case "retracted":
+          if entryState != "retracted" { continue }
+        default:
+          break
+        }
         if usedTextFallback || !wantTrim.isEmpty {
           let hit = ([entry.title, entry.content, entry.namespace] + entry.tags).contains {
             $0.localizedCaseInsensitiveContains(wantTrim)
           }
-          if !wantTrim.isEmpty && !hit && !usedTextFallback {
-            // Qdrant full-text matched normalized tokens; keep it!
-          } else if !wantTrim.isEmpty && usedTextFallback && !hit {
+          if !wantTrim.isEmpty && usedTextFallback && !hit {
             continue
           }
         }
-        cache[entry.id] = PointRef(collection: collection, pointID: rawID, entry: entry)
+        cache[CacheKey(collection: collection, id: entry.id)] = PointRef(
+          collection: collection, pointID: rawID, entry: entry
+        )
         collected.append(entry)
       }
     }
@@ -167,38 +191,18 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     var stateMap: [String: Int] = [:]
 
     for col in targetCols {
-      let c = (try? await countMemoryPoints(collection: col, filter: baseFilter, apiKey: apiKey)) ?? 0
+      let c = try await countMemoryPoints(collection: col, filter: baseFilter, apiKey: apiKey)
       total += c
       colBuckets.append(MemoryFacetBucket(value: col, count: c))
 
-      if let nsHits = try? await facet(col, key: "namespace_path", limit: 120, filter: baseFilter, apiKey: apiKey) {
-        for (v, n) in nsHits { nsMap[v, default: 0] += n }
-      }
-      if let tagHits = try? await facet(col, key: "tags", limit: 80, filter: baseFilter, apiKey: apiKey) {
-        for (v, n) in tagHits { tagMap[v, default: 0] += n }
-      }
-      if let rkHits = try? await facet(col, key: "record_kind", limit: 20, filter: baseFilter, apiKey: apiKey) {
-        for (v, n) in rkHits { kindMap[v, default: 0] += n }
-      }
-      if let stHits = try? await facet(col, key: "state", limit: 10, filter: baseFilter, apiKey: apiKey) {
-        for (v, n) in stHits { stateMap[v.lowercased(), default: 0] += n }
-      }
-    }
-
-    // Fallback when Qdrant lacks keyword facet index on a collection.
-    if nsMap.isEmpty && total > 0 {
-      for col in targetCols {
-        let pts = (try? await scrollMemoryPoints(
-          collection: col, filter: baseFilter, limit: 250, apiKey: apiKey
-        )) ?? []
-        for p in pts {
-          guard let (e, _) = decodePoint(p, collection: col) else { continue }
-          nsMap[e.namespace, default: 0] += 1
-          stateMap[e.archived ? "archived" : "active", default: 0] += 1
-          if let rk = e.recordKind, !rk.isEmpty { kindMap[rk, default: 0] += 1 }
-          for t in e.tags { tagMap[t, default: 0] += 1 }
-        }
-      }
+      let nsHits = try await facet(col, key: "namespace_path", limit: 120, filter: baseFilter, apiKey: apiKey)
+      for (v, n) in nsHits { nsMap[v, default: 0] += n }
+      let tagHits = try await facet(col, key: "tags", limit: 80, filter: baseFilter, apiKey: apiKey)
+      for (v, n) in tagHits { tagMap[v, default: 0] += n }
+      let rkHits = try await facet(col, key: "record_kind", limit: 20, filter: baseFilter, apiKey: apiKey)
+      for (v, n) in rkHits { kindMap[v, default: 0] += n }
+      let stHits = try await facet(col, key: "state", limit: 10, filter: baseFilter, apiKey: apiKey)
+      for (v, n) in stHits { stateMap[v.lowercased(), default: 0] += n }
     }
 
     func toBuckets(_ map: [String: Int], limit: Int = 80) -> [MemoryFacetBucket] {
@@ -246,94 +250,56 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     guard !content.isEmpty, content.utf8.count <= 16_384, !ns.isEmpty, ns.utf8.count <= 256 else {
       throw ArisooError.invalidData("Memory namespace and content are required.")
     }
-    guard let collection = req.collection.flatMap({ collections.contains($0) ? $0 : nil })
-      ?? collections.first
+    guard let rawCol = req.collection?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !rawCol.isEmpty
     else {
-      throw ArisooError.invalidConfig("No writable memory collection is configured.")
+      throw ArisooError.invalidConfig("Memory collection is required.")
     }
+    guard collections.contains(rawCol) else {
+      throw ArisooError.securityViolation("Memory collection '\(rawCol)' is not permitted.")
+    }
+    let collection = rawCol
     let title = (req.title?.trimmingCharacters(in: .whitespacesAndNewlines))
       .flatMap { $0.isEmpty ? nil : $0 }
       ?? Self.deriveTitle(from: content, fallback: collection)
 
-    if let cli = cliCommand, !cli.isEmpty {
-      let id = try runCLIStore(
-        cli: cli, namespace: ns, title: title, content: content,
-        tags: req.tags, recordKind: req.recordKind, evidenceRef: req.evidenceRef
+    guard let cli = cliCommand, !cli.isEmpty else {
+      throw ArisooError.securityViolation(
+        "Direct Qdrant writes are disabled. Configure cli_command to route writes through Artesian."
       )
-      let entry = MemoryEntry(
-        id: id ?? UUID(),
-        namespace: ns,
-        title: title,
-        content: content,
-        evidenceRef: req.evidenceRef,
-        revision: UUID(),
-        archived: false,
-        collection: collection,
-        tags: req.tags,
-        recordKind: req.recordKind ?? "record",
-        tier: req.tier ?? "long_term",
-        createdAt: Date.now.ISO8601Format(),
-        accessCount: 0
-      )
-      cache[entry.id] = PointRef(collection: collection, pointID: .string(entry.id.uuidString), entry: entry)
-      return entry
     }
-
-    let id = UUID()
-    let nowISO = Date.now.ISO8601Format()
-    var payload: [String: JSONValue] = [
-      "entity_kind": .string("memory"),
-      "namespace_path": .string(ns),
-      "project": .string(ns),
-      "title": .string(title),
-      "content": .string(content),
-      "state": .string("active"),
-      "archived": .bool(false),
-      "tags": .array(req.tags.map(JSONValue.string)),
-      "record_kind": .string(req.recordKind ?? "record"),
-      "tier": .string(req.tier ?? "long_term"),
-      "created_at": .string(nowISO),
-      "access_count": .integer(0),
-      "relations": .array([]),
-    ]
-    if let ev = req.evidenceRef, !ev.isEmpty {
-      payload["evidence_ref"] = .string(ev)
-    }
-    let body = JSONValue.object([
-      "points": .array([
-        .object([
-          "id": .string(id.uuidString.lowercased()),
-          "vector": .object([:]),
-          "payload": .object(payload),
-        ]),
-      ]),
-    ])
-    try await sendJSON(
-      method: "PUT",
-      path: "collections/\(encodePath(collection))/points?wait=true",
-      body: body,
-      apiKey: resolveAPIKey(),
-      errorPrefix: "Qdrant memory upsert failed"
+    let rawID = try runCLIStore(
+      cli: cli,
+      collection: collection,
+      namespace: ns,
+      title: title,
+      content: content,
+      tags: req.tags,
+      recordKind: req.recordKind,
+      evidenceRef: req.evidenceRef,
+      tier: req.tier
     )
+    let resolvedRawID = rawID?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let idSource = (resolvedRawID?.isEmpty == false ? resolvedRawID! : UUID().uuidString.lowercased())
+    let entryID = Self.uuid(for: idSource)
     let entry = MemoryEntry(
-      id: id,
+      id: entryID,
       namespace: ns,
       title: title,
       content: content,
       evidenceRef: req.evidenceRef,
-      revision: Self.uuid(for: "rev:\(id.uuidString):\(content)"),
+      revision: Self.uuid(for: "rev:\(idSource):\(content)"),
       archived: false,
       collection: collection,
       tags: req.tags,
       recordKind: req.recordKind ?? "record",
       tier: req.tier ?? "long_term",
-      createdAt: nowISO,
-      accessCount: 0
+      createdAt: Date.now.ISO8601Format(),
+      accessCount: 0,
+      nodeID: resolvedRawID
     )
-    cache[entry.id] = PointRef(
-      collection: collection,
-      pointID: .string(id.uuidString.lowercased()),
-      entry: entry
+    cache[CacheKey(collection: collection, id: entry.id)] = PointRef(
+      collection: collection, pointID: .string(idSource), entry: entry
     )
     return entry
   }
@@ -362,60 +328,53 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         throw ArisooError.invalidData("Memory revision cannot be empty.")
       }
     }
+    if req.archive != nil {
+      throw ArisooError.securityViolation(
+        "Direct archive/retract mutations via Qdrant are disabled until Artesian journal-backed CAS is enabled."
+      )
+    }
     let allowed = resolvedCollections(allowedCollections)
+    if let col = req.collection, !col.isEmpty, !allowed.contains(col) {
+      throw ArisooError.securityViolation("Memory collection '\(col)' is not permitted.")
+    }
     guard let ref = try await resolvePoint(id: req.id, preferredCollection: req.collection, allowed: allowed) else {
       throw ArisooError.notFound("Memory entry not found. Reload and retry.")
     }
     if let rev = req.revision, ref.entry.revision != rev {
       throw ArisooError.invalidData("Memory entry changed. Reload and retry.")
     }
-
-    var updated = ref.entry
-    var payloadSet: [String: JSONValue] = [:]
-    if let archive = req.archive {
-      updated.archived = archive
-      payloadSet["state"] = .string(archive ? "archived" : "active")
-      payloadSet["archived"] = .bool(archive)
+    guard let cli = cliCommand, !cli.isEmpty else {
+      throw ArisooError.securityViolation(
+        "Direct Qdrant writes are disabled. Configure cli_command to route revisions through Artesian."
+      )
     }
-    if let content = req.content {
-      updated.content = content
-      payloadSet["content"] = .string(content)
+    guard let content = req.content else {
+      throw ArisooError.securityViolation(
+        "Metadata-only direct Qdrant payload updates are disabled; supply full content to revise via Artesian."
+      )
     }
-    if let title = req.title {
-      updated.title = title
-      payloadSet["title"] = .string(title)
-    }
-    if let ns = req.namespace, !ns.isEmpty {
-      updated.namespace = ns
-      payloadSet["namespace_path"] = .string(ns)
-    }
-    if let tags = req.tags {
-      updated.tags = tags
-      payloadSet["tags"] = .array(tags.map(JSONValue.string))
-    }
-    if let rk = req.recordKind {
-      updated.recordKind = rk
-      payloadSet["record_kind"] = .string(rk)
-    }
-    if let ev = req.evidenceRef {
-      updated.evidenceRef = ev.isEmpty ? nil : ev
-      payloadSet["evidence_ref"] = ev.isEmpty ? .null : .string(ev)
-    }
-    guard !payloadSet.isEmpty else { return updated }
-
-    let body = JSONValue.object([
-      "payload": .object(payloadSet),
-      "points": .array([ref.pointID]),
-    ])
-    try await sendJSON(
-      method: "POST",
-      path: "collections/\(encodePath(ref.collection))/points/payload",
-      body: body,
-      apiKey: resolveAPIKey(),
-      errorPrefix: "Qdrant payload update failed"
+    let nodeID = ref.entry.nodeID ?? Self.idString(ref.pointID)
+    let expected = ref.entry.revision.uuidString.lowercased()
+    let returnedID = try runCLIRevise(
+      cli: cli,
+      collection: ref.collection,
+      nodeID: nodeID,
+      expected: expected,
+      content: content,
+      namespace: req.namespace ?? ref.entry.namespace
     )
-    updated.revision = UUID()
-    cache[updated.id] = PointRef(collection: ref.collection, pointID: ref.pointID, entry: updated)
+    var updated = ref.entry
+    updated.content = content
+    if let title = req.title { updated.title = title }
+    if let ns = req.namespace, !ns.isEmpty { updated.namespace = ns }
+    if let tags = req.tags { updated.tags = tags }
+    if let rk = req.recordKind { updated.recordKind = rk }
+    if let ev = req.evidenceRef { updated.evidenceRef = ev.isEmpty ? nil : ev }
+    if let returnedID, !returnedID.isEmpty { updated.nodeID = returnedID }
+    updated.revision = Self.uuid(for: "rev:\(updated.nodeID ?? nodeID):\(content)")
+    cache[CacheKey(collection: ref.collection, id: updated.id)] = PointRef(
+      collection: ref.collection, pointID: ref.pointID, entry: updated
+    )
     return updated
   }
 
@@ -423,53 +382,19 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     _ req: MemoryLinkRequest,
     allowedCollections: [String]?
   ) async throws -> MemoryEntry {
-    let allowed = resolvedCollections(allowedCollections)
-    guard let ref = try await resolvePoint(id: req.id, preferredCollection: req.collection, allowed: allowed) else {
-      throw ArisooError.notFound("Memory entry not found.")
-    }
-    var updated = ref.entry
-    let rel = MemoryRelation(
-      subject: req.subject ?? updated.title,
-      predicate: req.predicate,
-      object: req.object,
-      targetID: req.targetID
+    throw ArisooError.securityViolation(
+      "Memory link mutations are disabled on read-only Qdrant until Artesian journal-backed CAS is enabled."
     )
-    if req.remove {
-      updated.relations.removeAll { $0.predicate == rel.predicate && $0.object == rel.object }
-      if req.predicate == "supersedes", updated.supersedesID == (req.targetID ?? req.object) {
-        updated.supersedesID = nil
-      }
-    } else {
-      if !updated.relations.contains(rel) { updated.relations.append(rel) }
-      if req.predicate == "supersedes" {
-        updated.supersedesID = req.targetID ?? req.object
-      }
-    }
+  }
 
-    var payloadSet: [String: JSONValue] = [
-      "relations": .array(updated.relations.map { r in
-        var obj: [String: JSONValue] = [
-          "subject": .string(r.subject),
-          "predicate": .string(r.predicate),
-          "object": .string(r.object),
-        ]
-        if let tid = r.targetID { obj["source_node_id"] = .string(tid) }
-        return .object(obj)
-      }),
-    ]
-    if req.predicate == "supersedes" {
-      payloadSet["supersedes_id"] = updated.supersedesID.map(JSONValue.string) ?? .null
-    }
-    try await sendJSON(
-      method: "POST",
-      path: "collections/\(encodePath(ref.collection))/points/payload",
-      body: .object(["payload": .object(payloadSet), "points": .array([ref.pointID])]),
-      apiKey: resolveAPIKey(),
-      errorPrefix: "Qdrant relation update failed"
+  public func retract(
+    id: UUID,
+    collection: String?,
+    allowedCollections: [String]?
+  ) async throws -> MemoryEntry {
+    throw ArisooError.securityViolation(
+      "Memory retract mutations are disabled on read-only Qdrant until Artesian journal-backed CAS is enabled."
     )
-    updated.revision = UUID()
-    cache[updated.id] = PointRef(collection: ref.collection, pointID: ref.pointID, entry: updated)
-    return updated
   }
 
   public func graph(_ req: MemoryGraphRequest) async throws -> MemoryGraph {
@@ -494,7 +419,9 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   public func telemetry(collections requested: [String]?) async throws -> MemoryStoreTelemetry {
     let apiKey = resolveAPIKey()
     let targetCols = resolvedCollections(requested).sorted()
-    let allFilter = JSONValue.object([:])
+    let baseFilter = Self.buildQdrantFilter(
+      namespace: nil, tag: nil, recordKind: nil, state: "all", textQuery: nil
+    )
     var colCounts: [String: Int] = [:]
     var totalPoints = 0
     var stateMap: [String: Int] = [:]
@@ -507,21 +434,21 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
 
     // Only call /facet on indexed payload fields (never `tier`).
     for col in targetCols {
-      let count = (try? await countMemoryPoints(collection: col, filter: allFilter, apiKey: apiKey)) ?? 0
+      let count = try await countMemoryPoints(collection: col, filter: baseFilter, apiKey: apiKey)
       colCounts[col] = count
       totalPoints += count
 
-      if let hits = try? await facet(col, key: "state", limit: 16, filter: allFilter, apiKey: apiKey) {
-        for (v, n) in hits { stateMap[v.lowercased(), default: 0] += n }
+      for (v, n) in try await facet(col, key: "state", limit: 16, filter: baseFilter, apiKey: apiKey) {
+        stateMap[v.lowercased(), default: 0] += n
       }
-      if let hits = try? await facet(col, key: "record_kind", limit: 24, filter: allFilter, apiKey: apiKey) {
-        for (v, n) in hits { recordKindMap[v, default: 0] += n }
+      for (v, n) in try await facet(col, key: "record_kind", limit: 24, filter: baseFilter, apiKey: apiKey) {
+        recordKindMap[v, default: 0] += n
       }
-      if let hits = try? await facet(col, key: "entity_kind", limit: 16, filter: allFilter, apiKey: apiKey) {
-        for (v, n) in hits { entityKindMap[v, default: 0] += n }
+      for (v, n) in try await facet(col, key: "entity_kind", limit: 16, filter: baseFilter, apiKey: apiKey) {
+        entityKindMap[v, default: 0] += n
       }
-      if let hits = try? await facet(col, key: "scope", limit: 24, filter: allFilter, apiKey: apiKey) {
-        for (v, n) in hits { scopeMap[v, default: 0] += n }
+      for (v, n) in try await facet(col, key: "scope", limit: 24, filter: baseFilter, apiKey: apiKey) {
+        scopeMap[v, default: 0] += n
       }
 
       let sample = await sampleTierAndDream(collection: col, apiKey: apiKey)
@@ -561,10 +488,12 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   public func streamCollectionCounts(collections requested: [String]?) async throws -> [String: Int] {
     let apiKey = resolveAPIKey()
     let targetCols = resolvedCollections(requested).sorted()
-    let allFilter = JSONValue.object([:])
+    let baseFilter = Self.buildQdrantFilter(
+      namespace: nil, tag: nil, recordKind: nil, state: "all", textQuery: nil
+    )
     var counts: [String: Int] = [:]
     for col in targetCols {
-      counts[col] = (try? await countMemoryPoints(collection: col, filter: allFilter, apiKey: apiKey)) ?? 0
+      counts[col] = try await countMemoryPoints(collection: col, filter: baseFilter, apiKey: apiKey)
     }
     return counts
   }
@@ -578,13 +507,12 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       "limit": .integer(200),
       "with_payload": .array([
         .string("tier"), .string("is_dream"), .string("tags"), .string("metadata"),
+        .string("entity_kind"), .string("kind"), .string("node_id"),
       ]),
       "with_vector": .bool(false),
-      "filter": .object([
-        "must": .array([
-          .object(["key": .string("entity_kind"), "match": .object(["value": .string("memory")])]),
-        ]),
-      ]),
+      "filter": Self.buildQdrantFilter(
+        namespace: nil, tag: nil, recordKind: nil, state: "all", textQuery: nil
+      ),
     ])
     var tiers: [String: Int] = [:]
     var dreams = 0
@@ -599,9 +527,13 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let decoded = try? JSONDecoder().decode(JSONValue.self, from: data),
     let points = decoded.objectValue?["result"]?.objectValue?["points"]?.arrayValue
     {
-      sampled = points.count
       for point in points {
-        guard let payload = point.objectValue?["payload"]?.objectValue else { continue }
+        guard case .object(let obj) = point,
+          let rawID = obj["id"],
+          case .object(let payload) = obj["payload"],
+          Self.isMemoryPlanePoint(rawID: rawID, payload: payload)
+        else { continue }
+        sampled += 1
         let tier = payload["tier"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let tier, !tier.isEmpty { tiers[tier, default: 0] += 1 }
         let meta = payload["metadata"]?.objectValue
@@ -630,12 +562,22 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     preferredCollection: String?,
     allowed: [String]
   ) async throws -> PointRef? {
-    if let hit = cache[id], allowed.contains(hit.collection) {
-      return hit
+    if let preferredCollection, !preferredCollection.isEmpty {
+      guard allowed.contains(preferredCollection) else { return nil }
+      if let hit = cache[CacheKey(collection: preferredCollection, id: id)] {
+        return hit
+      }
+    } else {
+      for col in allowed {
+        if let hit = cache[CacheKey(collection: col, id: id)] {
+          return hit
+        }
+      }
     }
+
     let searchOrder: [String]
-    if let preferredCollection, allowed.contains(preferredCollection) {
-      searchOrder = [preferredCollection] + allowed.filter { $0 != preferredCollection }
+    if let preferredCollection, !preferredCollection.isEmpty {
+      searchOrder = [preferredCollection]
     } else {
       searchOrder = allowed
     }
@@ -659,13 +601,35 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       let (entry, rawID) = decodePoint(first, collection: col)
       else { continue }
       let ref = PointRef(collection: col, pointID: rawID, entry: entry)
-      cache[entry.id] = ref
+      cache[CacheKey(collection: col, id: entry.id)] = ref
       return ref
     }
     return nil
   }
 
-  private static func buildQdrantFilter(
+  /// Includes `entity_kind` in `{"memory", "okf_concept"}` (or legacy absent `entity_kind`),
+  /// while excluding `__artesian_compat`, `artesian.compat`, `control`, and `evidence_chunk`.
+  static func isMemoryPlanePoint(rawID: JSONValue, payload: [String: JSONValue]) -> Bool {
+    let rawIDStr = idString(rawID).trimmingCharacters(in: .whitespacesAndNewlines)
+    if rawIDStr == "__artesian_compat" { return false }
+    if payload["node_id"]?.stringValue == "__artesian_compat" { return false }
+    if payload["id"]?.stringValue == "__artesian_compat" { return false }
+
+    let kind = payload["kind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if let kind, ["artesian.compat", "control", "evidence_chunk"].contains(kind) {
+      return false
+    }
+
+    let entityKind = payload["entity_kind"]?.stringValue?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    if let entityKind, !entityKind.isEmpty {
+      return entityKind == "memory" || entityKind == "okf_concept"
+    }
+    return true
+  }
+
+  static func buildQdrantFilter(
     namespace: String?,
     tag: String?,
     recordKind: String?,
@@ -673,14 +637,46 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     textQuery: String?
   ) -> JSONValue {
     var must: [JSONValue] = [
-      .object(["key": .string("entity_kind"), "match": .object(["value": .string("memory")])]),
+      .object([
+        "should": .array([
+          .object([
+            "key": .string("entity_kind"),
+            "match": .object(["any": .array([.string("memory"), .string("okf_concept")])]),
+          ]),
+          .object(["is_empty": .object(["key": .string("entity_kind")])]),
+        ]),
+      ]),
     ]
-    var mustNot: [JSONValue] = []
+    var mustNot: [JSONValue] = [
+      .object([
+        "key": .string("entity_kind"),
+        "match": .object(["any": .array([
+          .string("control"),
+          .string("evidence_chunk"),
+          .string("artesian.compat"),
+        ])]),
+      ]),
+      .object([
+        "key": .string("kind"),
+        "match": .object(["any": .array([
+          .string("artesian.compat"),
+          .string("control"),
+          .string("evidence_chunk"),
+        ])]),
+      ]),
+      .object(["key": .string("id"), "match": .object(["value": .string("__artesian_compat")])]),
+      .object(["key": .string("node_id"), "match": .object(["value": .string("__artesian_compat")])]),
+    ]
     switch state.lowercased() {
     case "archived":
       must.append(.object(["key": .string("state"), "match": .object(["value": .string("archived")])]))
+    case "retracted":
+      must.append(.object(["key": .string("state"), "match": .object(["value": .string("retracted")])]))
     case "active":
-      mustNot.append(.object(["key": .string("state"), "match": .object(["value": .string("archived")])]))
+      mustNot.append(.object([
+        "key": .string("state"),
+        "match": .object(["any": .array([.string("archived"), .string("retracted")])]),
+      ]))
     default:
       break
     }
@@ -708,9 +704,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         "match": .object(["text": .string(textQuery)]),
       ]))
     }
-    var obj: [String: JSONValue] = ["must": .array(must)]
-    if !mustNot.isEmpty { obj["must_not"] = .array(mustNot) }
-    return .object(obj)
+    return .object(["must": .array(must), "must_not": .array(mustNot)])
   }
 
   private func scrollMemoryPoints(
@@ -719,21 +713,43 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     limit: Int,
     apiKey: String?
   ) async throws -> [JSONValue] {
-    let body = JSONValue.object([
-      "limit": .integer(Int64(limit)),
-      "with_payload": .bool(true),
-      "with_vector": .bool(false),
-      "filter": filter,
-    ])
-    let data = try await sendJSON(
-      method: "POST",
-      path: "collections/\(encodePath(collection))/points/scroll",
-      body: body,
-      apiKey: apiKey,
-      errorPrefix: "Qdrant scroll failed for '\(collection)'"
-    )
-    let decoded = try JSONDecoder().decode(JSONValue.self, from: data)
-    return decoded.objectValue?["result"]?.objectValue?["points"]?.arrayValue ?? []
+    let target = max(1, limit)
+    var collected: [JSONValue] = []
+    var nextOffset: JSONValue? = nil
+    var seenOffsets = Set<String>()
+    let maxPages = 100
+
+    for _ in 0..<maxPages {
+      let remaining = target - collected.count
+      guard remaining > 0 else { break }
+      let pageSize = min(remaining, 250)
+      var reqObj: [String: JSONValue] = [
+        "limit": .integer(Int64(pageSize)),
+        "with_payload": .bool(true),
+        "with_vector": .bool(false),
+        "filter": filter,
+      ]
+      if let nextOffset, nextOffset != .null {
+        reqObj["offset"] = nextOffset
+      }
+      let data = try await sendJSON(
+        method: "POST",
+        path: "collections/\(encodePath(collection))/points/scroll",
+        body: .object(reqObj),
+        apiKey: apiKey,
+        errorPrefix: "Qdrant scroll failed for '\(collection)'"
+      )
+      let decoded = try JSONDecoder().decode(JSONValue.self, from: data)
+      let resultObj = decoded.objectValue?["result"]?.objectValue
+      let points = resultObj?["points"]?.arrayValue ?? []
+      if points.isEmpty { break }
+      collected.append(contentsOf: points)
+      guard let cursor = resultObj?["next_page_offset"], cursor != .null else { break }
+      let cursorKey = Self.idString(cursor)
+      guard seenOffsets.insert(cursorKey).inserted else { break }
+      nextOffset = cursor
+    }
+    return collected
   }
 
   private func countMemoryPoints(
@@ -786,7 +802,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   private func decodePoint(_ point: JSONValue, collection: String) -> (MemoryEntry, JSONValue)? {
     guard case .object(let obj) = point,
       let rawID = obj["id"],
-      case .object(let payload) = obj["payload"]
+      case .object(let payload) = obj["payload"],
+      Self.isMemoryPlanePoint(rawID: rawID, payload: payload)
     else { return nil }
     let content = payload["content"]?.stringValue ?? ""
     let ns = payload["namespace_path"]?.stringValue
@@ -820,6 +837,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let accessCount = payload["access_count"]?.intValue
     let nodeID = payload["node_id"]?.stringValue ?? payload["source_node_id"]?.stringValue
     let supersedesID = payload["supersedes_id"]?.stringValue
+    // ARI-01: `source_node_id` is the asserting source, NOT `target_id`.
     let relations: [MemoryRelation] = (payload["relations"]?.arrayValue ?? []).compactMap { item in
       guard let ro = item.objectValue,
         let pred = ro["predicate"]?.stringValue,
@@ -829,7 +847,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         subject: ro["subject"]?.stringValue ?? title,
         predicate: pred,
         object: objVal,
-        targetID: ro["source_node_id"]?.stringValue ?? ro["target_id"]?.stringValue
+        targetID: ro["target_id"]?.stringValue,
+        sourceNodeID: ro["source_node_id"]?.stringValue
       )
     }
     let entry = MemoryEntry(
@@ -859,30 +878,64 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
 
   private func runCLIStore(
     cli: String,
+    collection: String,
     namespace: String,
     title: String,
     content: String,
     tags: [String],
     recordKind: String?,
-    evidenceRef: String?
-  ) throws -> UUID? {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: cli)
-    var args = ["memory", "store", "--project", namespace, "--title", title]
+    evidenceRef: String?,
+    tier: String?
+  ) throws -> String? {
+    var args = ["memory", "store", "--collection", collection, "--project", namespace, "--title", title]
     for tag in tags where !tag.isEmpty {
       args += ["--tag", tag]
     }
     if let recordKind, !recordKind.isEmpty {
-      args += ["--concept-type", recordKind]
+      args += ["--record-kind", recordKind]
     }
     if let evidenceRef, !evidenceRef.isEmpty {
-      args += ["--source", evidenceRef]
+      args += ["--evidence-ref", evidenceRef]
+    }
+    if let tier, !tier.isEmpty {
+      args += ["--tier", tier]
     }
     let defaultCfg = ("~/.config/artesian/artesian.toml" as NSString).expandingTildeInPath
     if FileManager.default.fileExists(atPath: defaultCfg) {
       args += ["--config", defaultCfg]
     }
     args.append(content)
+    let outData = try executeCLI(cli: cli, args: args, errorPrefix: "Memory CLI store failed.")
+    return Self.extractRawMemoryID(from: outData)
+  }
+
+  private func runCLIRevise(
+    cli: String,
+    collection: String,
+    nodeID: String,
+    expected: String,
+    content: String,
+    namespace: String
+  ) throws -> String? {
+    var args = [
+      "memory", "revise",
+      "--collection", collection,
+      "--project", namespace,
+      "--expected", expected,
+      "--request-id", UUID().uuidString.lowercased(),
+    ]
+    let defaultCfg = ("~/.config/artesian/artesian.toml" as NSString).expandingTildeInPath
+    if FileManager.default.fileExists(atPath: defaultCfg) {
+      args += ["--config", defaultCfg]
+    }
+    args += [nodeID, content]
+    let outData = try executeCLI(cli: cli, args: args, errorPrefix: "Memory CLI revise failed.")
+    return Self.extractRawMemoryID(from: outData)
+  }
+
+  private func executeCLI(cli: String, args: [String], errorPrefix: String) throws -> Data {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: cli)
     proc.arguments = args
     let outPipe = Pipe()
     let errPipe = Pipe()
@@ -894,17 +947,35 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     proc.waitUntilExit()
     guard proc.terminationStatus == 0 else {
       let msg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-      throw ArisooError.executionFailed(msg.isEmpty ? "Memory CLI store failed." : msg)
+      throw ArisooError.executionFailed(msg.isEmpty ? errorPrefix : msg)
     }
-    let text = String(decoding: outData, as: UTF8.self)
-    if let json = try? JSONDecoder().decode(JSONValue.self, from: outData),
-      let idStr = json.objectValue?["id"]?.stringValue,
-      let uuid = UUID(uuidString: idStr)
+    return outData
+  }
+
+  /// Preserves raw 64-hex `MemoryId` or UUID strings without coercing via `UUID(uuidString:)`.
+  static func extractRawMemoryID(from data: Data) -> String? {
+    if let json = try? JSONDecoder().decode(JSONValue.self, from: data),
+      let obj = json.objectValue
     {
-      return uuid
+      for key in ["memory_id", "node_id", "id"] {
+        if let idStr = obj[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !idStr.isEmpty
+        {
+          return idStr
+        }
+      }
     }
-    return text.split(whereSeparator: { $0.isWhitespace || $0 == "\"" || $0 == "'" })
-      .compactMap { UUID(uuidString: String($0)) }.first
+    let text = String(decoding: data, as: UTF8.self)
+    for token in text.split(whereSeparator: { $0.isWhitespace || $0 == "\"" || $0 == "'" || $0 == "," }) {
+      let s = String(token)
+      if s.count == 64 && s.allSatisfy(\.isHexDigit) {
+        return s.lowercased()
+      }
+      if UUID(uuidString: s) != nil {
+        return s.lowercased()
+      }
+    }
+    return nil
   }
 
   @discardableResult

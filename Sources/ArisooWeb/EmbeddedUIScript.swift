@@ -369,6 +369,7 @@ enum EmbeddedUIScript {
         wbFlowFit: false,
         wbQueryResult: null,
         wbQueryError: null,
+        wbQueryErrorStatus: null,
         wbExplainResult: null,
         wbDiff: null,
         wbSortCol: -1,
@@ -414,6 +415,7 @@ enum EmbeddedUIScript {
         memUnlocked: true,
         memUnlockedViaToken: false,
         memLockedCols: [],
+        memSupportsLinkAndRetract: true,
         memFacets: null,
         memItems: [],
         memSelectedId: null,
@@ -1670,16 +1672,22 @@ enum EmbeddedUIScript {
         const host = byId('wb-catalog-lb');
         if (!host) return;
         const primary = state.health?.catalog_alias || 'lake';
+        const isLocked = !state.memUnlocked && state.memLockedCols.length > 0;
         const derived = [primary];
-        (state.tenants || []).forEach(t => {
-          if (t && t !== 'shared') {
-            const c = t.startsWith('lake_') ? t : 'lake_' + t;
-            if (!derived.includes(c)) derived.push(c);
-          }
-        });
-        const list = state.wbCatalogs.length ? state.wbCatalogs : derived;
+        if (!isLocked) {
+          (state.tenants || []).forEach(t => {
+            if (t && t !== 'shared') {
+              const c = t.startsWith('lake_') ? t : 'lake_' + t;
+              if (!derived.includes(c)) derived.push(c);
+            }
+          });
+        }
+        const list = isLocked
+          ? [primary]
+          : (state.wbCatalogs.length ? state.wbCatalogs : derived);
         if (!state.wbCatalog || !list.includes(state.wbCatalog)) {
           state.wbCatalog = list[0] || primary;
+          colCache.clear();
         }
         mountListbox(
           host,
@@ -1765,7 +1773,31 @@ enum EmbeddedUIScript {
             frag.append(det);
           });
           tree.replaceChildren(frag);
-        } catch (e) { if (req === catTreeReq) emptyBox(tree, 'Catalog error', e.message); }
+        } catch (e) {
+          if (req !== catTreeReq) return;
+          if (e?.status === 403 || /locked/i.test(e?.message || '')) {
+            const primary = state.health?.catalog_alias || 'lake';
+            const box = el('div', null, 'empty-state');
+            box.append(el('strong', 'Catalog locked'), el('p', e.message || 'Unlock to inspect tenant catalogs.', 'muted'));
+            const actions = el('div', null, 'toolbar');
+            actions.style.justifyContent = 'center';
+            const ub = el('button', 'Unlock', 'btn capsule prominent sm'); ub.type = 'button';
+            ub.addEventListener('click', () => openUnlockDrawer({
+              reason: 'Unlock this session to inspect tenant catalogs.',
+              onUnlocked: () => { state.memUnlocked = true; state.memLockedCols = []; colCache.clear(); loadWbCatalog(); },
+            }));
+            actions.append(ub);
+            if (state.wbCatalog && state.wbCatalog !== primary) {
+              const sw = el('button', `Switch to ${primary}`, 'btn capsule sm'); sw.type = 'button';
+              sw.addEventListener('click', () => { state.wbCatalog = primary; colCache.clear(); loadWbCatalog(); });
+              actions.append(sw);
+            }
+            box.append(actions);
+            tree.replaceChildren(box);
+          } else {
+            emptyBox(tree, 'Catalog error', e.message);
+          }
+        }
       }
 
       function renderWbTabs() {
@@ -1851,10 +1883,27 @@ enum EmbeddedUIScript {
           if (state.wbQueryError) {
             const card = el('div', null, 'wb-error-card');
             const head = el('div', null, 'wb-error-head');
-            head.append(el('span', 'Query Error'));
+            const isLockedErr = state.wbQueryErrorStatus === 403 || /locked/i.test(state.wbQueryError);
+            head.append(el('span', isLockedErr ? 'Catalog Locked' : 'Query Error'));
+            const headActs = el('div', null, 'toolbar');
+            if (isLockedErr) {
+              const ub = el('button', 'Unlock', 'btn capsule prominent sm'); ub.type = 'button';
+              ub.addEventListener('click', () => openUnlockDrawer({
+                reason: 'Unlock this session to query tenant catalogs.',
+                onUnlocked: () => {
+                  state.memUnlocked = true;
+                  state.memLockedCols = [];
+                  colCache.clear();
+                  loadWbCatalog();
+                  runWbSQL();
+                },
+              }));
+              headActs.append(ub);
+            }
             const copyBtn = el('button', 'Copy Error', 'btn capsule sm'); copyBtn.type = 'button';
             copyBtn.addEventListener('click', () => copyText(state.wbQueryError, 'Copied error'));
-            head.append(copyBtn);
+            headActs.append(copyBtn);
+            head.append(headActs);
             card.append(head, el('pre', state.wbQueryError, 'wb-error-msg'));
             main.append(card);
             body.replaceChildren(main);
@@ -2172,6 +2221,7 @@ enum EmbeddedUIScript {
         } catch (e) {
           state.wbQueryResult = null;
           state.wbQueryError = e.message || 'Database error';
+          state.wbQueryErrorStatus = e?.status || null;
           state.wbOut = 'results';
           byId('wb-receipt').textContent = 'Error';
           renderWbLower();
@@ -2204,6 +2254,7 @@ enum EmbeddedUIScript {
           renderWbLower();
         } catch (e) {
           state.wbQueryError = e.message || 'Explain error';
+          state.wbQueryErrorStatus = e?.status || null;
           state.wbOut = 'results';
           byId('wb-receipt').textContent = 'Error';
           renderWbLower();
@@ -5312,14 +5363,27 @@ enum EmbeddedUIScript {
 
         const foot = el('div', null, 'insp-foot');
         const editBtn = el('button', 'Edit', 'btn sm'); editBtn.type = 'button'; editBtn.addEventListener('click', () => openMemoryEditDrawer(m));
-        const linkBtn = el('button', 'Link', 'btn sm'); linkBtn.type = 'button'; linkBtn.addEventListener('click', () => openMemoryLinkDrawer(m));
+        const linkBtn = el('button', 'Link', 'btn sm'); linkBtn.type = 'button';
+        if (state.memSupportsLinkAndRetract === false) {
+          linkBtn.disabled = true;
+          linkBtn.hidden = true;
+          linkBtn.title = 'Link mutations require Artesian journal-backed CAS.';
+        } else {
+          linkBtn.addEventListener('click', () => openMemoryLinkDrawer(m));
+        }
         const graphBtn = el('button', 'Show in Graph', 'btn sm'); graphBtn.type = 'button';
         graphBtn.addEventListener('click', () => {
           if (sheetState?.kind === 'mem-reader') closeSheet(true);
           state.memView = 'graph'; state.memGraphFocus = m.id; state.memSelectedId = m.id; renderMemory();
         });
         const archBtn = el('button', m.archived ? 'Restore' : 'Archive', m.archived ? 'btn prominent sm' : 'btn danger sm'); archBtn.type = 'button';
-        archBtn.addEventListener('click', () => { state.memConfirmId = m.id; renderMemoryInspector(detail); });
+        if (state.memSupportsLinkAndRetract === false) {
+          archBtn.disabled = true;
+          archBtn.hidden = true;
+          archBtn.title = 'Retract/archive mutations require Artesian journal-backed CAS.';
+        } else {
+          archBtn.addEventListener('click', () => { state.memConfirmId = m.id; renderMemoryInspector(detail); });
+        }
         foot.append(editBtn, linkBtn, graphBtn, archBtn);
         parts.push(foot);
 
@@ -5462,14 +5526,24 @@ enum EmbeddedUIScript {
         tok.placeholder = 'Paste unlock token…';
         tok.setAttribute('autocomplete', 'current-password');
         tL.append(tok);
+        const remRow = el('label');
+        remRow.style.display = 'flex'; remRow.style.alignItems = 'center'; remRow.style.gap = '8px'; remRow.style.fontSize = 'var(--text-sub)';
+        const remCb = el('input'); remCb.type = 'checkbox'; remCb.checked = true;
+        remRow.append(remCb, el('span', 'Keep unlocked in this browser (1 year)'));
         const errBox = el('div', '', 'mem-unlock-err'); errBox.hidden = true;
         const sub = el('button', 'Unlock', 'btn prominent sm'); sub.type = 'submit';
-        f.append(tL, errBox, sub);
+        f.append(tL, remRow, errBox, sub);
         f.addEventListener('submit', async e => {
           e.preventDefault(); sub.disabled = true; errBox.hidden = true;
           try {
-            await api('memory/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: tok.value.trim() }) });
+            await api('memory/unlock', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ token: tok.value.trim(), remember: remCb.checked }),
+            });
             state.memUnlockedViaToken = true;
+            state.memUnlocked = true;
+            state.memLockedCols = [];
             closeDrawer(); toast('Session unlocked');
             if (typeof opts.onUnlocked === 'function') opts.onUnlocked();
             else renderMemory();
@@ -5906,12 +5980,16 @@ enum EmbeddedUIScript {
         if (state.memKind) qQs.set('record_kind', state.memKind);
 
         try {
-          const calls = [api('memory/facets?' + fQs), api('memory?' + qQs)];
+          const calls = [api('memory/facets?' + fQs), api('memory?' + qQs), api('memory/status')];
           const needTelemetry = state.memView === 'telemetry' || state.memView === 'timeline';
           if (needTelemetry) calls.push(api('memory/telemetry'));
           const results = await Promise.allSettled(calls);
-          const fRes = results[0], pRes = results[1], tRes = results[2];
+          const fRes = results[0], pRes = results[1], sRes = results[2], tRes = results[3];
           if (seq !== state.memoryRenderSeq) return;
+          if (sRes && sRes.status === 'fulfilled' && sRes.value) {
+            state.memSupportsLinkAndRetract = sRes.value.supportsLinkAndRetract !== false;
+            if (sRes.value.unlock_hint) state.unlockHint = sRes.value.unlock_hint;
+          }
           if (pRes.status === 'rejected') {
             const e = pRes.reason;
             if (e?.status === 404 || e?.status === 400) emptyBox(list, 'Memory store not configured', 'Attach a MemoryStoreProvider in your daemon config to browse context entries.');
@@ -6128,6 +6206,7 @@ enum EmbeddedUIScript {
       const SET_SECTIONS = [
         ['tenants', 'Tenants'],
         ['access', 'Access & MCP'],
+        ['private-session', 'Private Session'],
         ['connectors', 'Connectors'],
         ['secrets', 'Secrets'],
         ['vars', 'Variables'],
@@ -6471,6 +6550,128 @@ enum EmbeddedUIScript {
           });
           body.classList.add('card-mode');
           body.replaceChildren(grid);
+        } else if (state.setSec === 'private-session') {
+          byId('set-heading').textContent = 'Private Session';
+          const [psR, stR] = await Promise.allSettled([
+            api('settings/private-session'),
+            api('memory/status'),
+          ]);
+          if (seq !== state.opsRenderSeq) return;
+          const memSt = stR.status === 'fulfilled' ? stR.value : {};
+          const ps = psR.status === 'fulfilled' ? psR.value : null;
+          const privCols = (ps?.private_collections || memSt.privateCollections || []).slice();
+          const keptCols = new Set(ps?.kept_open_collections || memSt.keptOpenCollections || []);
+          const lockedCols = ps ? (ps.locked_collections || []) : (memSt.lockedCollections || []);
+          const keepEnabled = Boolean(ps ? ps.keep_open_enabled : memSt.keepOpenEnabled);
+          const isUnlocked = ps ? true : Boolean(memSt.unlocked);
+          const statusLabel = isUnlocked
+            ? (ps?.unlock_method ? `Unlocked (${ps.unlock_method})` : 'Unlocked')
+            : (keptCols.size ? `Partially Unlocked (${keptCols.size} kept open)` : 'Locked');
+
+          const stack = el('div', null, 'pwa-stack');
+          const statusCard = el('section', null, 'pwa-card');
+          statusCard.append(el('h3', 'Session Status'));
+          const kv = el('div', null, 'kv-rows');
+          [
+            ['State', statusLabel],
+            ['Private collections', privCols.join(', ') || 'None configured'],
+            ['Currently locked', lockedCols.join(', ') || 'None'],
+            ['Kept open', Array.from(keptCols).join(', ') || 'None'],
+          ].forEach(([k, v]) => {
+            const r = el('div', null, 'pwa-row');
+            r.append(el('span', k, 'muted'), el('span', v, 'mono'));
+            kv.append(r);
+          });
+          statusCard.append(kv);
+
+          const quickActs = el('div', null, 'pwa-actions');
+          const unlockNowBtn = el('button', 'Unlock now', 'btn capsule prominent sm'); unlockNowBtn.type = 'button';
+          unlockNowBtn.addEventListener('click', () => openUnlockDrawer({
+            reason: 'Enter your unlock token to unlock private collections in this browser.',
+            onUnlocked: renderSettings,
+          }));
+          const lockNowBtn = el('button', 'Lock now', 'btn capsule danger sm'); lockNowBtn.type = 'button';
+          lockNowBtn.addEventListener('click', async () => {
+            try {
+              stopMemStream();
+              await api('memory/lock', { method: 'POST' });
+              state.memUnlocked = false;
+              state.memUnlockedViaToken = false;
+              purgeRuntimeCache();
+              toast('Private session locked');
+              renderSettings();
+            } catch (e) { toast(e.message, true); }
+          });
+          quickActs.append(unlockNowBtn, lockNowBtn);
+          statusCard.append(quickActs);
+
+          const formCard = el('section', null, 'pwa-card');
+          formCard.append(
+            el('h3', 'Keep Open Policy'),
+            el('p', 'Selected private collections stay open across restarts until you click Lock now.', 'muted')
+          );
+          const f = el('form'); f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '10px';
+          const toggleRow = el('label');
+          toggleRow.style.display = 'flex'; toggleRow.style.alignItems = 'center'; toggleRow.style.gap = '8px';
+          const keepCb = el('input'); keepCb.type = 'checkbox'; keepCb.checked = keepEnabled;
+          toggleRow.append(keepCb, el('span', 'Keep unlocked collections open until manually locked'));
+          f.append(toggleRow);
+
+          const colChecks = [];
+          if (privCols.length) {
+            const box = el('div'); box.style.display = 'flex'; box.style.flexDirection = 'column'; box.style.gap = '6px';
+            box.append(el('span', 'Collections to keep open', 'kv-k'));
+            privCols.forEach(c => {
+              const row = el('label');
+              row.style.display = 'flex'; row.style.alignItems = 'center'; row.style.gap = '8px';
+              const cb = el('input'); cb.type = 'checkbox'; cb.value = c; cb.checked = keptCols.has(c);
+              row.append(cb, el('span', c, 'mono'));
+              box.append(row);
+              colChecks.push(cb);
+            });
+            f.append(box);
+          }
+
+          let tokInput = null;
+          if (!ps) {
+            const tL = el('label', 'Unlock token (required while locked)', 'field');
+            tokInput = el('input', null, 'input mono');
+            tokInput.type = 'password';
+            tokInput.placeholder = 'Paste unlock token…';
+            tokInput.setAttribute('autocomplete', 'current-password');
+            tL.append(tokInput);
+            f.append(tL);
+          }
+          const errBox = el('div', '', 'mem-unlock-err'); errBox.hidden = true;
+          const saveBtn = el('button', 'Save Private Session Settings', 'btn prominent sm'); saveBtn.type = 'submit';
+          f.append(errBox, saveBtn);
+          f.addEventListener('submit', async e => {
+            e.preventDefault(); saveBtn.disabled = true; errBox.hidden = true;
+            try {
+              const selected = colChecks.filter(c => c.checked).map(c => c.value);
+              const payload = {
+                keep_open_enabled: keepCb.checked,
+                kept_open_collections: selected,
+                remember: true,
+              };
+              if (tokInput && tokInput.value.trim()) payload.token = tokInput.value.trim();
+              await api('settings/private-session', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+              });
+              toast('Private session settings saved');
+              renderSettings();
+            } catch (err) {
+              errBox.textContent = err.message || 'Failed to save settings';
+              errBox.hidden = false;
+            } finally { saveBtn.disabled = false; }
+          });
+          formCard.append(f);
+
+          stack.append(statusCard, formCard);
+          body.classList.add('card-mode');
+          body.replaceChildren(stack);
         } else if (state.setSec === 'connectors') {
           byId('set-heading').textContent = 'Connectors (Read-Only)';
           const renderConnList = () => {
@@ -6969,10 +7170,14 @@ enum EmbeddedUIScript {
           renderAssets(); updateRailDots();
         },
         async workbench() {
-          if (!state.health || !state.tenants.length) {
-            const [hR, tR] = await Promise.allSettled([api('health'), api('tenants')]);
-            if (hR.status === 'fulfilled') state.health = hR.value;
-            if (tR.status === 'fulfilled' && Array.isArray(tR.value)) state.tenants = tR.value;
+          const [hR, tR, msR] = await Promise.allSettled([api('health'), api('tenants'), api('memory/status')]);
+          if (hR.status === 'fulfilled') state.health = hR.value;
+          if (tR.status === 'fulfilled' && Array.isArray(tR.value)) state.tenants = tR.value;
+          if (msR.status === 'fulfilled' && msR.value) {
+            state.memUnlocked = msR.value.unlocked !== false;
+            state.memLockedCols = msR.value.lockedCollections || [];
+            state.memSupportsLinkAndRetract = msR.value.supportsLinkAndRetract !== false;
+            if (msR.value.unlock_hint) state.unlockHint = msR.value.unlock_hint;
           }
           renderWbCatalogPicker();
           loadWbCatalog();

@@ -425,31 +425,77 @@ struct LiveWebBackend: ArisooWebBackend {
     config.memory?.privateCollections ?? []
   }
 
+  private var privateSessionFileURL: URL {
+    URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+      .appendingPathComponent("private-session.json")
+  }
+
+  func privateSessionSettings() async -> PrivateSessionSettings {
+    let url = privateSessionFileURL
+    guard let data = try? Data(contentsOf: url),
+      let decoded = try? JSONDecoder().decode(PrivateSessionSettings.self, from: data)
+    else {
+      return PrivateSessionSettings()
+    }
+    let allowed = Set(privateMemoryCollections)
+    let filtered = decoded.keptOpenCollections.filter { allowed.contains($0) }.sorted()
+    return PrivateSessionSettings(
+      keptOpenCollections: filtered,
+      keepOpenEnabled: decoded.keepOpenEnabled && !filtered.isEmpty
+    )
+  }
+
+  func updatePrivateSessionSettings(
+    _ settings: PrivateSessionSettings
+  ) async throws -> PrivateSessionSettings {
+    let allowed = Set(privateMemoryCollections)
+    let invalid = settings.keptOpenCollections.filter { !allowed.contains($0) }
+    guard invalid.isEmpty else {
+      throw ArisooError.invalidConfig(
+        "Unknown private collection(s): \(invalid.sorted().joined(separator: ", "))."
+      )
+    }
+    let cleanCols = Array(Set(settings.keptOpenCollections)).sorted()
+    let normalized = PrivateSessionSettings(
+      keptOpenCollections: cleanCols,
+      keepOpenEnabled: settings.keepOpenEnabled && !cleanCols.isEmpty
+    )
+    let url = privateSessionFileURL
+    let dir = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let data = try JSONEncoder().encode(normalized)
+    try AtomicFile.write(data, to: url, permissions: 0o600)
+    return normalized
+  }
+
   func verifyMemoryUnlockToken(_ token: String) async -> Bool {
-    guard !token.isEmpty, let secretName = config.memory?.unlockSecret, !secretName.isEmpty else {
+    guard let secretName = config.memory?.unlockSecret, !secretName.isEmpty else {
       return false
+    }
+    if let rawEntry = try? config.makeKeychainProvider().rawSecret(named: secretName) {
+      return MacOSKeychainProvider.verifyUnlockToken(
+        token,
+        decoded: rawEntry.decoded,
+        raw: rawEntry.raw,
+        decodeBase64: rawEntry.decodeBase64
+      )
     }
     guard let expected = try? config.makeSecretProvider().secret(named: secretName),
       !expected.isEmpty
     else {
       return false
     }
-    let actualBytes = Array(token.utf8)
-    let expectedBytes = Array(expected.utf8)
-    guard actualBytes.count == expectedBytes.count else { return false }
-    return actualBytes.withUnsafeBytes { left in
-      expectedBytes.withUnsafeBytes { right in
-        timingsafe_bcmp(left.baseAddress, right.baseAddress, left.count) == 0
-      }
-    }
+    return MacOSKeychainProvider.verifyUnlockToken(token, decoded: expected)
   }
 
   func memorySessionSigningKey() async -> Data? {
     if let secretName = config.memory?.unlockSecret, !secretName.isEmpty,
-      let secret = try? config.makeSecretProvider().secret(named: secretName),
-      !secret.isEmpty
+      let secret = try? config.makeSecretProvider().secret(named: secretName)
     {
-      return Data(SHA256.hash(data: Data(("arisoo-memory-session:" + secret).utf8)))
+      let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty {
+        return Data(SHA256.hash(data: Data(("arisoo-memory-session:" + trimmed).utf8)))
+      }
     }
     return ephemeralMemorySigningKey
   }
@@ -618,6 +664,33 @@ struct LiveWebBackend: ArisooWebBackend {
       ]
       if let targetModel = entry.targetModel {
         obj["target_model"] = .string(targetModel)
+      }
+      if let model = entry.model {
+        obj["model"] = .string(model)
+      }
+      if let freshnessSLAMinutes = entry.freshnessSLAMinutes {
+        obj["freshness_sla_minutes"] = .integer(Int64(freshnessSLAMinutes))
+      }
+      if let ossieVersion = entry.ossieVersion {
+        obj["ossie_version"] = .string(ossieVersion)
+      }
+      if let ossieModelName = entry.ossieModelName {
+        obj["ossie_model_name"] = .string(ossieModelName)
+      }
+      if let sourceFormat = entry.sourceFormat {
+        obj["source_format"] = .string(sourceFormat)
+      }
+      if let datasets = entry.datasets, let encoded = try? JSONValue.from(datasets) {
+        obj["datasets"] = encoded
+      }
+      if let relationships = entry.relationships, let encoded = try? JSONValue.from(relationships) {
+        obj["relationships"] = encoded
+      }
+      if let metrics = entry.metrics, let encoded = try? JSONValue.from(metrics) {
+        obj["metrics"] = encoded
+      }
+      if let aiContext = entry.aiContext, let encoded = try? JSONValue.from(aiContext) {
+        obj["ai_context"] = encoded
       }
       if let previewSQL = entry.previewSQL(catalogAlias: targetCatalog, limit: 100) {
         obj["preview_sql"] = .string(previewSQL)

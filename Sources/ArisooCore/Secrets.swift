@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 
@@ -173,6 +174,74 @@ public struct MacOSKeychainProvider: SecretProvider {
       try readSecret(
         named: key, spec: spec, keychain: openKeychain() ?? Self.defaultKeychain())
     }
+  }
+
+  /// Reads both the trimmed raw UTF-8 Keychain value and its decoded form (when `decodeBase64`
+  /// is enabled for the matching namespace).
+  public func rawSecret(
+    named key: String
+  ) throws -> (raw: String, decoded: String, decodeBase64: Bool)? {
+    try Self.withoutUserInteraction {
+      let keychain = try openKeychain()
+      for spec in namespaces {
+        let match = Self.query(
+          account: spec.account, service: spec.serviceName(for: key), keychain: keychain
+        )
+        guard let data = try Self.read(match) else { continue }
+        guard let text = String(data: data, encoding: .utf8) else {
+          throw ArisooError.invalidData("Keychain item is not UTF-8.")
+        }
+        let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawTrimmed.isEmpty else { continue }
+        guard let decoded = try Self.decode(data, base64: spec.decodeBase64) else { continue }
+        let decodedTrimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !decodedTrimmed.isEmpty else { continue }
+        return (raw: rawTrimmed, decoded: decodedTrimmed, decodeBase64: spec.decodeBase64)
+      }
+      if let data = try Self.read(Self.query(account: account, service: key, keychain: keychain)),
+        let text = String(data: data, encoding: .utf8)
+      {
+        let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawTrimmed.isEmpty {
+          return (raw: rawTrimmed, decoded: rawTrimmed, decodeBase64: false)
+        }
+      }
+      return nil
+    }
+  }
+
+  /// Constant-time UTF-8 string comparison.
+  public static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+    let a = Array(lhs.utf8)
+    let b = Array(rhs.utf8)
+    guard a.count == b.count else { return false }
+    return a.withUnsafeBytes { left in
+      b.withUnsafeBytes { right in
+        timingsafe_bcmp(left.baseAddress, right.baseAddress, left.count) == 0
+      }
+    }
+  }
+
+  /// Verifies a user-provided unlock token in constant time against the trimmed decoded secret,
+  /// and when `decodeBase64` is true also accepts the trimmed raw Keychain base64 string.
+  public static func verifyUnlockToken(
+    _ token: String,
+    decoded: String,
+    raw: String? = nil,
+    decodeBase64: Bool = false
+  ) -> Bool {
+    let candidate = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    let expectedDecoded = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !candidate.isEmpty, !expectedDecoded.isEmpty else { return false }
+    let matchesDecoded = constantTimeEquals(candidate, expectedDecoded)
+    let matchesRaw: Bool
+    if decodeBase64, let raw {
+      let expectedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      matchesRaw = !expectedRaw.isEmpty && constantTimeEquals(candidate, expectedRaw)
+    } else {
+      matchesRaw = false
+    }
+    return matchesDecoded || matchesRaw
   }
 
   /// Lists secret metadata from the configured namespaces without retrieving any values.
