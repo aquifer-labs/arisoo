@@ -8,11 +8,13 @@ public protocol ArisooWebBackend: Sendable {
   var executor: any QueryExecutor { get }
   var memoryStore: (any MemoryStoreProvider)? { get }
   var privateMemoryCollections: [String] { get }
+  var artesianTelemetryDirectory: URL { get }
   func verifyMemoryUnlockToken(_ token: String) async -> Bool
   func memorySessionSigningKey() async -> Data?
   func memoryUnlockHint() async -> JSONValue?
   func health() async -> JSONValue
   func listJobs() async -> [JobSpec]
+  func jobDetail(id: String) async throws -> JSONValue
   func recentRuns(limit: Int) async throws -> [JobRunRecord]
   func triggerJob(id: String) async throws -> JobRunRecord
   func listModels() async -> [ModelSpec]
@@ -81,9 +83,27 @@ public protocol ArisooWebBackend: Sendable {
 public extension ArisooWebBackend {
   var memoryStore: (any MemoryStoreProvider)? { nil }
   var privateMemoryCollections: [String] { [] }
+  var artesianTelemetryDirectory: URL { ArtesianTelemetryReader.defaultDirectory }
   func verifyMemoryUnlockToken(_ token: String) async -> Bool { false }
   func memorySessionSigningKey() async -> Data? { nil }
   func memoryUnlockHint() async -> JSONValue? { nil }
+
+  func jobDetail(id: String) async throws -> JSONValue {
+    let jobs = await listJobs()
+    guard let job = jobs.first(where: { $0.id == id }) else {
+      throw ArisooError.notFound("Job '\(id)' not found.")
+    }
+    let runs = try await recentRuns(jobID: id, status: nil, limit: 50)
+    let slas = (try? await listFreshnessSLAs()) ?? []
+    let freshnessStatuses = (try? await freshness()) ?? []
+    return JobDetailBuilder.buildJSON(
+      job: job,
+      allJobs: jobs,
+      runs: runs,
+      slas: slas,
+      freshnessStatuses: freshnessStatuses
+    )
+  }
 
   func toggleJob(id: String, enabled: Bool) async throws -> JobSpec {
     throw ArisooError.executionFailed("Job toggling is not supported by this backend.")

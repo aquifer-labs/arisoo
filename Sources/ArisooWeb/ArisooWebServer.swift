@@ -6,6 +6,25 @@ import Dispatch
 import Foundation
 import os
 
+/// Timing configuration for SSE `/api/memory/stream` connections.
+public struct MemoryStreamConfig: Sendable {
+  public let pollInterval: Duration
+  public let keepaliveInterval: Duration
+  public let maxEvents: Int?
+
+  public init(
+    pollInterval: Duration = .seconds(4),
+    keepaliveInterval: Duration = .seconds(15),
+    maxEvents: Int? = nil
+  ) {
+    self.pollInterval = pollInterval
+    self.keepaliveInterval = keepaliveInterval
+    self.maxEvents = maxEvents
+  }
+
+  public static let `default` = MemoryStreamConfig()
+}
+
 /// Serves the Arisoo Lavender Liquid Glass control plane and REST API over HTTP/1.1.
 public final class ArisooWebServer: Sendable {
   private struct Listener: Sendable {
@@ -164,7 +183,12 @@ public final class ArisooWebServer: Sendable {
     }
     guard let client else { return }
     let allowedHosts = self.allowedHosts
-    Self.serveClient(client, using: backend, allowedHosts: allowedHosts) { [state] in
+    Self.serveClient(
+      client,
+      using: backend,
+      allowedHosts: allowedHosts,
+      isStopping: { [state] in state.withLock { $0.listener == nil } }
+    ) { [state] in
       state.withLock { state in
         state.clients.remove(client)
         _ = Darwin.close(client)
@@ -177,6 +201,8 @@ public final class ArisooWebServer: Sendable {
     _ client: Int32,
     using backend: any ArisooWebBackend,
     allowedHosts: [String] = [],
+    streamConfig: MemoryStreamConfig = .default,
+    isStopping: @escaping @Sendable () -> Bool = { false },
     close: @escaping @Sendable () -> Void
   ) {
     guard configureClient(client) else {
@@ -187,6 +213,16 @@ public final class ArisooWebServer: Sendable {
     clientQueue.async {
       do {
         let request = try HTTPRequest.read(from: client, allowedHosts: allowedHosts)
+        let path = String(request.target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0])
+        if path == "/api/memory/stream" {
+          Task {
+            defer { close() }
+            await request.serveMemoryStream(
+              to: client, using: backend, config: streamConfig, isStopping: isStopping
+            )
+          }
+          return
+        }
         Task {
           let response = await request.response(using: backend)
           clientQueue.async {
@@ -474,6 +510,51 @@ private struct HTTPRequest {
           unlocked: access.unlocked,
           lockedCollections: access.locked
         ))
+      case "/api/memory/telemetry":
+        try require("GET")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        let access = await memoryAccess(using: backend, store: memory)
+        let requestedCols = queryItems.first { $0.name == "collection" }?.value
+          .flatMap { $0.isEmpty ? nil : [$0] }
+        if let requestedCols, requestedCols.contains(where: access.locked.contains) {
+          throw HTTPFailure(403, "Private memory collection is locked. Unlock to view telemetry.")
+        }
+        let scopedCols = access.intersect(requestedCols)
+        if let requestedCols, !requestedCols.isEmpty, scopedCols?.isEmpty == true {
+          throw HTTPFailure(403, "Private memory collection is locked. Unlock to view telemetry.")
+        }
+        var storeTelemetry = try await memory.telemetry(collections: scopedCols)
+        if !access.locked.isEmpty {
+          let lockedSet = Set(access.locked)
+          storeTelemetry.collections.removeAll { lockedSet.contains($0) }
+          for locked in access.locked {
+            storeTelemetry.collectionCounts.removeValue(forKey: locked)
+          }
+          storeTelemetry.totalPoints = storeTelemetry.collectionCounts.values.reduce(0, +)
+        }
+        let telemetryDir = backend.artesianTelemetryDirectory
+        let tokenSavings = ArtesianTelemetryReader.readTokenSavings(in: telemetryDir)
+        let lifecycle = ArtesianTelemetryReader.readLifecycleEvents(
+          in: telemetryDir,
+          redactPrivateDetails: !access.unlocked,
+          recentLimit: 25
+        )
+        let resp = MemoryTelemetryResponse(
+          available: true,
+          unlocked: access.unlocked,
+          collections: storeTelemetry.collections,
+          lockedCollections: access.locked,
+          collectionCounts: storeTelemetry.collectionCounts,
+          totalPoints: storeTelemetry.totalPoints,
+          facets: storeTelemetry.facets,
+          summary: storeTelemetry.summary,
+          tokenSavings: tokenSavings,
+          lifecycleEvents: lifecycle,
+          generatedAt: ISO8601DateFormatter().string(from: .now)
+        )
+        return try .json(resp)
       case "/api/memory/item":
         try require("GET")
         guard let memory = backend.memoryStore else {
@@ -512,7 +593,7 @@ private struct HTTPRequest {
         let includeClusters: Bool? = clustersParam.flatMap {
           $0 == "1" ? true : ($0 == "0" ? false : nil)
         }
-        let limit = queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 80
+        let limit = max(1, min(queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 80, 220))
         return try await .json(memory.graph(MemoryGraphRequest(
           collections: scopedCols, namespace: ns, query: q, focusID: focus,
           focusHops: hops, includeSharedTags: sharedTags, includeClusters: includeClusters,
@@ -586,7 +667,20 @@ private struct HTTPRequest {
         })
       case "/api/jobs":
         try require("GET")
+        if let jobID = queryItems.first(where: { $0.name == "id" })?.value,
+          !jobID.isEmpty,
+          !jobID.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        {
+          return try await .json(backend.jobDetail(id: jobID))
+        }
         return try await .json(backend.listJobs())
+      case "/api/jobs/detail":
+        try require("GET")
+        guard let jobID = queryItems.first(where: { $0.name == "id" })?.value,
+          !jobID.isEmpty,
+          !jobID.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else { throw HTTPFailure.badRequest("Expected job id query parameter.") }
+        return try await .json(backend.jobDetail(id: jobID))
       case "/api/jobs/run-all":
         try require("POST")
         return try await .json(backend.triggerAllJobs())
@@ -828,6 +922,14 @@ private struct HTTPRequest {
           }
           return try .json(logs)
         }
+        if method == "GET", segments.count >= 4, segments[1] == "api", segments[2] == "jobs" {
+          let decodedParts = segments[3...].compactMap { $0.removingPercentEncoding }
+          let joined = decodedParts.joined(separator: "/")
+          guard decodedParts.count == segments.count - 3, !joined.isEmpty,
+            !joined.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+          else { throw HTTPFailure.badRequest("Invalid job identifier.") }
+          return try await .json(backend.jobDetail(id: joined))
+        }
         guard segments.count == 5, segments[1] == "api", segments[2] == "jobs",
           let id = segments[3].removingPercentEncoding, !id.isEmpty,
           !id.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
@@ -864,6 +966,141 @@ private struct HTTPRequest {
     } catch {
       return HTTPFailure(500, error.localizedDescription).response
     }
+  }
+
+  func serveMemoryStream(
+    to descriptor: Int32,
+    using backend: any ArisooWebBackend,
+    config: MemoryStreamConfig,
+    isStopping: @escaping @Sendable () -> Bool
+  ) async {
+    let queryItems = URLComponents(string: target)?.queryItems ?? []
+    guard method == "GET" else {
+      HTTPFailure(405, "Method not allowed.", allow: "GET").response.write(to: descriptor)
+      return
+    }
+    guard let memory = backend.memoryStore else {
+      HTTPFailure.badRequest("Memory is unavailable for this control plane.").response.write(to: descriptor)
+      return
+    }
+    let access = await memoryAccess(using: backend, store: memory)
+    let requestedCols = queryItems.first { $0.name == "collection" }?.value
+      .flatMap { $0.isEmpty ? nil : [$0] }
+    if let requestedCols, requestedCols.contains(where: access.locked.contains) {
+      HTTPFailure(403, "Private memory collection is locked.").response.write(to: descriptor)
+      return
+    }
+    let scopedCols = access.intersect(requestedCols)
+    if let requestedCols, !requestedCols.isEmpty, scopedCols?.isEmpty == true {
+      HTTPFailure(403, "Private memory collection is locked.").response.write(to: descriptor)
+      return
+    }
+
+    var sendTimeout = timeval(tv_sec: 10, tv_usec: 0)
+    _ = setsockopt(
+      descriptor, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size)
+    )
+
+    let headers = "HTTP/1.1 200 OK\r\n"
+      + "Content-Type: text/event-stream; charset=utf-8\r\n"
+      + "Cache-Control: no-cache\r\n"
+      + "Connection: keep-alive\r\n"
+      + "X-Accel-Buffering: no\r\n"
+      + "X-Content-Type-Options: nosniff\r\n\r\n"
+    guard Self.sendAll(Data(headers.utf8), to: descriptor) else { return }
+
+    let telemetryDir = backend.artesianTelemetryDirectory
+    let encoder = JSONEncoder()
+    let iso = ISO8601DateFormatter()
+    var lastFingerprint: String?
+    var lastSent = ContinuousClock.now
+    var emitted = 0
+
+    func sendSnapshot() async -> Bool {
+      let counts = (try? await memory.streamCollectionCounts(collections: scopedCols)) ?? [:]
+      let meta = ArtesianTelemetryReader.fileMetadata(in: telemetryDir)
+      let fp = MemoryStreamFingerprint.compute(
+        collections: counts,
+        tokenSavingsMtime: meta.tokenSavingsMtime,
+        tokenSavingsSize: meta.tokenSavingsSize,
+        evictionMtime: meta.evictionMtime,
+        evictionSize: meta.evictionSize
+      )
+      guard MemoryStreamFingerprint.hasChanged(previous: lastFingerprint, current: fp) else {
+        return true
+      }
+      lastFingerprint = fp
+      let payload = MemoryStreamEvent(
+        fingerprint: fp,
+        collections: counts,
+        telemetryMtime: meta.latestMtime,
+        ts: iso.string(from: .now)
+      )
+      guard let jsonData = try? encoder.encode(payload) else { return true }
+      var frame = Data("event: memory_update\ndata: ".utf8)
+      frame.append(jsonData)
+      frame.append(Data("\n\n".utf8))
+      guard Self.sendAll(frame, to: descriptor) else { return false }
+      lastSent = .now
+      emitted += 1
+      return true
+    }
+
+    guard await sendSnapshot() else { return }
+    if let maxEvents = config.maxEvents, emitted >= maxEvents { return }
+
+    while !Task.isCancelled && !isStopping() {
+      let pollDeadline = ContinuousClock.now + config.pollInterval
+      while ContinuousClock.now < pollDeadline {
+        if Task.isCancelled || isStopping() || Self.isSocketClosed(descriptor) { return }
+        let remaining = pollDeadline - ContinuousClock.now
+        let step = min(remaining, .milliseconds(250))
+        if step > .zero {
+          do { try await Task.sleep(for: step) } catch { return }
+        }
+      }
+      if Task.isCancelled || isStopping() || Self.isSocketClosed(descriptor) { return }
+      guard await sendSnapshot() else { return }
+      if let maxEvents = config.maxEvents, emitted >= maxEvents { return }
+
+      if ContinuousClock.now - lastSent >= config.keepaliveInterval {
+        guard Self.sendAll(Data(": keepalive\n\n".utf8), to: descriptor) else { return }
+        lastSent = .now
+      }
+    }
+  }
+
+  private static func sendAll(_ bytes: Data, to descriptor: Int32) -> Bool {
+    bytes.withUnsafeBytes { buffer in
+      guard let base = buffer.baseAddress else { return true }
+      var sent = 0
+      while sent < buffer.count {
+        let count = Darwin.send(descriptor, base + sent, buffer.count - sent, 0)
+        if count > 0 {
+          sent += count
+        } else if count < 0 && errno == EINTR {
+          continue
+        } else {
+          return false
+        }
+      }
+      return true
+    }
+  }
+
+  private static func isSocketClosed(_ descriptor: Int32) -> Bool {
+    var pfd = pollfd(fd: descriptor, events: Int16(POLLIN | POLLERR | POLLHUP | POLLNVAL), revents: 0)
+    let ready = Darwin.poll(&pfd, 1, 0)
+    if ready < 0 { return errno != EINTR }
+    if ready == 0 { return false }
+    if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 { return true }
+    if (pfd.revents & Int16(POLLIN)) != 0 {
+      var byte: UInt8 = 0
+      let peeked = Darwin.recv(descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+      if peeked == 0 { return true }
+      if peeked < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR { return true }
+    }
+    return false
   }
 
   private struct MemoryAccess {
@@ -945,7 +1182,7 @@ private struct HTTPRequest {
   }
 
   private static let faviconSVG = #"""
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Arisoo"><defs><linearGradient id="arisoo-tile" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FDFDFE"/><stop offset="100%" stop-color="#ECEEF3"/></linearGradient><linearGradient id="arisoo-arch" x1="32" y1="16" x2="32" y2="36" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7C6BF5"/><stop offset="100%" stop-color="#5B5BD6"/></linearGradient><linearGradient id="arisoo-wave" x1="23" y1="27" x2="41" y2="33" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#AEB6C4"/><stop offset="50%" stop-color="#929BAA"/><stop offset="100%" stop-color="#747E8E"/></linearGradient><radialGradient id="arisoo-orb" cx="35%" cy="30%" r="72%"><stop offset="0%" stop-color="#D4D9E2"/><stop offset="60%" stop-color="#98A0AD"/><stop offset="100%" stop-color="#6F7785"/></radialGradient><filter id="arisoo-drop" x="-15%" y="-15%" width="130%" height="140%"><feDropShadow dx="0" dy="1.1" stdDeviation="1.0" flood-color="#1E2336" flood-opacity="0.16"/></filter><filter id="arisoo-tile-shadow" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="1.2" stdDeviation="1.3" flood-color="#101320" flood-opacity="0.12"/></filter></defs><rect x="6" y="6" width="52" height="52" rx="12" fill="url(#arisoo-tile)" stroke="#DCE0E8" stroke-width="0.75" filter="url(#arisoo-tile-shadow)"/><g filter="url(#arisoo-drop)"><path d="M 23.60 30.40 C 27.00 28.10 29.70 28.10 32.00 30.40 C 34.30 32.70 37.00 32.70 40.40 30.40" stroke="url(#arisoo-wave)" stroke-width="3.25" stroke-linecap="round"/><path d="M 22.00 33.40 L 28.852 21.053 A 3.60 3.60 0 0 1 35.148 21.053 L 42.00 33.40" stroke="url(#arisoo-arch)" stroke-width="5.15" stroke-linecap="round" stroke-linejoin="round"/></g><circle cx="20.5" cy="43.1" r="2.75" fill="url(#arisoo-orb)"/><circle cx="32.0" cy="43.1" r="2.75" fill="url(#arisoo-orb)"/><circle cx="43.5" cy="43.1" r="2.75" fill="url(#arisoo-orb)"/></svg>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Arisoo"><defs><linearGradient id="as-tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="64"><stop offset="0%" stop-color="#FCFDFE"/><stop offset="100%" stop-color="#EBF0F6"/></linearGradient><linearGradient id="as-cobalt" gradientUnits="userSpaceOnUse" x1="0" y1="14" x2="0" y2="40"><stop offset="0%" stop-color="#2260C4"/><stop offset="55%" stop-color="#1D56B8"/><stop offset="100%" stop-color="#0047A0"/></linearGradient><radialGradient id="as-crimson" cx="38%" cy="32%" r="68%"><stop offset="0%" stop-color="#E24856"/><stop offset="65%" stop-color="#CD2E3A"/><stop offset="100%" stop-color="#A61F2A"/></radialGradient><radialGradient id="as-obsidian" cx="38%" cy="32%" r="68%"><stop offset="0%" stop-color="#383E4A"/><stop offset="65%" stop-color="#1C1F26"/><stop offset="100%" stop-color="#101217"/></radialGradient></defs><rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="url(#as-tile)" stroke="#1C1F26" stroke-opacity="0.10" stroke-width="1"/><path d="M18.6 35.4 L27.0 21.0 C29.1 17.4 34.9 17.4 37.0 21.0 L45.4 35.4" fill="none" stroke="url(#as-cobalt)" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/><line x1="22.4" y1="31.2" x2="41.6" y2="31.2" stroke="url(#as-cobalt)" stroke-width="5.8" stroke-linecap="round"/><circle cx="17.8" cy="45.2" r="3.9" fill="url(#as-obsidian)"/><circle cx="32" cy="45.2" r="3.9" fill="url(#as-crimson)"/><circle cx="46.2" cy="45.2" r="3.9" fill="url(#as-obsidian)"/></svg>
     """#
 }
 

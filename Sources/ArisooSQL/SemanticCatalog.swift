@@ -102,7 +102,19 @@ public struct SemanticCatalog: Sendable {
   }
 
   public func visible(tenant: String, domain: String) -> [Entry] {
-    entries.filter { $0.tenant == tenant && $0.domain == domain }
+    var byID: [String: Entry] = [:]
+    for entry in entries where entry.domain == domain {
+      if entry.tenant == tenant {
+        byID[entry.id] = entry
+      } else if tenant != "shared", entry.tenant == "shared",
+        entry.classification == .public || entry.classification == .internalUse
+      {
+        if byID[entry.id] == nil {
+          byID[entry.id] = entry
+        }
+      }
+    }
+    return byID.values.sorted { ($0.id, $0.tenant, $0.domain) < ($1.id, $1.tenant, $1.domain) }
   }
 
   /// Loads a regular SQL file limited to the semantic directory and verifies its SHA-256 pin.

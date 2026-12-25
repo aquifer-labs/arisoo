@@ -83,6 +83,8 @@ struct MemoryStoreTests {
     #expect(MemoryNamespaceFormatter.display("personal/vlad/personal/journal") == "personal/vlad/journal")
     #expect(MemoryNamespaceFormatter.display("personal/vlad/work/acme/proj") == "personal/vlad/work/acme/proj")
     #expect(MemoryNamespaceFormatter.display("homelab/arisoo") == "homelab/arisoo")
+    #expect(MemoryNamespaceFormatter.display("homelab/arisoo/personal/general") == "homelab/arisoo")
+    #expect(MemoryNamespaceFormatter.display("homelab/infra/dns/personal/general") == "homelab/infra/dns")
   }
 
   @Test
@@ -150,6 +152,38 @@ struct MemoryStoreTests {
   }
 
   @Test
+  func semanticCatalogVisibleIncludesSharedWithoutCrossTenantLeak() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .resolvingSymlinksInPath()
+      .appendingPathComponent("arisoo-sem-vis-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    try """
+      [
+        {"id":"rag_chunk","title":"RAG","description":"Shared public","tenant":"shared","domain":"docs","classification":"public"},
+        {"id":"cashflow","title":"Cashflow","description":"Shared internal","tenant":"shared","domain":"finance","classification":"internal"},
+        {"id":"nda_metric","title":"NDA","description":"Shared nda","tenant":"shared","domain":"finance","classification":"nda"},
+        {"id":"pw_health","title":"PW Health","description":"PW only","tenant":"principalwater","domain":"health","classification":"internal"},
+        {"id":"hf_cycle","title":"HF Cycle","description":"HF only","tenant":"happyfox","domain":"cycle","classification":"internal"},
+        {"id":"override_me","title":"Shared Default","description":"Shared","tenant":"shared","domain":"health","classification":"public"},
+        {"id":"override_me","title":"PW Override","description":"PW wins","tenant":"principalwater","domain":"health","classification":"internal"}
+      ]
+      """.write(to: dir.appendingPathComponent("defs.json"), atomically: true, encoding: .utf8)
+
+    let catalog = try SemanticCatalog(directory: dir)
+    #expect(catalog.visible(tenant: "principalwater", domain: "docs").map(\.id) == ["rag_chunk"])
+    #expect(catalog.visible(tenant: "principalwater", domain: "finance").map(\.id) == ["cashflow"])
+    #expect(catalog.visible(tenant: "principalwater", domain: "cycle").isEmpty)
+    #expect(catalog.visible(tenant: "happyfox", domain: "health").map(\.id) == ["override_me"])
+    #expect(catalog.visible(tenant: "happyfox", domain: "health").first?.tenant == "shared")
+    let pwHealth = catalog.visible(tenant: "principalwater", domain: "health")
+    #expect(pwHealth.map(\.id) == ["override_me", "pw_health"])
+    #expect(pwHealth.first?.tenant == "principalwater")
+    #expect(catalog.visible(tenant: "shared", domain: "finance").map(\.id) == ["cashflow", "nda_metric"])
+  }
+
+  @Test
   func freshnessCheckerTreatsNullZeroAndNegativeAsDisabledSLA() async throws {
     struct StaticExecutor: QueryExecutor {
       func query(_ sql: String, budget: QueryBudget) async throws -> QueryTable {
@@ -190,5 +224,140 @@ struct MemoryStoreTests {
     #expect(live.slaDisabled == false)
     #expect(live.isStale == true)
     #expect(live.maxAgeMinutes == 30)
+  }
+
+  @Test
+  func graphEnrichmentLimit220AndLowercaseSupersedes() {
+    let baseID = UUID()
+    let longContent = String(repeating: "Signal processing note with extra detail. ", count: 8)
+    let older = MemoryEntry(
+      id: baseID,
+      namespace: "homelab/arisoo/personal/general",
+      title: "Older",
+      content: longContent,
+      collection: "homelab",
+      state: "retracted",
+      isDream: true,
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-21T00:00:00Z",
+      accessCount: 7
+    )
+    let newer = MemoryEntry(
+      namespace: "homelab/arisoo",
+      title: "Newer",
+      content: "Updated guidance.",
+      collection: "homelab",
+      createdAt: "2026-12-22T00:00:00Z",
+      accessCount: 2,
+      supersedesID: baseID.uuidString.lowercased()
+    )
+    let graph = MemoryGraphBuilder.build(entries: [older, newer], limit: 220)
+    #expect(graph.edges.contains { $0.kind == "supersedes" && $0.label == "supersedes" })
+    let olderNode = graph.nodes.first { $0.id == baseID.uuidString }
+    #expect(olderNode?.displayNamespace == "homelab/arisoo")
+    #expect(olderNode?.state == "retracted")
+    #expect(olderNode?.isDream == true)
+    #expect(olderNode?.accessCount == 7)
+    #expect(olderNode?.createdAt == "2026-12-20T00:00:00Z")
+    #expect(olderNode?.updatedAt == "2026-12-21T00:00:00Z")
+    #expect((olderNode?.snippet?.count ?? 0) <= 180)
+    #expect(olderNode?.snippet?.hasSuffix("…") == true)
+
+    let many = (0..<240).map { i in
+      MemoryEntry(namespace: "homelab/batch", title: "N\(i)", content: "Body \(i)")
+    }
+    let req = MemoryGraphRequest(limit: 500)
+    #expect(req.limit == 220)
+    let capped = MemoryGraphBuilder.build(entries: many, limit: 500)
+    #expect(capped.totalMemories == 220)
+    #expect(capped.nodes.filter { $0.kind == "memory" }.count == 220)
+  }
+
+  @Test
+  func artesianTelemetryParsingAndEvictionRedaction() {
+    let validSavings = Data(#"""
+      {
+        "calls": 120,
+        "returned_total": 8000,
+        "baseline_total": 10000,
+        "saved_total": 2000,
+        "last_ts": "2026-12-25T10:00:00Z",
+        "by_op": {
+          "memory.find": {"calls": 100, "returned_total": 7000, "baseline_total": 8500, "saved_total": 1500}
+        }
+      }
+      """#.utf8)
+    let parsed = ArtesianTelemetryReader.parseTokenSavings(data: validSavings)
+    #expect(parsed.available == true)
+    #expect(parsed.calls == 120)
+    #expect(parsed.savedTotal == 2000)
+    #expect(parsed.savingsRatio == 0.2)
+    #expect(parsed.byOp["memory.find"]?.calls == 100)
+    #expect(parsed.lastTs == "2026-12-25T10:00:00Z")
+
+    let malformed = ArtesianTelemetryReader.parseTokenSavings(data: Data("{broken".utf8))
+    #expect(malformed.available == false)
+    #expect(malformed.calls == 0)
+
+    let jsonl = Data(#"""
+      {"ts":"2026-12-24T10:00:00Z","action":"delete","reason":"ttl expired Bearer supersecretvalue123","record_id":"0123456789abcdef0123456789abcdef","node_id":"node-12345","retrieval_strength":0.1,"content":"PRIVATE TEXT MUST NOT APPEAR"}
+      {"ts":"2026-12-24T11:00:00Z","action":"archive","reason":"personal note about vlad@example.com api_key=abc123def","record_id":"fedcba9876543210","node_id":"node-99","retrieval_strength":0.4}
+      {not-json}
+      """#.utf8)
+
+    let unlocked = ArtesianTelemetryReader.parseLifecycleEvents(data: jsonl, redactPrivateDetails: false)
+    #expect(unlocked.available == true)
+    #expect(unlocked.total == 2)
+    #expect(unlocked.redacted == false)
+    #expect(unlocked.byAction["delete"] == 1)
+    #expect(unlocked.byAction["archive"] == 1)
+    #expect(!unlocked.recent.description.contains("supersecretvalue123"))
+    #expect(!unlocked.recent.description.contains("vlad@example.com"))
+    #expect(!unlocked.recent.description.contains("abc123def"))
+    #expect(!unlocked.recent.description.contains("PRIVATE TEXT"))
+    #expect(unlocked.recent.first?.recordID == "fedcba987654…")
+
+    let locked = ArtesianTelemetryReader.parseLifecycleEvents(data: jsonl, redactPrivateDetails: true)
+    #expect(locked.redacted == true)
+    #expect(locked.recent.allSatisfy { $0.recordID == nil && $0.nodeID == nil && $0.redacted })
+    #expect(locked.recent.contains { $0.reason == "ttl expired" })
+    #expect(locked.recent.contains { $0.reason == "redacted" })
+  }
+
+  @Test
+  func sseFingerprintDetectsChangesDeterministically() {
+    let fp1 = MemoryStreamFingerprint.compute(
+      collections: ["homelab": 100, "bots": 20],
+      tokenSavingsMtime: 1000,
+      tokenSavingsSize: 512,
+      evictionMtime: 900,
+      evictionSize: 2048
+    )
+    let fp1Repeat = MemoryStreamFingerprint.compute(
+      collections: ["bots": 20, "homelab": 100],
+      tokenSavingsMtime: 1000,
+      tokenSavingsSize: 512,
+      evictionMtime: 900,
+      evictionSize: 2048
+    )
+    let fp2 = MemoryStreamFingerprint.compute(
+      collections: ["homelab": 101, "bots": 20],
+      tokenSavingsMtime: 1000,
+      tokenSavingsSize: 512,
+      evictionMtime: 900,
+      evictionSize: 2048
+    )
+    let fp3 = MemoryStreamFingerprint.compute(
+      collections: ["homelab": 100, "bots": 20],
+      tokenSavingsMtime: 1005,
+      tokenSavingsSize: 512,
+      evictionMtime: 900,
+      evictionSize: 2048
+    )
+    #expect(fp1 == fp1Repeat)
+    #expect(MemoryStreamFingerprint.hasChanged(previous: nil, current: fp1))
+    #expect(!MemoryStreamFingerprint.hasChanged(previous: fp1, current: fp1Repeat))
+    #expect(MemoryStreamFingerprint.hasChanged(previous: fp1, current: fp2))
+    #expect(MemoryStreamFingerprint.hasChanged(previous: fp1, current: fp3))
   }
 }

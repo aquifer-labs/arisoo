@@ -28,6 +28,7 @@ enum EmbeddedUI {
     <title>Arisoo · %PROJECT_NAME%</title>
     <link rel="manifest" href="/manifest.webmanifest">
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+    <link rel="icon" type="image/svg+xml" href="/favicon.ico">
     <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
     <style>
     %STYLES%
@@ -37,9 +38,9 @@ enum EmbeddedUI {
     <div class="app">
       <!-- Slim Discord-style Floating Liquid Glass Left Icon Rail -->
       <aside class="rail glass" aria-label="Primary navigation">
-        <div class="rail-brand" title="Arisoo · %PROJECT_NAME%">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Arisoo logo"><defs><linearGradient id="ar-tile" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FDFDFE"/><stop offset="100%" stop-color="#ECEEF3"/></linearGradient><linearGradient id="ar-arch" x1="32" y1="16" x2="32" y2="36" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7C6BF5"/><stop offset="100%" stop-color="#5B5BD6"/></linearGradient><linearGradient id="ar-wave" x1="23" y1="27" x2="41" y2="33" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#AEB6C4"/><stop offset="50%" stop-color="#929BAA"/><stop offset="100%" stop-color="#747E8E"/></linearGradient><radialGradient id="ar-orb" cx="35%" cy="30%" r="72%"><stop offset="0%" stop-color="#D4D9E2"/><stop offset="60%" stop-color="#98A0AD"/><stop offset="100%" stop-color="#6F7785"/></radialGradient></defs><rect x="6" y="6" width="52" height="52" rx="12" fill="url(#ar-tile)" stroke="#DCE0E8" stroke-width="0.75"/><path d="M 23.60 30.40 C 27.00 28.10 29.70 28.10 32.00 30.40 C 34.30 32.70 37.00 32.70 40.40 30.40" stroke="url(#ar-wave)" stroke-width="3.25" stroke-linecap="round"/><path d="M 22.00 33.40 L 28.852 21.053 A 3.60 3.60 0 0 1 35.148 21.053 L 42.00 33.40" stroke="url(#ar-arch)" stroke-width="5.15" stroke-linecap="round" stroke-linejoin="round"/><circle cx="20.5" cy="43.1" r="2.75" fill="url(#ar-orb)"/><circle cx="32.0" cy="43.1" r="2.75" fill="url(#ar-orb)"/><circle cx="43.5" cy="43.1" r="2.75" fill="url(#ar-orb)"/></svg>
-        </div>
+        <button type="button" class="rail-brand brand-home-btn" id="brand-home-desktop" title="Arisoo · %PROJECT_NAME%" aria-label="Arisoo Home">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="36" height="36" fill="none" role="img" aria-hidden="true"><defs><linearGradient id="ar-tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="64"><stop offset="0%" stop-color="#FCFDFE"/><stop offset="100%" stop-color="#EBF0F6"/></linearGradient><linearGradient id="ar-cobalt" gradientUnits="userSpaceOnUse" x1="0" y1="14" x2="0" y2="40"><stop offset="0%" stop-color="#2260C4"/><stop offset="55%" stop-color="#1D56B8"/><stop offset="100%" stop-color="#0047A0"/></linearGradient><radialGradient id="ar-crimson" cx="38%" cy="32%" r="68%"><stop offset="0%" stop-color="#E24856"/><stop offset="65%" stop-color="#CD2E3A"/><stop offset="100%" stop-color="#A61F2A"/></radialGradient><radialGradient id="ar-obsidian" cx="38%" cy="32%" r="68%"><stop offset="0%" stop-color="#383E4A"/><stop offset="65%" stop-color="#1C1F26"/><stop offset="100%" stop-color="#101217"/></radialGradient></defs><rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="url(#ar-tile)" stroke="#1C1F26" stroke-opacity="0.10" stroke-width="1"/><path d="M18.6 35.4 L27.0 21.0 C29.1 17.4 34.9 17.4 37.0 21.0 L45.4 35.4" fill="none" stroke="url(#ar-cobalt)" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/><line x1="22.4" y1="31.2" x2="41.6" y2="31.2" stroke="url(#ar-cobalt)" stroke-width="5.8" stroke-linecap="round"/><circle cx="17.8" cy="45.2" r="3.9" fill="url(#ar-obsidian)"/><circle cx="32" cy="45.2" r="3.9" fill="url(#ar-crimson)"/><circle cx="46.2" cy="45.2" r="3.9" fill="url(#ar-obsidian)"/></svg>
+        </button>
 
         <nav class="rail-nav" role="tablist" aria-label="Spaces">
           <button type="button" role="tab" class="rail-btn" id="tab-home" aria-controls="space-home" aria-selected="true" title="Home" data-tip="Home">
@@ -74,7 +75,9 @@ enum EmbeddedUI {
 
       <header id="mobile-topbar" class="mobile-topbar glass" aria-label="Mobile header">
         <div class="mobile-brand">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="28" height="28" fill="none" role="img" aria-label="Arisoo logo"><defs><linearGradient id="am-tile" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FDFDFE"/><stop offset="100%" stop-color="#ECEEF3"/></linearGradient><linearGradient id="am-arch" x1="32" y1="16" x2="32" y2="36" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7C6BF5"/><stop offset="100%" stop-color="#5B5BD6"/></linearGradient><linearGradient id="am-wave" x1="23" y1="27" x2="41" y2="33" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#AEB6C4"/><stop offset="50%" stop-color="#929BAA"/><stop offset="100%" stop-color="#747E8E"/></linearGradient><radialGradient id="am-orb" cx="35%" cy="30%" r="72%"><stop offset="0%" stop-color="#D4D9E2"/><stop offset="60%" stop-color="#98A0AD"/><stop offset="100%" stop-color="#6F7785"/></radialGradient></defs><rect x="6" y="6" width="52" height="52" rx="12" fill="url(#am-tile)" stroke="#DCE0E8" stroke-width="0.75"/><path d="M 23.60 30.40 C 27.00 28.10 29.70 28.10 32.00 30.40 C 34.30 32.70 37.00 32.70 40.40 30.40" stroke="url(#am-wave)" stroke-width="3.25" stroke-linecap="round"/><path d="M 22.00 33.40 L 28.852 21.053 A 3.60 3.60 0 0 1 35.148 21.053 L 42.00 33.40" stroke="url(#am-arch)" stroke-width="5.15" stroke-linecap="round" stroke-linejoin="round"/><circle cx="20.5" cy="43.1" r="2.75" fill="url(#am-orb)"/><circle cx="32.0" cy="43.1" r="2.75" fill="url(#am-orb)"/><circle cx="43.5" cy="43.1" r="2.75" fill="url(#am-orb)"/></svg>
+          <button type="button" class="brand-home-btn mobile-brand-btn" id="brand-home-mobile" aria-label="Arisoo Home">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="28" height="28" fill="none" role="img" aria-hidden="true"><defs><linearGradient id="am-tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="64"><stop offset="0%" stop-color="#FCFDFE"/><stop offset="100%" stop-color="#EBF0F6"/></linearGradient><linearGradient id="am-cobalt" gradientUnits="userSpaceOnUse" x1="0" y1="14" x2="0" y2="40"><stop offset="0%" stop-color="#2260C4"/><stop offset="55%" stop-color="#1D56B8"/><stop offset="100%" stop-color="#0047A0"/></linearGradient><radialGradient id="am-crimson" cx="38%" cy="32%" r="68%"><stop offset="0%" stop-color="#E24856"/><stop offset="65%" stop-color="#CD2E3A"/><stop offset="100%" stop-color="#A61F2A"/></radialGradient><radialGradient id="am-obsidian" cx="38%" cy="32%" r="68%"><stop offset="0%" stop-color="#383E4A"/><stop offset="65%" stop-color="#1C1F26"/><stop offset="100%" stop-color="#101217"/></radialGradient></defs><rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="url(#am-tile)" stroke="#1C1F26" stroke-opacity="0.10" stroke-width="1"/><path d="M18.6 35.4 L27.0 21.0 C29.1 17.4 34.9 17.4 37.0 21.0 L45.4 35.4" fill="none" stroke="url(#am-cobalt)" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/><line x1="22.4" y1="31.2" x2="41.6" y2="31.2" stroke="url(#am-cobalt)" stroke-width="5.8" stroke-linecap="round"/><circle cx="17.8" cy="45.2" r="3.9" fill="url(#am-obsidian)"/><circle cx="32" cy="45.2" r="3.9" fill="url(#am-crimson)"/><circle cx="46.2" cy="45.2" r="3.9" fill="url(#am-obsidian)"/></svg>
+          </button>
           <span id="mobile-page-title" class="mobile-page-title">Home</span>
         </div>
         <div id="mobile-ctx-actions" class="mobile-ctx-actions">
@@ -138,7 +141,7 @@ enum EmbeddedUI {
         <section id="space-assets" class="space" role="tabpanel" aria-labelledby="tab-assets" hidden>
           <aside class="side-sheet" aria-label="Domains">
             <h2 class="side-title">Domains</h2>
-            <input type="search" id="asset-dom-search" class="side-search" placeholder="Search domains...">
+            <input type="search" id="asset-dom-search" class="side-search" placeholder="Search domains..." aria-label="Search domains">
             <div class="side-list" id="asset-dom-list"></div>
           </aside>
 
@@ -198,7 +201,7 @@ enum EmbeddedUI {
               <button type="button" id="wb-cat-reload" class="btn ghost sm">Reload</button>
             </div>
             <div id="wb-catalog-lb"></div>
-            <input type="search" id="wb-cat-search" class="side-search" placeholder="Search schemas...">
+            <input type="search" id="wb-cat-search" class="side-search" placeholder="Search schemas..." aria-label="Search schemas">
             <div class="side-list" id="wb-cat-tree"></div>
           </aside>
 
@@ -207,11 +210,12 @@ enum EmbeddedUI {
               <div class="wb-top">
                 <div class="wb-tabs" id="wb-tabs"></div>
                 <div class="wb-actions">
+                  <span id="wb-stmt-badge" class="wb-stmt-badge num" hidden></span>
                   <button type="button" class="btn capsule sm mobile-toggle" id="wb-schemas-btn" aria-controls="sheet-panel">Schemas</button>
-                  <button type="button" class="btn capsule prominent sm" id="wb-run" title="Execute query (Cmd+Enter)">Run Query</button>
+                  <button type="button" class="btn capsule prominent sm" id="wb-run" title="Execute statement at cursor or selection (Cmd+Enter)">Run Query</button>
                   <button type="button" class="btn capsule sm" id="wb-format" title="Format &amp; compile diff (Cmd+Shift+F)">Format</button>
-                  <button type="button" class="btn capsule sm" id="wb-explain">Explain</button>
-                  <button type="button" class="btn capsule sm" id="wb-analyze">Analyze</button>
+                  <button type="button" class="btn capsule sm" id="wb-explain" title="Explain statement at cursor or selection">Explain</button>
+                  <button type="button" class="btn capsule sm" id="wb-analyze" title="Analyze statement at cursor or selection">Analyze</button>
                 </div>
               </div>
               <div class="wb-code-wrap" id="wb-code-wrap">
@@ -246,27 +250,30 @@ enum EmbeddedUI {
 
         <!-- 4. PIPELINES -->
         <section id="space-pipelines" class="space" role="tabpanel" aria-labelledby="tab-pipelines" hidden>
-          <div class="assets-center">
-            <div class="capsule-bar">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <div class="capsule-group glass seg" id="pipe-mode" role="group" aria-label="Display mode">
-                  <button type="button" class="cap-btn active" data-mode="cells">Status Cells</button>
-                  <button type="button" class="cap-btn" data-mode="bars">Duration Bars</button>
+          <div id="pipe-list-view" class="pipe-list-view">
+            <div class="assets-center">
+              <div class="capsule-bar">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <div class="capsule-group glass seg" id="pipe-mode" role="group" aria-label="Display mode">
+                    <button type="button" class="cap-btn active" data-mode="cells">Status Cells</button>
+                    <button type="button" class="cap-btn" data-mode="bars">Duration Bars</button>
+                  </div>
+                  <div id="pipe-pool-lb"></div>
+                  <input type="search" id="pipe-search" class="side-search" style="width:200px;border-radius:999px;" placeholder="Filter pipelines..." aria-label="Filter pipelines">
                 </div>
-                <div id="pipe-pool-lb"></div>
-                <input type="search" id="pipe-search" class="side-search" style="width:200px;border-radius:999px;" placeholder="Filter pipelines...">
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <button type="button" class="btn capsule sm mobile-toggle" id="pipe-inspector-btn" aria-controls="sheet-panel">Inspector</button>
+                  <button type="button" class="btn capsule prominent sm" id="pipe-run-all">Run All</button>
+                </div>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;">
-                <button type="button" class="btn capsule sm mobile-toggle" id="pipe-inspector-btn" aria-controls="sheet-panel">Inspector</button>
-                <button type="button" class="btn capsule prominent sm" id="pipe-run-all">Run All</button>
-              </div>
+              <div class="table-scroll" id="pipe-matrix"></div>
             </div>
-            <div class="table-scroll" id="pipe-matrix"></div>
+            <aside id="pipe-inspector" class="inspector-sheet" aria-label="Run inspector"></aside>
           </div>
-          <aside id="pipe-inspector" class="inspector-sheet" aria-label="Run inspector"></aside>
+          <div id="pipe-detail-view" class="pipe-detail-view" hidden></div>
         </section>
 
-        <!-- 5. MEMORY (Faceted Search + List & Interactive Relationship Graph + Markdown Reader) -->
+        <!-- 5. MEMORY (Observatory: Graph, Flow & Lifecycle, Timeline, List + Live SSE Sync) -->
         <section id="space-memory" class="space" role="tabpanel" aria-labelledby="tab-memory" hidden>
           <aside class="side-sheet" aria-label="Memory filters">
             <div style="display:flex;align-items:center;justify-content:space-between;">
@@ -274,7 +281,7 @@ enum EmbeddedUI {
               <button type="button" id="mem-clear-filters" class="btn ghost sm" hidden>Reset</button>
             </div>
             <div class="mem-search-wrap">
-              <input type="search" id="mem-search" class="side-search" placeholder="Search memories...">
+              <input type="search" id="mem-search" class="side-search" placeholder="Search memories..." aria-label="Search memories">
               <button type="button" id="mem-search-clear" class="mem-search-clear" aria-label="Clear search" hidden>x</button>
             </div>
             <div class="mem-facet-lbl">Collections</div>
@@ -288,10 +295,12 @@ enum EmbeddedUI {
           </aside>
           <div class="assets-center">
             <div class="capsule-bar">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <div class="capsule-group glass seg" id="mem-view-mode" role="group" aria-label="Memory view">
-                  <button type="button" class="cap-btn active" data-view="list">List</button>
-                  <button type="button" class="cap-btn" data-view="graph">Graph</button>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
+                <div class="capsule-group glass seg" id="mem-view-mode" role="group" aria-label="Memory observatory view">
+                  <button type="button" class="cap-btn active" data-view="graph">Graph</button>
+                  <button type="button" class="cap-btn" data-view="telemetry">Flow &amp; Lifecycle</button>
+                  <button type="button" class="cap-btn" data-view="timeline">Timeline</button>
+                  <button type="button" class="cap-btn" data-view="list">List</button>
                 </div>
                 <div class="capsule-group glass seg" id="mem-filter" role="group" aria-label="Memory state">
                   <button type="button" class="cap-btn active" data-state="active">Active</button>
@@ -300,7 +309,10 @@ enum EmbeddedUI {
                 </div>
                 <div id="mem-sort-lb"></div>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span id="mem-live-badge" class="mem-live-badge" title="Real-time memory stream status" aria-live="polite">
+                  <span class="live-dot"></span><span id="mem-live-text">Connecting</span>
+                </span>
                 <button type="button" class="btn capsule sm mobile-toggle" id="mem-filters-btn" aria-controls="sheet-panel">Filters</button>
                 <button type="button" class="btn capsule sm mobile-toggle" id="mem-reader-btn" aria-controls="sheet-panel">Reader</button>
                 <span id="mem-count" class="muted num" style="font-size:var(--text-sub);"></span>
@@ -308,7 +320,7 @@ enum EmbeddedUI {
               </div>
             </div>
             <div id="mem-lock-bar" class="mem-lock-bar" hidden></div>
-            <div id="mem-list-wrap" class="mem-list-wrap">
+            <div id="mem-list-wrap" class="mem-list-wrap" hidden>
               <div class="mem-cards" id="mem-list"></div>
               <div class="mem-pager" id="mem-pager" hidden>
                 <button type="button" class="btn capsule sm" id="mem-prev">Prev</button>
@@ -316,24 +328,49 @@ enum EmbeddedUI {
                 <button type="button" class="btn capsule sm" id="mem-next">Next</button>
               </div>
             </div>
-            <div id="mem-graph-wrap" class="graph-canvas" hidden>
-              <div class="mem-edge-filters glass seg" id="mem-edge-filters">
-                <button type="button" class="cap-btn active" data-edge="relation">Relations</button>
-                <button type="button" class="cap-btn active" data-edge="supersedes">Revisions</button>
-                <button type="button" class="cap-btn active" data-edge="evidence">Evidence</button>
-                <button type="button" class="cap-btn" data-edge="shared_tag">Shared Tags</button>
-                <button type="button" class="cap-btn active" data-edge="clusters">Clusters</button>
-                <button type="button" class="cap-btn" id="mg-focus-btn" hidden>Focus 1-hop</button>
+            <div id="mem-graph-wrap" class="graph-canvas mem-graph-canvas">
+              <div class="mem-graph-topbar">
+                <div class="mem-edge-filters glass seg" id="mem-edge-filters">
+                  <button type="button" class="cap-btn active" data-edge="relation">Relations</button>
+                  <button type="button" class="cap-btn active" data-edge="supersedes">Supersedes</button>
+                  <button type="button" class="cap-btn active" data-edge="evidence">Evidence</button>
+                  <button type="button" class="cap-btn" data-edge="shared_tag">Tags</button>
+                  <button type="button" class="cap-btn" id="mg-focus-btn" hidden>Focus</button>
+                </div>
+                <div class="mem-graph-nav">
+                  <button type="button" class="btn capsule sm glass" id="mg-back-all" hidden aria-label="Back to all memories">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3L5 8l5 5"/><path d="M5 8h8"/></svg>
+                    <span>Back to All</span>
+                  </button>
+                  <button type="button" class="btn capsule sm glass" id="mg-reset" aria-label="Reset graph view and filters">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8a5.5 5.5 0 1 1 1.6 3.9"/><path d="M2.5 12.5v-3.5H6"/></svg>
+                    <span>Reset</span>
+                  </button>
+                </div>
               </div>
-              <div id="mem-graph-mount"></div>
+              <div id="mem-graph-mount" class="mem-graph-mount">
+                <canvas id="mem-graph-canvas" aria-label="Interactive memory force-directed graph" role="img"></canvas>
+              </div>
+              <div id="mem-canvas-tip" class="mem-canvas-tip" hidden></div>
+              <div class="mem-graph-legend" id="mem-graph-legend" aria-label="Graph legend">
+                <span class="mg-leg"><i class="lg-dot active"></i>Active</span>
+                <span class="mg-leg"><i class="lg-dot dream"></i>Dream</span>
+                <span class="mg-leg"><i class="lg-dot archived"></i>Archived</span>
+                <span class="mg-leg"><i class="lg-dot retracted"></i>Retracted</span>
+                <span class="mg-leg"><i class="lg-line supersedes"></i>Supersedes</span>
+                <span class="mg-leg"><i class="lg-dot evidence"></i>Evidence</span>
+              </div>
               <span id="mem-graph-note" class="graph-note"></span>
               <div class="graph-hud glass">
+                <button type="button" class="cap-btn" id="mg-physics-toggle" style="padding:0 10px;" aria-label="Pause physics">Pause</button>
                 <button type="button" class="cap-btn" id="mg-out" style="padding:0 10px;" aria-label="Zoom out">-</button>
                 <span id="mg-pct" class="num muted" style="min-width:40px;text-align:center;font-size:12.5px;">100%</span>
                 <button type="button" class="cap-btn" id="mg-in" style="padding:0 10px;" aria-label="Zoom in">+</button>
                 <button type="button" class="cap-btn" id="mg-fit" style="padding:0 10px;">Fit</button>
               </div>
             </div>
+            <div id="mem-telemetry-wrap" class="mem-scroll-pane" hidden></div>
+            <div id="mem-timeline-wrap" class="mem-scroll-pane" hidden></div>
           </div>
           <aside id="mem-inspector" class="inspector-sheet" aria-label="Memory reader"></aside>
         </section>
@@ -418,6 +455,47 @@ enum EmbeddedUI {
       <div style="display:flex;align-items:center;gap:6px;">
         <button type="button" id="sw-update-btn" class="btn capsule prominent sm">Update</button>
         <button type="button" id="sw-dismiss-btn" class="btn capsule sm">Later</button>
+      </div>
+    </div>
+
+    <!-- Full-Width Searchable Run Log Viewer -->
+    <div id="log-viewer-bg" class="log-viewer-backdrop" hidden>
+      <div class="log-viewer-pane" role="dialog" aria-modal="true" aria-labelledby="lv-title">
+        <header class="lv-head">
+          <div class="lv-title-group">
+            <span id="lv-title" class="lv-title mono">Run Logs</span>
+            <span id="lv-run-id" class="lv-run-id mono dim"></span>
+            <span id="lv-status-slot"></span>
+            <span id="lv-live-meta" class="run-live-meta" hidden><span class="live-dot run"></span><span>Live</span><span id="lv-elapsed" class="mono">0s</span></span>
+          </div>
+          <div class="lv-head-actions">
+            <button type="button" class="btn capsule sm" id="lv-copy">Copy</button>
+            <button type="button" class="btn capsule sm" id="lv-download">Download .log</button>
+            <button type="button" class="btn capsule sm" id="lv-close">Close</button>
+          </div>
+        </header>
+        <div class="lv-toolbar">
+          <div class="capsule-group seg lv-streams" id="lv-streams" role="group" aria-label="Log stream filter">
+            <button type="button" class="cap-btn active" data-stream="all">All</button>
+            <button type="button" class="cap-btn" data-stream="stdout">stdout</button>
+            <button type="button" class="cap-btn" data-stream="stderr">stderr</button>
+          </div>
+          <div class="lv-search-wrap">
+            <input type="search" id="lv-search" class="side-search lv-search" placeholder="Search logs..." aria-label="Search log lines">
+            <span id="lv-match-count" class="lv-match-count num muted"></span>
+            <button type="button" class="btn ghost sm" id="lv-prev" aria-label="Previous match" disabled>
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10l4-4 4 4"/></svg>
+            </button>
+            <button type="button" class="btn ghost sm" id="lv-next" aria-label="Next match" disabled>
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+            </button>
+          </div>
+          <div class="lv-toggles">
+            <button type="button" class="btn capsule sm" id="lv-wrap" aria-pressed="true">Wrap</button>
+            <button type="button" class="btn capsule sm" id="lv-autoscroll" aria-pressed="true">Auto-scroll</button>
+          </div>
+        </div>
+        <div id="lv-body" class="lv-body" role="log" aria-live="off"></div>
       </div>
     </div>
 

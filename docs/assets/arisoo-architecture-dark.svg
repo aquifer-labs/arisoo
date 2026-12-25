@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 390" width="1080" height="390" role="img" aria-label="Arisoo v0.4.3 single-binary lakehouse architecture">
+  <title>Arisoo Single-Binary Lakehouse Architecture</title>
+  <defs>
+    <marker id="ar-arr-d" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="#6FA7FF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="ar-arr-r-d" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="#F07B85" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <rect width="1080" height="390" rx="16" fill="#0F131A"/>
+  <rect x="0.75" y="0.75" width="1078.5" height="388.5" rx="15.25" fill="none" stroke="#263042" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="34" y="40" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="16" font-weight="650" letter-spacing="-0.2" fill="#F2F5FA">Single-binary lakehouse architecture</text>
+  <text x="1046" y="40" text-anchor="end" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#8998B0" style="font-variant-numeric: tabular-nums;">v0.4.3  ·  Swift 6.4  ·  macOS 15+  ·  Zero 3rd-party deps</text>
+  <line x1="34" y1="56" x2="1046" y2="56" stroke="#222C3B" stroke-width="1"/>
+
+  <!-- Column 1: Sources & Collectors -->
+  <rect x="34" y="76" width="206" height="198" rx="10" fill="#151B25" stroke="#2A3547" stroke-width="1"/>
+  <text x="50" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#7FB3FF">Sources &amp; Collectors</text>
+  <line x1="50" y1="114" x2="224" y2="114" stroke="#232D3D" stroke-width="1"/>
+  <g font-family="-apple-system, system-ui, sans-serif" font-size="12.5" fill="#DCE4F0">
+    <text x="50" y="139">Swift native jobs</text>
+    <text x="50" y="167">iCloud Drive sync</text>
+    <text x="50" y="195">Oura &amp; EventKit</text>
+    <text x="50" y="223">PDF · HL7 CDA · Numbers</text>
+    <text x="50" y="251" fill="#8FA0B8">Polyglot (Py / Rs / Java)</text>
+  </g>
+
+  <!-- Column 2: ArisooEngine -->
+  <rect x="278" y="76" width="218" height="198" rx="10" fill="#151B25" stroke="#4D89E6" stroke-width="1.3"/>
+  <text x="294" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#7FB3FF">ArisooEngine</text>
+  <line x1="294" y1="114" x2="480" y2="114" stroke="#243147" stroke-width="1"/>
+  <g font-family="-apple-system, system-ui, sans-serif" font-size="12.5" fill="#E6ECF5">
+    <text x="294" y="140" font-weight="600">DuckDB 2.0 C API</text>
+    <text x="294" y="160" font-size="11.5" fill="#92A2BA">Zero-copy chunk streaming</text>
+    <text x="294" y="190" font-weight="600">Warm connection pool</text>
+    <text x="294" y="210" font-size="11.5" fill="#92A2BA">Row, byte &amp; deadline caps</text>
+    <text x="294" y="248" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#7FB3FF">~Copyable RAII wrappers</text>
+  </g>
+
+  <!-- Column 3: DuckLake 1.1 Storage -->
+  <rect x="534" y="76" width="222" height="198" rx="10" fill="#151B25" stroke="#2F3D54" stroke-width="1.1"/>
+  <text x="550" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#F0F4FA">DuckLake 1.1 &amp; Backends</text>
+  <line x1="550" y1="114" x2="740" y2="114" stroke="#232D3D" stroke-width="1"/>
+
+  <rect x="550" y="128" width="190" height="44" rx="7" fill="#1B2230" stroke="#2C384E"/>
+  <text x="562" y="147" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600" fill="#E8EEF7">lake_shared</text>
+  <text x="562" y="163" font-family="-apple-system, system-ui, sans-serif" font-size="11" fill="#92A2BA">Shared read-only catalog</text>
+
+  <rect x="550" y="182" width="190" height="44" rx="7" fill="#17243A" stroke="#2D4A78"/>
+  <text x="562" y="201" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600" fill="#82B6FF">lake_&lt;tenant&gt;</text>
+  <text x="562" y="217" font-family="-apple-system, system-ui, sans-serif" font-size="11" fill="#9EB0CA">POSIX 0700 Parquet · PG role</text>
+
+  <text x="550" y="250" font-family="-apple-system, system-ui, sans-serif" font-size="11.5" fill="#92A2BA">Row-hash backups · Qdrant store</text>
+
+  <!-- Column 4: Surfaces -->
+  <rect x="794" y="76" width="252" height="58" rx="10" fill="#151B25" stroke="#2A3547"/>
+  <text x="810" y="100" font-family="-apple-system, system-ui, sans-serif" font-size="12.5" font-weight="650" fill="#F0F4FA">Adaptive PWA &amp; SQL</text>
+  <text x="810" y="119" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#92A2BA">:8780 · cursor SQL · live logs</text>
+
+  <rect x="794" y="146" width="252" height="58" rx="10" fill="#1E1518" stroke="#8C333F" stroke-width="1.2"/>
+  <text x="810" y="170" font-family="-apple-system, system-ui, sans-serif" font-size="12.5" font-weight="650" fill="#F38D96">RBAC MCP &amp; Plugins</text>
+  <text x="810" y="189" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#B59CA1">stdio / :8781 · 5 AI harnesses</text>
+
+  <rect x="794" y="216" width="252" height="58" rx="10" fill="#151B25" stroke="#2A3547"/>
+  <text x="810" y="240" font-family="-apple-system, system-ui, sans-serif" font-size="12.5" font-weight="650" fill="#F0F4FA">Memory Observatory</text>
+  <text x="810" y="259" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#92A2BA">Canvas2D graph · SSE · telemetry</text>
+
+  <!-- Connectors -->
+  <path d="M240 175 H274" fill="none" stroke="#6FA7FF" stroke-width="1.8" marker-end="url(#ar-arr-d)"/>
+  <path d="M496 175 H530" fill="none" stroke="#6FA7FF" stroke-width="1.8" marker-end="url(#ar-arr-d)"/>
+  <path d="M756 152 C775 152 775 105 790 105" fill="none" stroke="#6FA7FF" stroke-width="1.5" marker-end="url(#ar-arr-d)"/>
+  <path d="M756 175 H790" fill="none" stroke="#F07B85" stroke-width="1.8" marker-end="url(#ar-arr-r-d)"/>
+  <path d="M756 198 C775 198 775 245 790 245" fill="none" stroke="#6FA7FF" stroke-width="1.5" marker-end="url(#ar-arr-d)"/>
+
+  <!-- Bottom Spine -->
+  <rect x="34" y="298" width="1012" height="62" rx="10" fill="#151B25" stroke="#2A3547"/>
+  <text x="540" y="321" text-anchor="middle" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#F0F4FA">Orchestrator &amp; Security Spine</text>
+  <text x="540" y="343" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#92A2BA">IANA cron · QoS pools · RAM guard · LiveRunLogs  |  SQLScopeGuard · Keychain-first · Audit JSONL</text>
+</svg>

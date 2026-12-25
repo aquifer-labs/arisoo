@@ -16,8 +16,16 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   private let apiKeyEnv: String?
   private let apiKeyFile: String?
   private let cliCommand: String?
+  private struct TierSampleCache: Sendable {
+    let fetchedAt: Date
+    let dreamCount: Int
+    let sampleSize: Int
+    let tiers: [String: Int]
+  }
+
   private let session: URLSession
   private var cache: [UUID: PointRef] = [:]
+  private var tierSampleCache: [String: TierSampleCache] = [:]
 
   public nonisolated var configuredCollections: [String] { collections }
 
@@ -483,6 +491,133 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     )
   }
 
+  public func telemetry(collections requested: [String]?) async throws -> MemoryStoreTelemetry {
+    let apiKey = resolveAPIKey()
+    let targetCols = resolvedCollections(requested).sorted()
+    let allFilter = JSONValue.object([:])
+    var colCounts: [String: Int] = [:]
+    var totalPoints = 0
+    var stateMap: [String: Int] = [:]
+    var recordKindMap: [String: Int] = [:]
+    var entityKindMap: [String: Int] = [:]
+    var scopeMap: [String: Int] = [:]
+    var dreamSampled = 0
+    var sampleSize = 0
+    var tiersSampled: [String: Int] = [:]
+
+    // Only call /facet on indexed payload fields (never `tier`).
+    for col in targetCols {
+      let count = (try? await countMemoryPoints(collection: col, filter: allFilter, apiKey: apiKey)) ?? 0
+      colCounts[col] = count
+      totalPoints += count
+
+      if let hits = try? await facet(col, key: "state", limit: 16, filter: allFilter, apiKey: apiKey) {
+        for (v, n) in hits { stateMap[v.lowercased(), default: 0] += n }
+      }
+      if let hits = try? await facet(col, key: "record_kind", limit: 24, filter: allFilter, apiKey: apiKey) {
+        for (v, n) in hits { recordKindMap[v, default: 0] += n }
+      }
+      if let hits = try? await facet(col, key: "entity_kind", limit: 16, filter: allFilter, apiKey: apiKey) {
+        for (v, n) in hits { entityKindMap[v, default: 0] += n }
+      }
+      if let hits = try? await facet(col, key: "scope", limit: 24, filter: allFilter, apiKey: apiKey) {
+        for (v, n) in hits { scopeMap[v, default: 0] += n }
+      }
+
+      let sample = await sampleTierAndDream(collection: col, apiKey: apiKey)
+      dreamSampled += sample.dreamCount
+      sampleSize += sample.sampleSize
+      for (tier, n) in sample.tiers {
+        tiersSampled[tier, default: 0] += n
+      }
+    }
+
+    func toBuckets(_ map: [String: Int]) -> [MemoryFacetBucket] {
+      map.map { MemoryFacetBucket(value: $0.key, count: $0.value) }
+        .sorted { $0.count != $1.count ? $0.count > $1.count : $0.value < $1.value }
+    }
+
+    return MemoryStoreTelemetry(
+      collections: targetCols,
+      collectionCounts: colCounts,
+      totalPoints: totalPoints,
+      facets: MemoryTelemetryFacets(
+        state: toBuckets(stateMap),
+        recordKind: toBuckets(recordKindMap),
+        entityKind: toBuckets(entityKindMap),
+        scope: toBuckets(scopeMap)
+      ),
+      summary: MemoryTelemetrySummary(
+        active: stateMap["active", default: 0],
+        archived: stateMap["archived", default: 0],
+        retracted: stateMap["retracted", default: 0],
+        dreamSampled: dreamSampled,
+        sampleSize: sampleSize,
+        tiersSampled: tiersSampled
+      )
+    )
+  }
+
+  public func streamCollectionCounts(collections requested: [String]?) async throws -> [String: Int] {
+    let apiKey = resolveAPIKey()
+    let targetCols = resolvedCollections(requested).sorted()
+    let allFilter = JSONValue.object([:])
+    var counts: [String: Int] = [:]
+    for col in targetCols {
+      counts[col] = (try? await countMemoryPoints(collection: col, filter: allFilter, apiKey: apiKey)) ?? 0
+    }
+    return counts
+  }
+
+  private func sampleTierAndDream(collection: String, apiKey: String?) async -> TierSampleCache {
+    let now = Date()
+    if let cached = tierSampleCache[collection], now.timeIntervalSince(cached.fetchedAt) < 30 {
+      return cached
+    }
+    let body = JSONValue.object([
+      "limit": .integer(200),
+      "with_payload": .array([
+        .string("tier"), .string("is_dream"), .string("tags"), .string("metadata"),
+      ]),
+      "with_vector": .bool(false),
+      "filter": .object([
+        "must": .array([
+          .object(["key": .string("entity_kind"), "match": .object(["value": .string("memory")])]),
+        ]),
+      ]),
+    ])
+    var tiers: [String: Int] = [:]
+    var dreams = 0
+    var sampled = 0
+    if let data = try? await sendJSON(
+      method: "POST",
+      path: "collections/\(encodePath(collection))/points/scroll",
+      body: body,
+      apiKey: apiKey,
+      errorPrefix: "Qdrant sample scroll failed for '\(collection)'"
+    ),
+    let decoded = try? JSONDecoder().decode(JSONValue.self, from: data),
+    let points = decoded.objectValue?["result"]?.objectValue?["points"]?.arrayValue
+    {
+      sampled = points.count
+      for point in points {
+        guard let payload = point.objectValue?["payload"]?.objectValue else { continue }
+        let tier = payload["tier"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let tier, !tier.isEmpty { tiers[tier, default: 0] += 1 }
+        let meta = payload["metadata"]?.objectValue
+        let tags = payload["tags"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        let isDream = payload["is_dream"]?.boolValue == true
+          || meta?["is_dream"]?.boolValue == true
+          || tier?.lowercased() == "dream"
+          || tags.contains { $0.lowercased() == "dream" }
+        if isDream { dreams += 1 }
+      }
+    }
+    let entry = TierSampleCache(fetchedAt: now, dreamCount: dreams, sampleSize: sampled, tiers: tiers)
+    tierSampleCache[collection] = entry
+    return entry
+  }
+
   // MARK: - Helpers
 
   private func resolvedCollections(_ requested: [String]?) -> [String] {
@@ -657,8 +792,9 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let ns = payload["namespace_path"]?.stringValue
       ?? payload["project"]?.stringValue
       ?? collection
-    let isArchived = payload["state"]?.stringValue?.lowercased() == "archived"
-      || payload["archived"]?.boolValue == true
+    let rawState = payload["state"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let isArchived = rawState == "archived" || payload["archived"]?.boolValue == true
+    let state = (rawState?.isEmpty == false ? rawState : nil) ?? (isArchived ? "archived" : "active")
     let metaObj = payload["metadata"]?.objectValue
     let title = payload["title"]?.stringValue
       ?? metaObj?["title"]?.stringValue
@@ -673,7 +809,14 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let recordKind = payload["record_kind"]?.stringValue
     let tier = payload["tier"]?.stringValue
     let scope = payload["scope"]?.stringValue
+    let isDream = payload["is_dream"]?.boolValue == true
+      || metaObj?["is_dream"]?.boolValue == true
+      || tier?.lowercased() == "dream"
+      || tags.contains { $0.lowercased() == "dream" }
     let createdAt = payload["created_at"]?.stringValue ?? payload["timestamp"]?.stringValue
+    let updatedAt = payload["updated_at"]?.stringValue
+      ?? metaObj?["updated_at"]?.stringValue
+      ?? payload["last_access"]?.stringValue
     let accessCount = payload["access_count"]?.intValue
     let nodeID = payload["node_id"]?.stringValue ?? payload["source_node_id"]?.stringValue
     let supersedesID = payload["supersedes_id"]?.stringValue
@@ -702,7 +845,10 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       recordKind: recordKind,
       tier: tier,
       scope: scope,
+      state: state,
+      isDream: isDream,
       createdAt: createdAt,
+      updatedAt: updatedAt,
       accessCount: accessCount,
       nodeID: nodeID,
       supersedesID: supersedesID,

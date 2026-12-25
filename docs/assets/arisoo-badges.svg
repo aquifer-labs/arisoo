@@ -1,25 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 740 30" width="740" height="30" role="img" aria-label="Arisoo technology badges">
-  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif" font-size="11.5" font-weight="600">
-    <!-- Swift 6.4 -->
-    <rect x="0" y="3" width="84" height="24" rx="12" fill="#F2EFFC" stroke="#D5CBFA"/>
-    <text x="42" y="19" text-anchor="middle" fill="#4D33C9">Swift 6.4</text>
-    <!-- DuckDB 2.0 -->
-    <rect x="92" y="3" width="98" height="24" rx="12" fill="#EEF6FC" stroke="#C6E1F7"/>
-    <text x="141" y="19" text-anchor="middle" fill="#0B64A0">DuckDB 2.0</text>
-    <!-- DuckLake 1.1 -->
-    <rect x="198" y="3" width="104" height="24" rx="12" fill="#EEF6FC" stroke="#C6E1F7"/>
-    <text x="250" y="19" text-anchor="middle" fill="#0B64A0">DuckLake 1.1</text>
-    <!-- Zero 3rd-Party Deps -->
-    <rect x="310" y="3" width="144" height="24" rx="12" fill="#ECFDF5" stroke="#BBEFD7"/>
-    <text x="382" y="19" text-anchor="middle" fill="#166534">Zero 3rd-Party Deps</text>
-    <!-- macOS 15+ -->
-    <rect x="462" y="3" width="92" height="24" rx="12" fill="#F4F5F8" stroke="#D8DCE6"/>
-    <text x="508" y="19" text-anchor="middle" fill="#323846">macOS 15+</text>
-    <!-- Native MCP -->
-    <rect x="562" y="3" width="104" height="24" rx="12" fill="#F2EFFC" stroke="#D5CBFA"/>
-    <text x="614" y="19" text-anchor="middle" fill="#4D33C9">Native MCP</text>
-    <!-- MIT -->
-    <rect x="674" y="3" width="56" height="24" rx="12" fill="#F4F5F8" stroke="#D8DCE6"/>
-    <text x="702" y="19" text-anchor="middle" fill="#323846">MIT</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 748 28" width="748" height="28" role="img" aria-label="Arisoo badges">
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif" font-size="11.5" font-weight="600" style="font-variant-numeric: tabular-nums;">
+    <rect x="0.5" y="2" width="72" height="24" rx="6" fill="#EEF4FC" stroke="#BFD3F0"/>
+    <text x="36.5" y="18" text-anchor="middle" fill="#174A9E">v0.4.3</text>
+
+    <rect x="80.5" y="2" width="84" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="122.5" y="18" text-anchor="middle" fill="#252C38">Swift 6.4</text>
+
+    <rect x="172.5" y="2" width="96" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="220.5" y="18" text-anchor="middle" fill="#252C38">DuckDB 2.0</text>
+
+    <rect x="276.5" y="2" width="102" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="327.5" y="18" text-anchor="middle" fill="#252C38">DuckLake 1.1</text>
+
+    <rect x="386.5" y="2" width="144" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="458.5" y="18" text-anchor="middle" fill="#252C38">Zero 3rd-Party Deps</text>
+
+    <rect x="538.5" y="2" width="88" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="582.5" y="18" text-anchor="middle" fill="#252C38">macOS 15+</text>
+
+    <rect x="634.5" y="2" width="54" height="24" rx="6" fill="#FDF2F3" stroke="#EBC4C8"/>
+    <text x="661.5" y="18" text-anchor="middle" fill="#A61F2A">MCP</text>
+
+    <rect x="696.5" y="2" width="50" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="721.5" y="18" text-anchor="middle" fill="#4A5468">MIT</text>
   </g>
 </svg>

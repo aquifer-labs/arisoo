@@ -490,6 +490,24 @@ struct LiveWebBackend: ArisooWebBackend {
     return config.jobs
   }
 
+  func jobDetail(id: String) async throws -> JSONValue {
+    let jobs = await listJobs()
+    guard let job = jobs.first(where: { $0.id == id }) else {
+      throw ArisooError.notFound("Job '\(id)' not found.")
+    }
+    let runs = try await recentRuns(jobID: id, status: nil, limit: 50)
+    let slas = (try? await listFreshnessSLAs()) ?? []
+    let freshnessStatuses = (try? await freshness()) ?? []
+    return JobDetailBuilder.buildJSON(
+      job: job,
+      allJobs: jobs,
+      runs: runs,
+      slas: slas,
+      freshnessStatuses: freshnessStatuses,
+      configuredSources: config.freshnessSources
+    )
+  }
+
   func recentRuns(limit: Int) async throws -> [JobRunRecord] {
     try await recentRuns(jobID: nil, status: nil, limit: limit)
   }

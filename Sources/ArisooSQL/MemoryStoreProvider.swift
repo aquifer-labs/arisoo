@@ -12,6 +12,11 @@ public enum MemoryNamespaceFormatter {
     if parts.count >= 4 && parts[0] == "homelab" && parts[1] == "shared" && parts[2] == "personal" {
       return (["homelab"] + parts[3...]).joined(separator: "/")
     }
+    if parts.count >= 4 && parts[0] == "homelab"
+      && parts[parts.count - 2] == "personal" && parts[parts.count - 1] == "general"
+    {
+      return parts.dropLast(2).joined(separator: "/")
+    }
     if parts.count >= 4 && parts[0] == "bots" && parts[2] == "personal" {
       return ([parts[0], parts[1]] + parts[3...]).joined(separator: "/")
     }
@@ -84,7 +89,10 @@ public struct MemoryEntry: Sendable, Codable {
   public var recordKind: String?
   public var tier: String?
   public var scope: String?
+  public var state: String?
+  public var isDream: Bool
   public var createdAt: String?
+  public var updatedAt: String?
   public var accessCount: Int?
   public var nodeID: String?
   public var supersedesID: String?
@@ -103,7 +111,10 @@ public struct MemoryEntry: Sendable, Codable {
     recordKind: String? = nil,
     tier: String? = nil,
     scope: String? = nil,
+    state: String? = nil,
+    isDream: Bool = false,
     createdAt: String? = nil,
+    updatedAt: String? = nil,
     accessCount: Int? = nil,
     nodeID: String? = nil,
     supersedesID: String? = nil,
@@ -121,7 +132,10 @@ public struct MemoryEntry: Sendable, Codable {
     self.recordKind = recordKind
     self.tier = tier
     self.scope = scope
+    self.state = state
+    self.isDream = isDream
     self.createdAt = createdAt
+    self.updatedAt = updatedAt
     self.accessCount = accessCount
     self.nodeID = nodeID
     self.supersedesID = supersedesID
@@ -133,10 +147,12 @@ public struct MemoryEntry: Sendable, Codable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, namespace, title, content, revision, archived, collection, tags, tier, scope, relations
+    case id, namespace, title, content, revision, archived, collection, tags, tier, scope, state, relations
     case evidenceRef = "evidence_ref"
     case recordKind = "record_kind"
+    case isDream = "is_dream"
     case createdAt = "created_at"
+    case updatedAt = "updated_at"
     case accessCount = "access_count"
     case nodeID = "node_id"
     case supersedesID = "supersedes_id"
@@ -158,7 +174,10 @@ public struct MemoryEntry: Sendable, Codable {
     try c.encodeIfPresent(recordKind, forKey: .recordKind)
     try c.encodeIfPresent(tier, forKey: .tier)
     try c.encodeIfPresent(scope, forKey: .scope)
+    try c.encode(state ?? (archived ? "archived" : "active"), forKey: .state)
+    try c.encode(isDream, forKey: .isDream)
     try c.encodeIfPresent(createdAt, forKey: .createdAt)
+    try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
     try c.encodeIfPresent(accessCount, forKey: .accessCount)
     try c.encodeIfPresent(nodeID, forKey: .nodeID)
     try c.encodeIfPresent(supersedesID, forKey: .supersedesID)
@@ -179,7 +198,10 @@ public struct MemoryEntry: Sendable, Codable {
     recordKind = try c.decodeIfPresent(String.self, forKey: .recordKind)
     tier = try c.decodeIfPresent(String.self, forKey: .tier)
     scope = try c.decodeIfPresent(String.self, forKey: .scope)
+    state = try c.decodeIfPresent(String.self, forKey: .state)
+    isDream = try c.decodeIfPresent(Bool.self, forKey: .isDream) ?? false
     createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+    updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
     accessCount = try c.decodeIfPresent(Int.self, forKey: .accessCount)
     nodeID = try c.decodeIfPresent(String.self, forKey: .nodeID)
     supersedesID = try c.decodeIfPresent(String.self, forKey: .supersedesID)
@@ -476,7 +498,7 @@ public struct MemoryGraphRequest: Sendable, Codable {
     self.focusHops = max(1, min(focusHops, 2))
     self.includeSharedTags = includeSharedTags
     self.includeClusters = includeClusters
-    self.limit = max(1, min(limit, 160))
+    self.limit = max(1, min(limit, 220))
   }
 }
 
@@ -505,6 +527,13 @@ public struct MemoryGraphNode: Sendable, Codable, Equatable {
   public var degree: Int
   public var clusterKey: String?
   public var clusterLabel: String?
+  public var accessCount: Int?
+  public var state: String?
+  public var isDream: Bool?
+  public var createdAt: String?
+  public var updatedAt: String?
+  public var supersedesID: String?
+  public var snippet: String?
 
   public init(
     id: String,
@@ -518,7 +547,14 @@ public struct MemoryGraphNode: Sendable, Codable, Equatable {
     tags: [String] = [],
     degree: Int = 0,
     clusterKey: String? = nil,
-    clusterLabel: String? = nil
+    clusterLabel: String? = nil,
+    accessCount: Int? = nil,
+    state: String? = nil,
+    isDream: Bool? = nil,
+    createdAt: String? = nil,
+    updatedAt: String? = nil,
+    supersedesID: String? = nil,
+    snippet: String? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -532,14 +568,26 @@ public struct MemoryGraphNode: Sendable, Codable, Equatable {
     self.degree = degree
     self.clusterKey = clusterKey
     self.clusterLabel = clusterLabel
+    self.accessCount = accessCount
+    self.state = state
+    self.isDream = isDream
+    self.createdAt = createdAt
+    self.updatedAt = updatedAt
+    self.supersedesID = supersedesID
+    self.snippet = snippet
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, kind, label, namespace, collection, archived, tags, degree
+    case id, kind, label, namespace, collection, archived, tags, degree, state, snippet
     case displayNamespace = "display_namespace"
     case recordKind = "record_kind"
     case clusterKey = "cluster_key"
     case clusterLabel = "cluster_label"
+    case accessCount = "access_count"
+    case isDream = "is_dream"
+    case createdAt = "created_at"
+    case updatedAt = "updated_at"
+    case supersedesID = "supersedes_id"
   }
 }
 
@@ -594,6 +642,8 @@ public protocol MemoryStoreProvider: Sendable {
   func reviseExtended(_ req: MemoryReviseRequest, allowedCollections: [String]?) async throws -> MemoryEntry
   func link(_ req: MemoryLinkRequest, allowedCollections: [String]?) async throws -> MemoryEntry
   func graph(_ req: MemoryGraphRequest) async throws -> MemoryGraph
+  func telemetry(collections: [String]?) async throws -> MemoryStoreTelemetry
+  func streamCollectionCounts(collections: [String]?) async throws -> [String: Int]
 }
 
 public extension MemoryStoreProvider {
@@ -710,6 +760,64 @@ public extension MemoryStoreProvider {
       limit: req.limit
     )
   }
+
+  func telemetry(collections: [String]?) async throws -> MemoryStoreTelemetry {
+    let page = try await query(MemoryQuery(
+      collections: collections, state: "all", limit: 250, offset: 0
+    ))
+    var colCounts: [String: Int] = [:]
+    var stateCounts: [String: Int] = [:]
+    var kindCounts: [String: Int] = [:]
+    var scopeCounts: [String: Int] = [:]
+    var tiers: [String: Int] = [:]
+    var dreamCount = 0
+    for entry in page.items {
+      let col = entry.collection ?? "local"
+      colCounts[col, default: 0] += 1
+      let st = (entry.state ?? (entry.archived ? "archived" : "active")).lowercased()
+      stateCounts[st, default: 0] += 1
+      if let rk = entry.recordKind, !rk.isEmpty { kindCounts[rk, default: 0] += 1 }
+      if let sc = entry.scope, !sc.isEmpty { scopeCounts[sc, default: 0] += 1 }
+      if let tier = entry.tier, !tier.isEmpty { tiers[tier, default: 0] += 1 }
+      if entry.isDream || entry.tier?.lowercased() == "dream" { dreamCount += 1 }
+    }
+    func toBuckets(_ map: [String: Int]) -> [MemoryFacetBucket] {
+      map.map { MemoryFacetBucket(value: $0.key, count: $0.value) }
+        .sorted { $0.count != $1.count ? $0.count > $1.count : $0.value < $1.value }
+    }
+    let activeCols = collections ?? (configuredCollections.isEmpty ? colCounts.keys.sorted() : configuredCollections)
+    return MemoryStoreTelemetry(
+      collections: activeCols,
+      collectionCounts: colCounts,
+      totalPoints: page.total,
+      facets: MemoryTelemetryFacets(
+        state: toBuckets(stateCounts),
+        recordKind: toBuckets(kindCounts),
+        entityKind: [MemoryFacetBucket(value: "memory", count: page.total)],
+        scope: toBuckets(scopeCounts)
+      ),
+      summary: MemoryTelemetrySummary(
+        active: stateCounts["active", default: 0],
+        archived: stateCounts["archived", default: 0],
+        retracted: stateCounts["retracted", default: 0],
+        dreamSampled: dreamCount,
+        sampleSize: page.items.count,
+        tiersSampled: tiers
+      )
+    )
+  }
+
+  func streamCollectionCounts(collections: [String]?) async throws -> [String: Int] {
+    let page = try await query(MemoryQuery(
+      collections: collections, state: "all", limit: 250, offset: 0
+    ))
+    var counts: [String: Int] = [:]
+    for col in (collections ?? configuredCollections) { counts[col] = 0 }
+    for entry in page.items {
+      counts[entry.collection ?? "local", default: 0] += 1
+    }
+    return counts
+  }
 }
 
 /// Deterministic bounded graph builder shared by `FileMemoryStore` and `QdrantMemoryStore`.
@@ -722,7 +830,7 @@ public enum MemoryGraphBuilder {
     includeClusters: Bool? = nil,
     limit: Int = 80
   ) -> MemoryGraph {
-    let effectiveLimit = max(1, min(limit, 160))
+    let effectiveLimit = max(1, min(limit, 220))
     let capped = Array(entries.prefix(effectiveLimit))
     guard !capped.isEmpty else {
       return MemoryGraph(nodes: [], edges: [], clusters: [], totalMemories: 0)
@@ -738,10 +846,15 @@ public enum MemoryGraphBuilder {
     for entry in capped {
       let key = entry.id.uuidString
       byID[key] = key
+      byID[key.lowercased()] = key
       if let nid = entry.nodeID, !nid.isEmpty { byNodeID[nid] = key }
       let dispNS = MemoryNamespaceFormatter.display(entry.namespace, collection: entry.collection)
       let cluster = MemoryNamespaceFormatter.cluster(for: entry.namespace, collection: entry.collection)
       clusterCounts[cluster.key, default: (label: cluster.label, members: [])].members.append(key)
+      let nodeState = entry.state ?? (entry.archived ? "archived" : "active")
+      let dreamFlag = entry.isDream
+        || entry.tier?.lowercased() == "dream"
+        || entry.tags.contains { $0.lowercased() == "dream" }
       nodes[key] = MemoryGraphNode(
         id: key,
         kind: "memory",
@@ -753,7 +866,14 @@ public enum MemoryGraphBuilder {
         archived: entry.archived,
         tags: entry.tags,
         clusterKey: cluster.key,
-        clusterLabel: cluster.label
+        clusterLabel: cluster.label,
+        accessCount: entry.accessCount,
+        state: nodeState,
+        isDream: dreamFlag,
+        createdAt: entry.createdAt,
+        updatedAt: entry.updatedAt,
+        supersedesID: entry.supersedesID,
+        snippet: ArtesianTelemetryReader.cleanSnippet(entry.content, maxLength: 180)
       )
     }
 
@@ -769,7 +889,7 @@ public enum MemoryGraphBuilder {
     for entry in capped {
       let from = entry.id.uuidString
       if let sup = entry.supersedesID, !sup.isEmpty {
-        let target = byNodeID[sup] ?? byID[sup]
+        let target = byNodeID[sup] ?? byID[sup] ?? byID[sup.lowercased()]
         if let target {
           addEdge(from: from, to: target, kind: "supersedes", label: "supersedes")
         }
@@ -785,7 +905,7 @@ public enum MemoryGraphBuilder {
         }
       }
       for rel in entry.relations {
-        let resolvedTarget = rel.targetID.flatMap { byNodeID[$0] ?? byID[$0] }
+        let resolvedTarget = rel.targetID.flatMap { byNodeID[$0] ?? byID[$0] ?? byID[$0.lowercased()] }
         if let target = resolvedTarget {
           addEdge(from: from, to: target, kind: "relation", label: rel.predicate)
         } else if !rel.object.isEmpty {
@@ -931,7 +1051,10 @@ public enum MemoryGraphBuilder {
     for entry: MemoryEntry, among all: [MemoryEntry]
   ) -> [MemoryNeighborSummary] {
     var out: [MemoryNeighborSummary] = []
-    let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.id.uuidString, $0) })
+    let byID = Dictionary(
+      all.map { ($0.id.uuidString.lowercased(), $0) },
+      uniquingKeysWith: { first, _ in first }
+    )
     let byNode = Dictionary(
       all.compactMap { e in e.nodeID.map { ($0, e) } },
       uniquingKeysWith: { first, _ in first }
@@ -942,14 +1065,14 @@ public enum MemoryGraphBuilder {
       ))
     }
     if let sup = entry.supersedesID, !sup.isEmpty {
-      let t = byNode[sup] ?? byID[sup]
+      let t = byNode[sup] ?? byID[sup.lowercased()]
       out.append(MemoryNeighborSummary(
         id: t?.id.uuidString ?? sup, kind: "memory",
         label: t?.title ?? sup, relation: "supersedes", direction: "out"
       ))
     }
     for rel in entry.relations {
-      let t = rel.targetID.flatMap { byNode[$0] ?? byID[$0] }
+      let t = rel.targetID.flatMap { byNode[$0] ?? byID[$0.lowercased()] }
       out.append(MemoryNeighborSummary(
         id: t?.id.uuidString ?? rel.object,
         kind: t == nil ? "entity" : "memory",
@@ -965,8 +1088,12 @@ public enum MemoryGraphBuilder {
 /// Uses a project-local JSON store with atomic revision and cross-process writer exclusion.
 public actor FileMemoryStore: MemoryStoreProvider {
   private let file: URL
+  public nonisolated let configuredCollections: [String]
 
-  public init(file: URL) { self.file = file }
+  public init(file: URL, collections: [String] = []) {
+    self.file = file
+    self.configuredCollections = collections
+  }
 
   public func search(namespace: String?, query: String, archived: Bool) async throws -> [MemoryEntry] {
     let page = try await self.query(MemoryQuery(

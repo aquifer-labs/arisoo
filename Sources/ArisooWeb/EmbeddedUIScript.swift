@@ -384,7 +384,22 @@ enum EmbeddedUIScript {
         pipeLivePollId: null,
         pipeElapsedId: null,
         pipePendingJobs: new Set(),
-        memView: 'list',
+        pipeDetailJobId: null,
+        pipeDetailData: null,
+        pipeDetailLoading: false,
+        lvOpen: false,
+        lvRestoreFocus: null,
+        lvRun: null,
+        lvJobId: '',
+        lvStream: 'all',
+        lvSearch: '',
+        lvWrap: true,
+        lvAutoScroll: true,
+        lvMatchIdx: 0,
+        lvMatchCount: 0,
+        lvPollId: null,
+        lvElapsedId: null,
+        memView: 'graph',
         memState: 'active',
         memCol: '',
         memNs: '',
@@ -407,9 +422,17 @@ enum EmbeddedUIScript {
         memGraph: { nodes: [], edges: [], totalMemories: 0 },
         memGraphFocus: null,
         memGraphZoom: 1,
-        memGraphPan: { x: 24, y: 24 },
+        memGraphPan: { x: 0, y: 0 },
         memGraphAutoClustered: false,
         memEdgeTypes: { relation: true, supersedes: true, evidence: true, shared_tag: false, clusters: true },
+        memTelemetry: null,
+        memTimelineFilter: 'all',
+        memSse: null,
+        memSseStatus: 'idle',
+        memSseFingerprint: '',
+        memPhysicsPaused: false,
+        memGraphModified: false,
+        memCanvasState: null,
         memoryRenderSeq: 0,
         compIdx: -1,
         compHits: [],
@@ -470,6 +493,7 @@ enum EmbeddedUIScript {
         state.themeMode = ['auto', 'light', 'dark'].includes(mode) ? mode : 'auto';
         applyTheme();
         if (state.space === 'settings' && state.setSec === 'appearance') renderSettings();
+        if (state.space === 'memory' && state.memView === 'graph' && typeof drawMemCanvas === 'function') drawMemCanvas();
       }
       if (darkMedia && darkMedia.addEventListener) {
         darkMedia.addEventListener('change', () => { if (state.themeMode === 'auto') applyTheme(); });
@@ -656,12 +680,12 @@ enum EmbeddedUIScript {
         });
       })();
 
-      // Focus trap inside #sheet-panel
+      // Focus trap inside #log-viewer-bg & #sheet-panel
       document.addEventListener('keydown', e => {
-        if (e.key !== 'Tab' || !sheetState) return;
-        const panel = byId('sheet-panel');
-        if (!panel) return;
-        const focusables = [...panel.querySelectorAll(focusableSelector)].filter(n => n.offsetParent !== null);
+        if (e.key !== 'Tab') return;
+        const container = state.lvOpen ? byId('log-viewer-bg')?.querySelector('.log-viewer-pane') : (sheetState ? byId('sheet-panel') : null);
+        if (!container) return;
+        const focusables = [...container.querySelectorAll(focusableSelector)].filter(n => n.offsetParent !== null);
         if (!focusables.length) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
@@ -762,6 +786,10 @@ enum EmbeddedUIScript {
       function switchSpace(id, load = true) {
         if (!byId('space-' + id)) return;
         if (id !== 'pipelines') stopPipeLiveTimers();
+        if (id !== 'memory') {
+          if (typeof stopMemStream === 'function') stopMemStream();
+          if (typeof stopMemSim === 'function') stopMemSim();
+        }
         if (id !== 'settings' && state.secTickId) { clearInterval(state.secTickId); state.secTickId = null; }
         if (sheetState) closeSheet(true);
         state.space = id;
@@ -776,6 +804,12 @@ enum EmbeddedUIScript {
         if (load) loaders[id]?.();
       }
       tabEls.forEach(t => t.addEventListener('click', () => switchSpace(t.getAttribute('aria-controls').replace('space-', ''))));
+      document.querySelectorAll('.brand-home-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          if (state.space === 'pipelines' && state.pipeDetailJobId) closePipelineDetail();
+          switchSpace('home');
+        });
+      });
 
       function openMoreSheet() {
         const container = byId('more-sheet') || el('div', null, 'more-sheet');
@@ -1206,9 +1240,9 @@ enum EmbeddedUIScript {
       }
 
       function applyGraphTransform() {
-        const svg = byId('asset-graph-mount').querySelector('svg');
-        if (!svg) return;
-        svg.style.transform = `translate(${state.dagPan.x}px, ${state.dagPan.y}px) scale(${state.dagZoom})`;
+        const vp = byId('river-viewport');
+        if (!vp) return;
+        vp.setAttribute('transform', `translate(${state.dagPan.x.toFixed(2)}, ${state.dagPan.y.toFixed(2)}) scale(${state.dagZoom.toFixed(4)})`);
         byId('g-pct').textContent = Math.round(state.dagZoom * 100) + '%';
       }
       function fitGraph() {
@@ -1216,7 +1250,8 @@ enum EmbeddedUIScript {
         const svg = byId('asset-graph-mount').querySelector('svg');
         if (!svg) return;
         const vw = wrap.clientWidth || 760, vh = wrap.clientHeight || 620;
-        const sw = Number(svg.getAttribute('width')) || 720, sh = Number(svg.getAttribute('height')) || 360;
+        const sw = Number(svg.getAttribute('data-content-w')) || Number(svg.getAttribute('width')) || 720;
+        const sh = Number(svg.getAttribute('data-content-h')) || Number(svg.getAttribute('height')) || 360;
         state.dagZoom = Math.min(1.08, Math.max(0.16, Math.min((vw * 0.94) / sw, (vh * 0.88) / sh)));
         const scaledW = sw * state.dagZoom;
         const scaledH = sh * state.dagZoom;
@@ -1253,7 +1288,14 @@ enum EmbeddedUIScript {
         });
         const w = padX * 2 + cols.length * colW + Math.max(0, cols.length - 1) * colGap;
         const h = Math.max(320, padY + maxRows * (rowH + rowGap) + 34);
-        const svg = svgEl('svg', { width: w, height: h, role: 'img', 'aria-label': 'Hydrologic river graph' });
+        const svg = svgEl('svg', {
+          width: '100%',
+          height: '100%',
+          'data-content-w': w,
+          'data-content-h': h,
+          role: 'img',
+          'aria-label': 'Hydrologic river graph',
+        });
         const defs = svgEl('defs');
         const mk = (id, color) => {
           const m = svgEl('marker', { id, viewBox: '0 0 8 8', refX: '7', refY: '4', markerWidth: '6', markerHeight: '6', orient: 'auto-start-reverse' });
@@ -1262,11 +1304,12 @@ enum EmbeddedUIScript {
         };
         defs.append(mk('arr-idle', 'var(--conduit)'), mk('arr-hot', 'var(--conduit-hot)'));
         svg.append(defs);
+        const vp = svgEl('g', { id: 'river-viewport' });
         const titles = ['Raw', 'Ref', 'Staging', 'Core', 'Marts', 'Serving', 'Derived', 'Outputs'];
         cols.forEach((c, ci) => {
           const t = svgEl('text', { x: padX + ci * (colW + colGap), y: 26, class: 'col-hdr' });
           t.textContent = (titles[c.orig] || ('Layer ' + c.orig)) + ' (' + c.nodes.length + ')';
-          svg.append(t);
+          vp.append(t);
         });
 
         const sel = state.assetSelected && visSet.has(state.assetSelected) ? state.assetSelected : null;
@@ -1296,7 +1339,7 @@ enum EmbeddedUIScript {
               const dx = Math.max(22, Math.abs(x2 - x1) * 0.55);
               d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
             }
-            svg.append(svgEl('path', { d, class: 'river-edge' + (isHot ? ' hot' : (sel ? ' dim' : '')), 'marker-end': isHot ? 'url(#arr-hot)' : 'url(#arr-idle)' }));
+            vp.append(svgEl('path', { d, class: 'river-edge' + (isHot ? ' hot' : (sel ? ' dim' : '')), 'marker-end': isHot ? 'url(#arr-hot)' : 'url(#arr-idle)' }));
           });
         });
 
@@ -1306,12 +1349,12 @@ enum EmbeddedUIScript {
           const g = svgEl('g', { class: 'river-node' + (isSel ? ' selected' : '') + (isDim ? ' dim' : ''), transform: `translate(${x} ${y})`, tabindex: 0, role: 'button' });
           g.append(svgEl('rect', { class: 'r-box', width: colW, height: rowH, rx: 10 }));
           const short = n.label.includes('.') ? n.label.split('.').slice(1).join('.') : n.label;
-          const t = svgEl('text', { class: 'r-title r-halo', x: 10, y: 22 });
+          const t = svgEl('text', { class: 'r-title', x: 10, y: 22 });
           t.textContent = short.length > 16 ? short.slice(0, 15) + '…' : short;
           const dotColor = n.freshness === 'stale' ? 'var(--warn-dot)' : (isSel ? 'var(--ok-dot)' : 'var(--ink-3)');
           g.append(svgEl('circle', { cx: colW - 12, cy: 38, r: 3.5, fill: dotColor }));
           const sub = n.rowCount != null ? (n.kind === 'seed' ? 'seed · ' + fmtCompact(n.rowCount) : fmtCompact(n.rowCount) + ' rows') : n.kind;
-          const m = svgEl('text', { class: 'r-meta r-halo', x: 10, y: 40 }); m.textContent = sub;
+          const m = svgEl('text', { class: 'r-meta', x: 10, y: 40 }); m.textContent = sub;
           g.append(t, m);
           const selectNode = () => {
             state.assetSelected = n.id;
@@ -1320,8 +1363,9 @@ enum EmbeddedUIScript {
           };
           g.addEventListener('click', selectNode);
           g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNode(); } });
-          svg.append(g);
+          vp.append(g);
         });
+        svg.append(vp);
         mount.replaceChildren(svg);
         byId('asset-graph-note').textContent = `${state.assetDomain}: ${list.length} assets. Tap any node to trace flow.`;
         fitGraph();
@@ -1659,29 +1703,38 @@ enum EmbeddedUIScript {
             const sum = el('summary', null, 'cat-sum'); sum.append(el('span', s.name, 'mono'), el('span', String(s.tables.length), 'dim num'));
             det.append(sum);
             s.tables.forEach(t => {
-              const sub = el('details');
-              const row = el('summary', null, 'cat-tbl-row'); row.style.listStyle = 'none';
+              const wrap = el('div');
+              const row = el('div', null, 'cat-tbl-row');
               const isV = String(t.type || '').toUpperCase() === 'VIEW';
+              const toggle = el('button', null, 'cat-toggle-btn');
+              toggle.type = 'button';
+              toggle.setAttribute('aria-expanded', 'false');
+              toggle.setAttribute('aria-label', 'Toggle columns for ' + t.name);
+              const chev = svgEl('svg', { viewBox: '0 0 12 12', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+              chev.append(svgEl('path', { d: 'M4 2.5L8 6l-4 3.5' }));
+              toggle.append(chev);
               const b = el('button', t.name, 'cat-tbl-btn'); b.type = 'button';
               b.addEventListener('click', ev => {
                 ev.preventDefault();
                 byId('wb-textarea').value = `SELECT *\nFROM ${formatQualifiedIdent(s.name, t.name)}\nLIMIT 50;`;
                 state.wbTabs[state.wbTabIdx].sql = byId('wb-textarea').value;
-                saveWbTabs(); syncHighlight();
+                saveWbTabs(); syncHighlight(); syncWbStmtBadge();
                 if (isCompact() && sheetState?.kind === 'wb-schemas') closeSheet();
               });
-              row.append(el('span', isV ? 'V' : 'T', 'cat-badge' + (isV ? ' v' : '')), b);
-              sub.append(row);
-              const colsWrap = el('div'); sub.append(colsWrap);
-              sub.addEventListener('toggle', async () => {
-                if (!sub.open || colsWrap.childNodes.length) return;
+              row.append(toggle, el('span', isV ? 'V' : 'T', 'cat-badge' + (isV ? ' v' : '')), b);
+              const colsWrap = el('div'); colsWrap.hidden = true;
+              toggle.addEventListener('click', async () => {
+                const open = toggle.getAttribute('aria-expanded') !== 'true';
+                toggle.setAttribute('aria-expanded', String(open));
+                colsWrap.hidden = !open;
+                if (!open || colsWrap.childNodes.length) return;
                 try {
                   const detObj = await fetchCols(s.name, t.name);
                   (detObj?.columns || []).forEach(c => {
                     const cb = el('button', `${c.name}: ${c.type}`, 'cat-col'); cb.type = 'button';
                     cb.addEventListener('click', () => {
                       const ta = byId('wb-textarea'); ta.setRangeText(formatSqlIdent(c.name), ta.selectionStart, ta.selectionEnd, 'end');
-                      state.wbTabs[state.wbTabIdx].sql = ta.value; saveWbTabs(); syncHighlight();
+                      state.wbTabs[state.wbTabIdx].sql = ta.value; saveWbTabs(); syncHighlight(); syncWbStmtBadge();
                       if (isCompact() && sheetState?.kind === 'wb-schemas') closeSheet();
                       else ta.focus();
                     });
@@ -1689,7 +1742,8 @@ enum EmbeddedUIScript {
                   });
                 } catch (_) {}
               });
-              det.append(sub);
+              wrap.append(row, colsWrap);
+              det.append(wrap);
             });
             frag.append(det);
           });
@@ -1719,6 +1773,7 @@ enum EmbeddedUIScript {
         );
         byId('wb-textarea').value = state.wbTabs[state.wbTabIdx]?.sql || '';
         syncHighlight();
+        syncWbStmtBadge();
       }
 
       // EXPLAIN parser helpers
@@ -1916,7 +1971,7 @@ enum EmbeddedUIScript {
             const sw = (1.2 + (Math.log10(Math.max(10, rn)) / Math.log10(Math.max(100, peakRows))) * 2.2).toFixed(1);
             svg.append(svgEl('path', { d: `M ${vx} ${p.y + rowH} V ${c.y + rowH / 2} H ${c.x}`, fill: 'none', stroke: hot ? 'var(--conduit-hot)' : 'var(--conduit)', 'stroke-width': sw }));
             if (rn > 0) {
-              const lt = svgEl('text', { x: (vx + c.x) / 2, y: c.y + rowH / 2 - 5, 'text-anchor': 'middle', class: 'r-meta r-halo' });
+              const lt = svgEl('text', { x: (vx + c.x) / 2, y: c.y + rowH / 2 - 5, 'text-anchor': 'middle', class: 'r-meta' });
               lt.textContent = fmtCompact(rn); svg.append(lt);
             }
           });
@@ -1946,9 +2001,146 @@ enum EmbeddedUIScript {
         body.replaceChildren(main, opCard);
       }
 
+      // Quote/comment-aware SQL statement splitter (handles '...', "...", --, nested /* */, $$...$$)
+      function splitSqlStatements(sql) {
+        const src = String(sql || '');
+        const len = src.length;
+        const stmts = [];
+        let start = 0;
+        let i = 0;
+        let hasCode = false;
+
+        const pushStmt = endIdx => {
+          const raw = src.slice(start, endIdx);
+          if (hasCode && raw.trim()) {
+            let ts = start;
+            while (ts < endIdx && /\s/.test(src[ts])) ts++;
+            let te = endIdx;
+            while (te > ts && /\s/.test(src[te - 1])) te--;
+            stmts.push({ start, end: endIdx, trimStart: ts, trimEnd: te, text: src.slice(ts, te) });
+          }
+          start = endIdx + 1;
+          hasCode = false;
+        };
+
+        while (i < len) {
+          const ch = src[i];
+          const nx = src[i + 1];
+          // Line comment
+          if (ch === '-' && nx === '-') {
+            i += 2;
+            while (i < len && src[i] !== '\n') i++;
+            continue;
+          }
+          // Block comment (supports nesting)
+          if (ch === '/' && nx === '*') {
+            let depth = 1;
+            i += 2;
+            while (i < len && depth > 0) {
+              if (src[i] === '/' && src[i + 1] === '*') { depth++; i += 2; }
+              else if (src[i] === '*' && src[i + 1] === '/') { depth--; i += 2; }
+              else i++;
+            }
+            continue;
+          }
+          // Single-quoted string with '' escape
+          if (ch === "'") {
+            hasCode = true;
+            i++;
+            while (i < len) {
+              if (src[i] === "'") {
+                if (src[i + 1] === "'") { i += 2; continue; }
+                i++; break;
+              }
+              i++;
+            }
+            continue;
+          }
+          // Double-quoted identifier with "" escape
+          if (ch === '"') {
+            hasCode = true;
+            i++;
+            while (i < len) {
+              if (src[i] === '"') {
+                if (src[i + 1] === '"') { i += 2; continue; }
+                i++; break;
+              }
+              i++;
+            }
+            continue;
+          }
+          // Dollar-quoted string ($tag$...$tag$)
+          if (ch === '$') {
+            const m = src.slice(i).match(/^\$([A-Za-z_][A-Za-z0-9_]*)?\$/);
+            if (m) {
+              const delim = m[0];
+              hasCode = true;
+              i += delim.length;
+              const closeIdx = src.indexOf(delim, i);
+              i = closeIdx >= 0 ? closeIdx + delim.length : len;
+              continue;
+            }
+          }
+          if (ch === ';') {
+            pushStmt(i);
+            i++;
+            continue;
+          }
+          if (!/\s/.test(ch)) hasCode = true;
+          i++;
+        }
+        pushStmt(len);
+        return stmts;
+      }
+
+      function resolveWbStatement(ta) {
+        const src = ta ? ta.value : '';
+        const stmts = splitSqlStatements(src);
+        const selStart = ta ? (ta.selectionStart || 0) : 0;
+        const selEnd = ta ? (ta.selectionEnd || 0) : 0;
+        if (selStart !== selEnd) {
+          const picked = src.slice(selStart, selEnd).trim();
+          if (picked) {
+            return { sql: picked, isSelection: true, index: 0, total: stmts.length };
+          }
+        }
+        if (!stmts.length) return { sql: src.trim(), isSelection: false, index: 0, total: 0 };
+        let idx = stmts.findIndex(s => selStart >= s.start && selStart <= s.end);
+        if (idx < 0) {
+          for (let k = stmts.length - 1; k >= 0; k--) {
+            if (selStart >= stmts[k].start) { idx = k; break; }
+          }
+        }
+        if (idx < 0) idx = 0;
+        return { sql: stmts[idx].text, isSelection: false, index: idx + 1, total: stmts.length };
+      }
+
+      function syncWbStmtBadge() {
+        const badge = byId('wb-stmt-badge');
+        const ta = byId('wb-textarea');
+        if (!badge || !ta) return;
+        const resolved = resolveWbStatement(ta);
+        if (resolved.isSelection) {
+          badge.textContent = 'Sel';
+          badge.title = 'Running selected SQL text';
+          badge.hidden = false;
+        } else if (resolved.total > 1) {
+          badge.textContent = `Stmt ${resolved.index}/${resolved.total}`;
+          badge.title = `Executing statement ${resolved.index} of ${resolved.total} at cursor`;
+          badge.hidden = false;
+        } else {
+          badge.hidden = true;
+        }
+      }
+
       async function runWbSQL() {
-        const sql = byId('wb-textarea').value;
-        byId('wb-receipt').textContent = 'Running…';
+        const ta = byId('wb-textarea');
+        const resolved = resolveWbStatement(ta);
+        const sql = resolved.sql;
+        if (!sql) { toast('No SQL statement to execute', true); return; }
+        byId('wb-receipt').textContent = resolved.isSelection
+          ? 'Running selection…'
+          : (resolved.total > 1 ? `Running Stmt ${resolved.index}/${resolved.total}…` : 'Running…');
         byId('sql-completions').hidden = true;
         state.wbQueryError = null;
         try {
@@ -1957,7 +2149,8 @@ enum EmbeddedUIScript {
           const res = await api('sql', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
           state.wbQueryResult = res; state.wbSortCol = -1; state.wbOut = 'results';
           const eng = (state.health?.storage_engine || 'ducklake') + '/' + (state.wbCatalog || state.health?.catalog_alias || 'lake');
-          byId('wb-receipt').textContent = `${res.returnedRows} rows · ${fmtDur(res.elapsedMs)} · ${eng}${res.estimatedBytes ? ' · ' + fmtBytes(res.estimatedBytes) : ''}`;
+          const prefix = resolved.isSelection ? 'Sel · ' : (resolved.total > 1 ? `Stmt ${resolved.index}/${resolved.total} · ` : '');
+          byId('wb-receipt').textContent = `${prefix}${res.returnedRows} rows · ${fmtDur(res.elapsedMs)} · ${eng}${res.estimatedBytes ? ' · ' + fmtBytes(res.estimatedBytes) : ''}`;
           renderWbLower();
         } catch (e) {
           state.wbQueryResult = null;
@@ -1975,19 +2168,22 @@ enum EmbeddedUIScript {
           state.wbDiff = { orig: sql, compiled: res.sql };
           state.wbOut = 'diff';
           byId('wb-receipt').textContent = changed ? 'Format diff ready.' : 'Already normalized.';
-          if (apply && changed) { byId('wb-textarea').value = res.sql; state.wbTabs[state.wbTabIdx].sql = res.sql; saveWbTabs(); syncHighlight(); }
+          if (apply && changed) { byId('wb-textarea').value = res.sql; state.wbTabs[state.wbTabIdx].sql = res.sql; saveWbTabs(); syncHighlight(); syncWbStmtBadge(); }
           renderWbLower();
         } catch (e) { toast(e.message, true); }
       }
       async function runWbExplain(analyze, outMode = 'tree') {
-        const sql = byId('wb-textarea').value.trim() || 'SELECT table_schema, count(*) AS cnt FROM information_schema.tables GROUP BY 1';
+        const ta = byId('wb-textarea');
+        const resolved = resolveWbStatement(ta);
+        const sql = resolved.sql || 'SELECT table_schema, count(*) AS cnt FROM information_schema.tables GROUP BY 1';
         byId('wb-receipt').textContent = analyze ? 'Analyzing…' : 'Planning…';
         try {
           const payload = { sql, analyze: Boolean(analyze) };
           if (state.wbCatalog) payload.catalog = state.wbCatalog;
           const res = await api('sql/explain', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
           state.wbExplainResult = res; state.wbOpIdx = 0; state.wbOut = outMode;
-          byId('wb-receipt').textContent = `${analyze ? 'Analyzed' : 'Planned'} in ${fmtDur(res.elapsedMs)}`;
+          const prefix = resolved.isSelection ? 'Sel · ' : (resolved.total > 1 ? `Stmt ${resolved.index}/${resolved.total} · ` : '');
+          byId('wb-receipt').textContent = `${prefix}${analyze ? 'Analyzed' : 'Planned'} in ${fmtDur(res.elapsedMs)}`;
           renderWbLower();
         } catch (e) {
           state.wbQueryError = e.message || 'Explain error';
@@ -2253,7 +2449,12 @@ enum EmbeddedUIScript {
         renderCompPop();
       }
 
-      byId('wb-textarea').addEventListener('input', () => { state.wbTabs[state.wbTabIdx].sql = byId('wb-textarea').value; saveWbTabs(); syncHighlight(); clearTimeout(compTimer); compTimer = setTimeout(() => suggestComp(false), 60); });
+      byId('wb-textarea').addEventListener('input', () => { state.wbTabs[state.wbTabIdx].sql = byId('wb-textarea').value; saveWbTabs(); syncHighlight(); syncWbStmtBadge(); clearTimeout(compTimer); compTimer = setTimeout(() => suggestComp(false), 60); });
+      byId('wb-textarea').addEventListener('click', syncWbStmtBadge);
+      byId('wb-textarea').addEventListener('keyup', syncWbStmtBadge);
+      document.addEventListener('selectionchange', () => {
+        if (document.activeElement === byId('wb-textarea')) syncWbStmtBadge();
+      });
       byId('wb-textarea').addEventListener('scroll', () => { byId('wb-pre').scrollTop = byId('wb-textarea').scrollTop; byId('wb-pre').scrollLeft = byId('wb-textarea').scrollLeft; positionCompPop(); });
       byId('wb-textarea').addEventListener('blur', () => { setTimeout(() => { byId('sql-completions').hidden = true; }, 120); });
       byId('wb-textarea').addEventListener('keydown', e => {
@@ -2453,6 +2654,491 @@ enum EmbeddedUIScript {
         }
       }
 
+      // Full-Width Searchable Run Log Viewer
+      function stopLvTimers() {
+        if (state.lvPollId) { clearInterval(state.lvPollId); state.lvPollId = null; }
+        if (state.lvElapsedId) { clearInterval(state.lvElapsedId); state.lvElapsedId = null; }
+      }
+      function updateLvElapsedUI() {
+        const node = byId('lv-elapsed');
+        if (!node || !state.lvRun || !isRunActive(state.lvRun)) return;
+        const started = new Date(state.lvRun.startedAt).getTime();
+        if (Number.isFinite(started)) node.textContent = fmtDur(Math.max(0, Date.now() - started));
+      }
+      function buildLogLines(run) {
+        const lines = [];
+        const pushBlock = (stream, text) => {
+          if (!text) return;
+          String(text).split('\n').forEach(l => lines.push({ stream, text: l }));
+        };
+        if (run?.summary) pushBlock('stdout', run.summary);
+        if (run?.stdoutTail) pushBlock('stdout', run.stdoutTail);
+        if (run?.errorDetail) pushBlock('stderr', run.errorDetail);
+        if (run?.stderrTail) pushBlock('stderr', run.stderrTail);
+        return lines;
+      }
+      function appendHighlightedText(parent, text, needleLower, matchCounter) {
+        if (!needleLower) { parent.append(document.createTextNode(text)); return; }
+        const lower = text.toLowerCase();
+        const nLen = needleLower.length;
+        let idx = 0, pos;
+        while ((pos = lower.indexOf(needleLower, idx)) !== -1) {
+          if (pos > idx) parent.append(document.createTextNode(text.slice(idx, pos)));
+          const hit = el('mark', text.slice(pos, pos + nLen), 'log-hit');
+          hit.dataset.matchIdx = String(matchCounter.count++);
+          parent.append(hit);
+          idx = pos + nLen;
+        }
+        if (idx < text.length) parent.append(document.createTextNode(text.slice(idx)));
+      }
+      function syncLvActiveMatch(scrollToHit = false) {
+        const body = byId('lv-body');
+        if (!body) return;
+        const hits = body.querySelectorAll('mark.log-hit');
+        state.lvMatchCount = hits.length;
+        const countEl = byId('lv-match-count');
+        const prevBtn = byId('lv-prev');
+        const nextBtn = byId('lv-next');
+        if (!state.lvSearch.trim()) {
+          if (countEl) countEl.textContent = '';
+          if (prevBtn) prevBtn.disabled = true;
+          if (nextBtn) nextBtn.disabled = true;
+          return;
+        }
+        if (!hits.length) {
+          if (countEl) countEl.textContent = '0 matches';
+          if (prevBtn) prevBtn.disabled = true;
+          if (nextBtn) nextBtn.disabled = true;
+          return;
+        }
+        if (state.lvMatchIdx >= hits.length) state.lvMatchIdx = 0;
+        if (state.lvMatchIdx < 0) state.lvMatchIdx = hits.length - 1;
+        hits.forEach((h, i) => h.classList.toggle('active', i === state.lvMatchIdx));
+        if (countEl) countEl.textContent = `${state.lvMatchIdx + 1}/${hits.length}`;
+        if (prevBtn) prevBtn.disabled = hits.length <= 1;
+        if (nextBtn) nextBtn.disabled = hits.length <= 1;
+        if (scrollToHit) hits[state.lvMatchIdx]?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+      function renderRunLogViewer(opts = {}) {
+        const body = byId('lv-body');
+        if (!body || !state.lvOpen) return;
+        const run = state.lvRun;
+        byId('lv-title').textContent = state.lvJobId || run?.jobID || 'Run Logs';
+        byId('lv-run-id').textContent = run?.runID ? String(run.runID).slice(0, 12) : '';
+        const stSlot = byId('lv-status-slot');
+        if (stSlot) stSlot.replaceChildren(stInline(run?.status || 'unknown'));
+        const liveMeta = byId('lv-live-meta');
+        if (liveMeta) liveMeta.hidden = !isRunActive(run);
+        updateLvElapsedUI();
+
+        byId('lv-streams')?.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.stream === state.lvStream));
+        byId('lv-wrap')?.setAttribute('aria-pressed', String(state.lvWrap));
+        byId('lv-autoscroll')?.setAttribute('aria-pressed', String(state.lvAutoScroll));
+        body.classList.toggle('nowrap', !state.lvWrap);
+
+        const allLines = buildLogLines(run);
+        const filtered = state.lvStream === 'all' ? allLines : allLines.filter(l => l.stream === state.lvStream);
+        if (!filtered.length) {
+          emptyBox(body, isRunActive(run) ? 'Waiting for log output…' : 'No log lines captured', state.lvStream === 'all' ? 'This run has not produced stdout or stderr output yet.' : `No ${state.lvStream} lines for this run.`);
+          syncLvActiveMatch(false);
+          return;
+        }
+        const needle = state.lvSearch.trim().toLowerCase();
+        const matchCounter = { count: 0 };
+        const frag = document.createDocumentFragment();
+        const wasNearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+        filtered.forEach((entry, i) => {
+          const row = el('div', null, 'log-line ' + entry.stream);
+          const ln = el('span', String(i + 1), 'log-ln');
+          const txt = el('span', null, 'log-txt');
+          appendHighlightedText(txt, entry.text, needle, matchCounter);
+          row.append(ln, txt);
+          frag.append(row);
+        });
+        body.replaceChildren(frag);
+        syncLvActiveMatch(Boolean(opts.scrollToMatch));
+        if (!needle && state.lvAutoScroll && (opts.forceBottom || wasNearBottom || isRunActive(run))) {
+          body.scrollTop = body.scrollHeight;
+        }
+      }
+      function openRunLogViewer(jobId, runObj) {
+        if (!runObj) return;
+        stopLvTimers();
+        state.lvRestoreFocus = document.activeElement;
+        state.lvOpen = true;
+        state.lvJobId = jobId || runObj.jobID || '';
+        state.lvRun = Object.assign({}, runObj);
+        state.lvMatchIdx = 0;
+        const bg = byId('log-viewer-bg');
+        if (bg) bg.hidden = false;
+        const searchEl = byId('lv-search');
+        if (searchEl) searchEl.value = state.lvSearch;
+        renderRunLogViewer({ forceBottom: true });
+        requestAnimationFrame(() => byId('lv-close')?.focus());
+
+        const runId = runObj.runID;
+        const fetchLogs = async () => {
+          if (!state.lvOpen || !runId || String(runId).startsWith('pending-')) return;
+          try {
+            const logData = await api('runs/' + encodeURIComponent(runId) + '/logs');
+            if (!state.lvOpen || state.lvRun?.runID !== runId) return;
+            const nextStatus = String(logData.status || state.lvRun.status || '').toLowerCase();
+            state.lvRun = Object.assign({}, state.lvRun, {
+              status: nextStatus || state.lvRun.status,
+              durationMs: logData.elapsed_ms ?? logData.durationMs ?? state.lvRun.durationMs,
+              exitCode: logData.exit_code ?? logData.exitCode ?? state.lvRun.exitCode,
+              stdoutTail: logData.stdout ?? logData.stdoutTail ?? state.lvRun.stdoutTail,
+              stderrTail: logData.stderr ?? logData.stderrTail ?? state.lvRun.stderrTail,
+              summary: logData.summary ?? state.lvRun.summary,
+              errorDetail: logData.error_detail ?? logData.errorDetail ?? state.lvRun.errorDetail,
+              finishedAt: logData.finishedAt ?? state.lvRun.finishedAt,
+            });
+            renderRunLogViewer();
+            if (!isRunActive({ status: nextStatus })) stopLvTimers();
+          } catch (_) {}
+        };
+        if (runId && !String(runId).startsWith('pending-')) {
+          fetchLogs();
+          if (isRunActive(runObj)) {
+            state.lvElapsedId = setInterval(updateLvElapsedUI, 250);
+            state.lvPollId = setInterval(fetchLogs, 750);
+          }
+        }
+      }
+      function closeRunLogViewer() {
+        stopLvTimers();
+        state.lvOpen = false;
+        const bg = byId('log-viewer-bg');
+        if (bg) bg.hidden = true;
+        if (state.lvRestoreFocus && typeof state.lvRestoreFocus.focus === 'function') {
+          try { state.lvRestoreFocus.focus(); } catch (_) {}
+        }
+        state.lvRestoreFocus = null;
+      }
+      byId('lv-close')?.addEventListener('click', closeRunLogViewer);
+      byId('log-viewer-bg')?.addEventListener('click', e => { if (e.target === byId('log-viewer-bg')) closeRunLogViewer(); });
+      byId('lv-streams')?.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+        state.lvStream = b.dataset.stream;
+        state.lvMatchIdx = 0;
+        renderRunLogViewer();
+      }));
+      byId('lv-search')?.addEventListener('input', e => {
+        state.lvSearch = e.target.value;
+        state.lvMatchIdx = 0;
+        renderRunLogViewer({ scrollToMatch: true });
+      });
+      byId('lv-prev')?.addEventListener('click', () => {
+        if (state.lvMatchCount > 0) { state.lvMatchIdx = (state.lvMatchIdx - 1 + state.lvMatchCount) % state.lvMatchCount; syncLvActiveMatch(true); }
+      });
+      byId('lv-next')?.addEventListener('click', () => {
+        if (state.lvMatchCount > 0) { state.lvMatchIdx = (state.lvMatchIdx + 1) % state.lvMatchCount; syncLvActiveMatch(true); }
+      });
+      byId('lv-wrap')?.addEventListener('click', () => { state.lvWrap = !state.lvWrap; renderRunLogViewer(); });
+      byId('lv-autoscroll')?.addEventListener('click', () => { state.lvAutoScroll = !state.lvAutoScroll; renderRunLogViewer({ forceBottom: state.lvAutoScroll }); });
+      byId('lv-copy')?.addEventListener('click', () => {
+        const lines = buildLogLines(state.lvRun);
+        const shown = state.lvStream === 'all' ? lines : lines.filter(l => l.stream === state.lvStream);
+        copyText(shown.map(l => l.text).join('\n'), 'Copied logs');
+      });
+      byId('lv-download')?.addEventListener('click', () => {
+        const lines = buildLogLines(state.lvRun);
+        const shown = state.lvStream === 'all' ? lines : lines.filter(l => l.stream === state.lvStream);
+        const safeJob = String(state.lvJobId || 'arisoo-run').replace(/[^a-zA-Z0-9._-]+/g, '_');
+        const safeRun = String(state.lvRun?.runID || 'log').slice(0, 12);
+        const url = URL.createObjectURL(new Blob([shown.map(l => `[${l.stream}] ${l.text}`).join('\n')], { type: 'text/plain;charset=utf-8' }));
+        const a = el('a'); a.href = url; a.download = `${safeJob}-${safeRun}.log`; a.click(); URL.revokeObjectURL(url);
+      });
+
+      // Full-Page Pipeline Detail View
+      function closePipelineDetail() {
+        state.pipeDetailJobId = null;
+        state.pipeDetailData = null;
+        state.pipeDetailLoading = false;
+        const listView = byId('pipe-list-view');
+        const detailView = byId('pipe-detail-view');
+        if (detailView) detailView.hidden = true;
+        if (listView) listView.hidden = false;
+        renderPipelines();
+      }
+      async function openPipelineDetail(jobId) {
+        if (!jobId) return;
+        if (sheetState?.kind === 'pipe-insp') closeSheet(true);
+        state.pipeDetailJobId = jobId;
+        state.pipeSelJobId = jobId;
+        state.pipeDetailLoading = true;
+        const listView = byId('pipe-list-view');
+        const detailView = byId('pipe-detail-view');
+        if (listView) listView.hidden = true;
+        if (detailView) detailView.hidden = false;
+        renderPipelineDetail();
+        try {
+          let detail;
+          try {
+            detail = await api('jobs/' + encodeURIComponent(jobId));
+          } catch (err) {
+            detail = await api('jobs?id=' + encodeURIComponent(jobId));
+            if (Array.isArray(detail)) {
+              const found = detail.find(x => x.id === jobId) || null;
+              detail = found ? { job: found, runs: state.runs.filter(r => r.jobID === jobId).slice(0, 50) } : null;
+            }
+          }
+          if (state.pipeDetailJobId === jobId) {
+            state.pipeDetailData = detail;
+            state.pipeDetailLoading = false;
+            renderPipelineDetail();
+          }
+        } catch (_) {
+          if (state.pipeDetailJobId === jobId) {
+            state.pipeDetailLoading = false;
+            renderPipelineDetail();
+          }
+        }
+      }
+      function computeRunStatsLocal(runs) {
+        const total = runs.length;
+        const succeeded = runs.filter(r => r.status === 'succeeded').length;
+        const failed = runs.filter(r => r.status === 'failed').length;
+        const timedOut = runs.filter(r => r.status === 'timed_out').length;
+        const running = runs.filter(r => isRunActive(r)).length;
+        const durs = runs.map(r => Number(r.durationMs || 0)).filter(v => v > 0).sort((a, b) => a - b);
+        const pct = p => durs.length ? durs[Math.min(durs.length - 1, Math.floor((durs.length - 1) * p))] : 0;
+        return {
+          total,
+          succeeded,
+          failed,
+          timed_out: timedOut,
+          running,
+          success_rate: total ? (succeeded / total) * 100 : null,
+          avg_duration_ms: durs.length ? durs.reduce((s, v) => s + v, 0) / durs.length : 0,
+          p50_duration_ms: pct(0.5),
+          p95_duration_ms: pct(0.95),
+          last_error: runs.find(r => r.errorDetail)?.errorDetail || null,
+        };
+      }
+      function renderPipelineDetail() {
+        const host = byId('pipe-detail-view');
+        if (!host || !state.pipeDetailJobId) return;
+        const d = state.pipeDetailData;
+        const localJob = state.jobs.find(j => j.id === state.pipeDetailJobId);
+        const job = d?.job || (d?.id ? d : null) || localJob || { id: state.pipeDetailJobId, pool: '-', schedule: 'manual', enabled: true };
+        const runs = Array.isArray(d?.runs) && d.runs.length
+          ? d.runs
+          : activeConfiguredRuns().filter(r => r.jobID === job.id).slice(0, 50);
+        const stats = d?.stats || computeRunStatsLocal(runs);
+        const sla = d?.sla || state.freshness.find(f => String(f.model || '').toLowerCase() === String(job.id).replace('/', '.').toLowerCase()) || null;
+        const latestRun = runs[0] || null;
+
+        const backBtn = el('button', null, 'btn capsule sm pd-back-btn');
+        backBtn.type = 'button';
+        const backSvg = svgEl('svg', { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+        backSvg.append(svgEl('path', { d: 'M10 3L5 8l5 5' }), svgEl('path', { d: 'M5 8h8' }));
+        backBtn.append(backSvg, el('span', 'Back to Pipelines'));
+        backBtn.addEventListener('click', closePipelineDetail);
+
+        // Header
+        const head = el('div', null, 'pd-head');
+        const headMain = el('div', null, 'pd-head-main');
+        const titleRow = el('div', null, 'pd-title-row');
+        titleRow.append(el('h1', job.id, 'pd-title'));
+        if (latestRun) titleRow.append(stInline(latestRun.status));
+        else titleRow.append(stInline(job.enabled === false ? 'paused' : 'idle', ''));
+        const chips = el('div', null, 'pd-meta-chips');
+        chips.append(el('span', 'Pool: ' + (job.pool || 'default'), 'pd-chip'));
+        chips.append(el('span', job.schedule || 'manual', 'pd-chip mono'));
+        if (job.kind) chips.append(el('span', job.kind, 'pd-chip'));
+        if (sla) {
+          const isStale = Boolean(sla.isStale ?? sla.is_stale);
+          const isDis = Boolean(sla.slaDisabled ?? sla.sla_disabled);
+          const maxAge = sla.maxAgeMinutes ?? sla.max_age_minutes ?? '-';
+          const slaTxt = isDis ? 'SLA: Disabled' : `SLA: ${maxAge}m (${isStale ? 'stale' : 'fresh'})`;
+          const slaBtn = el('button', slaTxt, 'pd-chip btn-chip ' + (isStale ? 'warn' : (isDis ? '' : 'ok')));
+          slaBtn.type = 'button';
+          slaBtn.addEventListener('click', () => openSLADrawer(sla.model || sla.source || job.id.replace('/', '.'), sla));
+          chips.append(slaBtn);
+        }
+        headMain.append(titleRow, chips);
+        if (job.description) headMain.append(el('p', job.description, 'pd-desc'));
+
+        const actions = el('div', null, 'pd-actions');
+        const sw = el('button', null, 'sw' + (job.enabled !== false ? ' on' : ''));
+        sw.type = 'button';
+        sw.setAttribute('aria-label', (job.enabled !== false ? 'Pause ' : 'Enable ') + job.id);
+        sw.append(el('span', null, 'sw-track'), el('span', job.enabled !== false ? 'Enabled' : 'Paused'));
+        sw.addEventListener('click', async () => {
+          sw.disabled = true;
+          try {
+            const up = await api('jobs/' + encodeURIComponent(job.id) + '/toggle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: job.enabled === false }) });
+            job.enabled = up.enabled;
+            const localJob = state.jobs.find(x => x.id === job.id);
+            if (localJob) localJob.enabled = up.enabled;
+            renderPipelineDetail();
+            toast(job.id + (up.enabled ? ' enabled' : ' paused'));
+          } catch (err) { toast(err.message, true); } finally { sw.disabled = false; }
+        });
+        const trigBtn = el('button', state.pipePendingJobs.has(job.id) ? 'Running…' : 'Trigger Now', 'btn capsule prominent sm');
+        trigBtn.type = 'button';
+        trigBtn.disabled = job.enabled === false || state.pipePendingJobs.has(job.id);
+        trigBtn.addEventListener('click', async () => {
+          await triggerPipelineJob(job, trigBtn);
+          if (state.pipeDetailJobId === job.id) renderPipelineDetail();
+        });
+        actions.append(sw, trigBtn);
+        head.append(headMain, actions);
+
+        // KPI Cards
+        const kpis = el('div', null, 'pd-kpis');
+        const mkKpi = (k, v, s) => {
+          const c = el('div', null, 'pd-kpi');
+          c.append(el('span', k, 'pd-kpi-k'), el('span', v, 'pd-kpi-v num'), el('span', s, 'pd-kpi-s'));
+          return c;
+        };
+        const rawRate = stats.success_rate;
+        const ratePct = rawRate == null ? '-' : (rawRate <= 1 && rawRate > 0 ? (rawRate * 100).toFixed(1) : Number(rawRate).toFixed(1)) + '%';
+        const failCount = Number(stats.failed || 0) + Number(stats.timed_out || 0);
+        kpis.append(
+          mkKpi('Success Rate', ratePct, `${stats.succeeded ?? 0} of ${stats.total ?? runs.length} runs`),
+          mkKpi('Avg Duration', fmtDur(stats.avg_duration_ms), `P50 ${fmtDur(stats.p50_duration_ms)} · P95 ${fmtDur(stats.p95_duration_ms)}`),
+          mkKpi('Total Runs', fmtNum(stats.total ?? runs.length), failCount ? `${failCount} failed / timed out` : 'Zero failures in window'),
+          mkKpi('Last Run', latestRun ? relTime(latestRun.startedAt) : '-', latestRun ? latestRun.status : 'No runs recorded')
+        );
+
+        // Visual History Strip
+        const stripCard = el('div', null, 'pd-strip-card');
+        const stripHead = el('div', null, 'pd-strip-head');
+        stripHead.append(el('h3', 'Recent Run History'), el('span', `${Math.min(40, runs.length)} most recent`, 'muted num'));
+        const strip = el('div', null, 'pd-strip');
+        if (runs.length) {
+          runs.slice(0, 40).reverse().forEach(r => {
+            const cell = el('button', null, 'pd-strip-cell ' + codeForRun(r.status));
+            cell.type = 'button';
+            cell.setAttribute('aria-label', `Run ${r.runID} ${r.status}`);
+            cell.addEventListener('mouseenter', e => showTip(e, `${shortClock(r.startedAt)} · ${r.status} · ${fmtDur(r.durationMs)}`));
+            cell.addEventListener('mouseleave', hideTip);
+            cell.addEventListener('click', () => openRunLogViewer(job.id, r));
+            strip.append(cell);
+          });
+        } else {
+          strip.append(el('span', state.pipeDetailLoading ? 'Loading runs…' : 'No run history yet.', 'muted'));
+        }
+        stripCard.append(stripHead, strip);
+
+        // Full Runs Table (responsive cards on mobile)
+        const runsCard = el('div', null, 'pd-card pd-runs-card');
+        const runsHead = el('div', null, 'pd-runs-head');
+        runsHead.append(el('h3', 'Runs'), el('span', 'Click any run to open full-width logs', 'muted'));
+        runsCard.append(runsHead);
+        if (!runs.length) {
+          const empty = el('div', state.pipeDetailLoading ? 'Loading runs…' : 'No runs found for this pipeline.', 'empty-state');
+          runsCard.append(empty);
+        } else if (isMobile()) {
+          const rc = el('div', null, 'pd-run-cards');
+          runs.forEach(r => {
+            const card = el('div', null, 'pipe-card click');
+            const top = el('div', null, 'pipe-card-top');
+            top.append(stInline(r.status), el('span', fmtDur(r.durationMs), 'mono num muted'));
+            const meta = el('div', null, 'pipe-card-meta');
+            meta.append(el('span', `${String(r.runID || '').slice(0, 10)} · ${relTime(r.startedAt)}`, 'mono'), el('span', r.trigger || 'manual', 'dim'));
+            card.append(top, meta);
+            card.addEventListener('click', () => openRunLogViewer(job.id, r));
+            rc.append(card);
+          });
+          runsCard.append(rc);
+        } else {
+          const sc = el('div', null, 'pd-runs-scroll');
+          const tbl = el('table', null, 'dt');
+          const hr = tbl.createTHead().insertRow();
+          ['Run ID', 'Status', 'Started', 'Duration', 'Exit', 'Trigger', 'Logs'].forEach(h => hr.append(el('th', h)));
+          const tb = tbl.createTBody();
+          runs.forEach(r => {
+            const tr = tb.insertRow(); tr.className = 'click';
+            const tdSt = tr.insertCell(); tdSt.append(stInline(r.status));
+            const tdBtn = tr.insertCell();
+            const lb = el('button', 'Logs', 'btn capsule sm'); lb.type = 'button';
+            lb.addEventListener('click', e => { e.stopPropagation(); openRunLogViewer(job.id, r); });
+            tdBtn.append(lb);
+            tr.replaceChildren(
+              el('td', String(r.runID || '').slice(0, 12), 'mono'),
+              tdSt,
+              el('td', r.startedAt ? new Date(r.startedAt).toLocaleString() : '-', 'muted num'),
+              el('td', isRunActive(r) ? 'running…' : fmtDur(r.durationMs), 'num'),
+              el('td', r.exitCode == null ? '-' : String(r.exitCode), 'mono dim'),
+              el('td', r.trigger || '-', 'muted'),
+              tdBtn
+            );
+            tr.addEventListener('click', () => openRunLogViewer(job.id, r));
+          });
+          sc.append(tbl);
+          runsCard.append(sc);
+        }
+
+        // Relations & Config Grid
+        const grid = el('div', null, 'pd-grid');
+        const relCard = el('div', null, 'pd-card');
+        relCard.append(el('h3', 'Dependencies & Related Assets'));
+        const up = d?.upstream || job.dependsOn || [];
+        const down = d?.downstream || [];
+        const assets = d?.related_assets || d?.assets || [];
+        const addChipGroup = (label, items, onClick) => {
+          const line = el('div', null, 'hop-line');
+          line.append(el('span', label + ':', 'kv-k'));
+          if (!items.length) line.append(el('span', 'None', 'dim'));
+          items.forEach(id => {
+            const b = el('button', String(id), 'hop-chip'); b.type = 'button';
+            b.addEventListener('click', () => onClick(String(id)));
+            line.append(b);
+          });
+          relCard.append(line);
+        };
+        addChipGroup('Upstream', up, id => openPipelineDetail(id));
+        addChipGroup('Downstream', down, id => openPipelineDetail(id));
+        const assetChipLine = el('div', null, 'hop-line');
+        assetChipLine.append(el('span', 'Assets:', 'kv-k'));
+        if (!assets.length) assetChipLine.append(el('span', 'None', 'dim'));
+        assets.forEach(item => {
+          const assetId = typeof item === 'string' ? item : String(item?.name || item?.source || '');
+          if (!assetId) return;
+          const staleSuffix = (typeof item === 'object' && item?.is_stale) ? ' (stale)' : '';
+          const b = el('button', assetId + staleSuffix, 'hop-chip'); b.type = 'button';
+          b.addEventListener('click', () => {
+            state.assetDomain = assetId.includes('.') ? assetId.split('.')[0] : 'all';
+            state.assetSelected = assetId;
+            state.assetSub = 'graph';
+            switchSpace('assets');
+          });
+          assetChipLine.append(b);
+        });
+        relCard.append(assetChipLine);
+
+        const cfgCard = el('div', null, 'pd-card');
+        cfgCard.append(el('h3', 'Configuration'));
+        const kvs = el('div', null, 'kv-rows');
+        const cmdText = job.command
+          ? (Array.isArray(job.args) && job.args.length ? `${job.command} ${job.args.join(' ')}` : job.command)
+          : (job.command_summary || job.summary || '-');
+        const cfgRows = [
+          ['Kind', job.kind || '-'],
+          ['Pool', job.pool || 'default'],
+          ['Schedule', job.schedule || 'manual'],
+          ['Timezone', job.timezone || 'local'],
+          ['Timeout', job.timeoutSeconds ? job.timeoutSeconds + 's' : (job.timeout_seconds ? job.timeout_seconds + 's' : '-')],
+          ['Retries', job.max_retries != null ? `${job.max_retries} (backoff ${job.retry_backoff_seconds ?? 0}s)` : '-'],
+          ['Command', cmdText],
+        ];
+        if (job.tenant) cfgRows.splice(1, 0, ['Tenant', job.tenant]);
+        const secKeys = Array.isArray(job.secret_keys) ? job.secret_keys : Object.keys(job.secretEnvMap || {});
+        if (secKeys.length) cfgRows.push(['Secrets', secKeys.join(', ')]);
+        cfgRows.forEach(([k, v]) => {
+          const r = el('div', null, 'kv-row');
+          const vv = el('span', v, 'kv-v mono'); vv.title = v;
+          r.append(el('span', k, 'kv-k'), vv);
+          kvs.append(r);
+        });
+        cfgCard.append(kvs);
+        grid.append(relCard, cfgCard);
+
+        host.replaceChildren(backBtn, head, kpis, stripCard, runsCard, grid);
+      }
+
       function renderPipeInspector(byJob) {
         const insp = byId('pipe-inspector');
         const job = state.jobs.find(j => j.id === state.pipeSelJobId);
@@ -2516,6 +3202,14 @@ enum EmbeddedUIScript {
           drawSub(state.pipeInspTab);
         }
         const foot = el('div', null, 'insp-foot');
+        const detailBtn = el('button', 'Details', 'btn sm'); detailBtn.type = 'button';
+        detailBtn.addEventListener('click', () => openPipelineDetail(job.id));
+        foot.append(detailBtn);
+        if (run) {
+          const expLogs = el('button', 'Expand Logs', 'btn sm'); expLogs.type = 'button';
+          expLogs.addEventListener('click', () => openRunLogViewer(job.id, run));
+          foot.append(expLogs);
+        }
         const matchingFresh = state.freshness.find(f => String(f.model || '').toLowerCase() === job.id.replace('/', '.').toLowerCase());
         if (matchingFresh) {
           const slaBtn = el('button', 'Edit SLA', 'btn sm'); slaBtn.type = 'button';
@@ -2581,8 +3275,7 @@ enum EmbeddedUIScript {
             const openRow = () => {
               state.pipeSelJobId = j.id;
               state.pipeSelRun = hist.length ? hist[hist.length - 1] : null;
-              renderPipelines();
-              openSheet('Run Inspector', byId('pipe-inspector'), { borrow: true, restoreFocus: card, kind: 'pipe-insp' });
+              openPipelineDetail(j.id);
             };
             card.addEventListener('click', openRow);
             card.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openRow(); } });
@@ -2630,10 +3323,14 @@ enum EmbeddedUIScript {
             triggerPipelineJob(j, trig);
           });
           const tdA = tr.insertCell(); tdA.append(trig);
-          tr.replaceChildren(el('td', j.id, 'mono'), el('td', j.pool || '-', 'muted'), el('td', j.schedule || 'manual', 'mono dim'), tdS, tdSw, tdA);
+          const tdName = tr.insertCell();
+          const nameBtn = el('button', j.id, 'pipe-name-btn'); nameBtn.type = 'button';
+          nameBtn.addEventListener('click', e => { e.stopPropagation(); state.pipeSelJobId = j.id; state.pipeSelRun = hist.length ? hist[hist.length - 1] : null; openPipelineDetail(j.id); });
+          tdName.append(nameBtn);
+          tr.replaceChildren(tdName, el('td', j.pool || '-', 'muted'), el('td', j.schedule || 'manual', 'mono dim'), tdS, tdSw, tdA);
           tr.addEventListener('click', () => {
-            state.pipeSelJobId = j.id; state.pipeSelRun = hist.length ? hist[hist.length - 1] : null; renderPipelines();
-            if (isCompact()) openSheet('Run Inspector', byId('pipe-inspector'), { borrow: true, restoreFocus: tr, kind: 'pipe-insp' });
+            state.pipeSelJobId = j.id; state.pipeSelRun = hist.length ? hist[hist.length - 1] : null;
+            openPipelineDetail(j.id);
           });
         });
         host.replaceChildren(tbl);
@@ -2657,13 +3354,19 @@ enum EmbeddedUIScript {
         openDrawer('Run All Pipelines', box);
       });
 
-      // 5. MEMORY (Faceted Store + Per-Collection Namespace Tree + Rich Clustered Graph + Safe Markdown Reader)
+      // 5. MEMORY OBSERVATORY (EventSource Live Sync + Retina Canvas2D Force Graph + Flow & Lifecycle + Timeline + List)
       let memTimer;
       const cleanDisplayNs = (ns, collection) => {
         const raw = String(ns || '').trim();
         if (!raw) return 'general';
         const parts = raw.split('/').filter(Boolean);
         const col = String(collection || '').toLowerCase();
+        // Collapse trailing redundant personal/general wrapper under homelab/arisoo
+        if (parts.length >= 3 && parts[parts.length - 1].toLowerCase() === 'general' && parts[parts.length - 2].toLowerCase() === 'personal') {
+          parts.splice(parts.length - 2, 2);
+        } else if (parts.length >= 2 && parts[parts.length - 1].toLowerCase() === 'general' && parts[0].toLowerCase() === 'homelab') {
+          parts.pop();
+        }
         // Strip leading collection/home/personal wrapper when redundant
         if (parts.length > 1 && col && parts[0].toLowerCase() === col) parts.shift();
         if (parts.length > 1 && (parts[0] === 'personal' || parts[0] === 'shared') && (col === 'homelab' || col === 'personal' || col === 'bots')) {
@@ -2736,232 +3439,1209 @@ enum EmbeddedUIScript {
         return root;
       }
 
-      function applyMemGraphTransform() {
-        const svg = byId('mem-graph-mount').querySelector('svg');
-        if (!svg) return;
-        svg.style.transform = `translate(${state.memGraphPan.x}px, ${state.memGraphPan.y}px) scale(${state.memGraphZoom})`;
-        byId('mg-pct').textContent = Math.round(state.memGraphZoom * 100) + '%';
+      // Autonomous real-time SSE stream for Memory Observatory
+      function setMemLiveBadge(mode, label) {
+        const badge = byId('mem-live-badge');
+        const txt = byId('mem-live-text');
+        const dot = badge?.querySelector('.live-dot');
+        if (!badge || !txt || !dot) return;
+        badge.classList.remove('live', 'warn');
+        dot.classList.remove('ok', 'warn', 'run');
+        if (mode === 'live') { badge.classList.add('live'); dot.classList.add('ok'); }
+        else if (mode === 'reconnecting') { badge.classList.add('warn'); dot.classList.add('warn'); }
+        else if (mode === 'connecting') { dot.classList.add('run'); }
+        txt.textContent = label;
       }
-      function fitMemGraph() {
-        const wrap = byId('mem-graph-wrap');
-        const svg = byId('mem-graph-mount').querySelector('svg');
-        if (!svg) return;
-        const vw = wrap.clientWidth || 720, vh = wrap.clientHeight || 560;
-        const sw = Number(svg.getAttribute('width')) || 720, sh = Number(svg.getAttribute('height')) || 520;
-        state.memGraphZoom = Math.min(1.15, Math.max(0.24, Math.min((vw * 0.94) / sw, (vh * 0.88) / sh)));
-        state.memGraphPan = { x: (vw - sw * state.memGraphZoom) / 2, y: (vh - sh * state.memGraphZoom) / 2 + 12 };
-        applyMemGraphTransform();
+      function stopMemStream() {
+        if (state.memSse) {
+          try { state.memSse.close(); } catch (_) {}
+          state.memSse = null;
+        }
+        state.memSseStatus = 'idle';
+      }
+      function ensureMemStream() {
+        if (state.space !== 'memory') return;
+        if (!state.memUnlocked && state.memLockedCols.length && !state.memUnlockedViaToken && !state.memItems.length) {
+          stopMemStream();
+          setMemLiveBadge('idle', 'Locked');
+          return;
+        }
+        if (typeof EventSource === 'undefined') { setMemLiveBadge('idle', 'Polling off'); return; }
+        if (state.memSse && state.memSse.readyState !== 2) return;
+        stopMemStream();
+        setMemLiveBadge('connecting', 'Connecting');
+        try {
+          const es = new EventSource('/api/memory/stream');
+          state.memSse = es;
+          es.addEventListener('open', () => {
+            state.memSseStatus = 'live';
+            setMemLiveBadge('live', 'Live');
+          });
+          es.addEventListener('memory_update', ev => {
+            state.memSseStatus = 'live';
+            setMemLiveBadge('live', 'Live');
+            let data = null;
+            try { data = JSON.parse(ev.data || '{}'); } catch (_) {}
+            const fp = data?.fingerprint || '';
+            if (fp && fp === state.memSseFingerprint) return;
+            const hadFp = Boolean(state.memSseFingerprint);
+            if (fp) state.memSseFingerprint = fp;
+            if (hadFp && state.space === 'memory') {
+              renderMemory({ softRefresh: true });
+            }
+          });
+          es.addEventListener('error', () => {
+            if (state.space !== 'memory') { stopMemStream(); return; }
+            state.memSseStatus = 'reconnecting';
+            setMemLiveBadge('reconnecting', 'Reconnecting');
+          });
+        } catch (_) {
+          setMemLiveBadge('reconnecting', 'Offline');
+        }
+      }
+      window.addEventListener('beforeunload', stopMemStream);
+
+      // Retina Canvas2D Force-Directed Physics Graph for Memory Observatory
+      const memSim = {
+        nodes: [],
+        nodeMap: new Map(),
+        edges: [],
+        clusters: new Map(),
+        alpha: 0,
+        raf: 0,
+        hoverId: null,
+        dragId: null,
+        dragMoved: false,
+        pointerBound: false,
+        width: 720,
+        height: 480,
+        dpr: 1,
+        clusterPalette: ['#5B5BD6', '#0284C7', '#16A34A', '#D97706', '#9333EA', '#0D9488', '#DC2626', '#64748B'],
+      };
+
+      function readGraphTheme() {
+        const cs = getComputedStyle(document.documentElement);
+        const g = (k, fb) => cs.getPropertyValue(k).trim() || fb;
+        const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+        return {
+          isDark,
+          canvasBg: g('--surface-sunken', isDark ? '#121318' : '#EEEFF3'),
+          surface: g('--surface', isDark ? '#17181F' : '#FFFFFF'),
+          elevated: g('--surface-elevated', isDark ? '#1E2029' : '#FFFFFF'),
+          ink: g('--ink', isDark ? '#F3F4F7' : '#141418'),
+          ink2: g('--ink-2', isDark ? '#B4B8C5' : '#4B4E5A'),
+          ink3: g('--ink-3', isDark ? '#8E93A4' : '#5C606E'),
+          line: g('--line-strong', isDark ? 'rgba(255,255,255,0.16)' : 'rgba(17,17,24,0.16)'),
+          accent: g('--accent', isDark ? '#98A1FA' : '#4F4EC7'),
+          accentFill: g('--accent-fill', '#5B5BD6'),
+          edge: g('--mem-edge', isDark ? 'rgba(180,184,197,0.34)' : 'rgba(75,78,90,0.30)'),
+          ok: g('--ok-dot', isDark ? '#22C55E' : '#16A34A'),
+          warn: g('--warn-dot', isDark ? '#F59E0B' : '#D97706'),
+          err: g('--err-dot', isDark ? '#F43F5E' : '#DC2626'),
+          run: g('--run-dot', isDark ? '#38BDF8' : '#0284C7'),
+        };
       }
 
-      function renderMemoryGraph() {
-        const mount = byId('mem-graph-mount');
-        const g = state.memGraph || { nodes: [], edges: [] };
+      function stopMemSim() {
+        if (memSim.raf) { cancelAnimationFrame(memSim.raf); memSim.raf = 0; }
+      }
+      function wakeMemSim(alpha = 0.55) {
+        if (state.memPhysicsPaused) { drawMemCanvas(); return; }
+        memSim.alpha = Math.max(memSim.alpha, alpha);
+        if (!memSim.raf && state.space === 'memory' && state.memView === 'graph') {
+          memSim.raf = requestAnimationFrame(stepMemSim);
+        }
+      }
+
+      function syncMemCanvasSize() {
+        const canvas = byId('mem-graph-canvas');
+        const wrap = byId('mem-graph-wrap');
+        if (!canvas || !wrap) return null;
+        const w = Math.max(100, wrap.clientWidth || 720);
+        const h = Math.max(100, wrap.clientHeight || 480);
+        const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+        }
+        memSim.width = w;
+        memSim.height = h;
+        memSim.dpr = dpr;
+        return canvas;
+      }
+
+      function syncMemGraphControls() {
         const focusBtn = byId('mg-focus-btn');
         if (focusBtn) {
           focusBtn.hidden = !(state.memSelectedId || state.memGraphFocus);
           focusBtn.classList.toggle('active', Boolean(state.memGraphFocus));
-          focusBtn.textContent = state.memGraphFocus ? 'Reset Focus' : 'Focus 1-hop';
+          focusBtn.textContent = state.memGraphFocus ? 'Unfocus' : 'Focus 1-hop';
         }
+        const backBtn = byId('mg-back-all');
+        const hasFilter = Boolean(state.memGraphFocus || state.memCol || state.memNs || state.memTag || state.memKind || state.memSearch);
+        if (backBtn) backBtn.hidden = !hasFilter;
+        const resetBtn = byId('mg-reset');
+        if (resetBtn) {
+          const isDirty = hasFilter || state.memGraphModified;
+          resetBtn.classList.toggle('prominent', Boolean(state.memGraphFocus));
+          resetBtn.hidden = false;
+          resetBtn.setAttribute('aria-disabled', String(!isDirty && Math.abs(state.memGraphZoom - 1) < 0.02));
+        }
+        const physBtn = byId('mg-physics-toggle');
+        if (physBtn) {
+          physBtn.textContent = state.memPhysicsPaused ? 'Play' : 'Pause';
+          physBtn.setAttribute('aria-label', state.memPhysicsPaused ? 'Resume physics' : 'Pause physics');
+        }
+        const pct = byId('mg-pct');
+        if (pct) pct.textContent = Math.round(state.memGraphZoom * 100) + '%';
+      }
+
+      function applyMemGraphTransform() {
+        syncMemGraphControls();
+        drawMemCanvas();
+      }
+
+      function fitMemGraph() {
+        syncMemCanvasSize();
+        const nodes = memSim.nodes;
+        if (!nodes.length) {
+          state.memGraphZoom = 1;
+          state.memGraphPan = { x: memSim.width / 2, y: memSim.height / 2 };
+          state.memGraphModified = false;
+          applyMemGraphTransform();
+          return;
+        }
+        // Percentile-trimmed bounds when large so a single far outlier never crushes framing
+        let minX, maxX, minY, maxY;
+        if (nodes.length >= 16) {
+          const xs = nodes.map(n => n.x).sort((a, b) => a - b);
+          const ys = nodes.map(n => n.y).sort((a, b) => a - b);
+          const lo = Math.floor(nodes.length * 0.05);
+          const hi = Math.min(nodes.length - 1, Math.ceil(nodes.length * 0.95));
+          minX = xs[lo] - 42; maxX = xs[hi] + 42;
+          minY = ys[lo] - 32; maxY = ys[hi] + 42;
+        } else {
+          minX = Infinity; maxX = -Infinity; minY = Infinity; maxY = -Infinity;
+          nodes.forEach(n => {
+            minX = Math.min(minX, n.x - n.r - 36);
+            maxX = Math.max(maxX, n.x + n.r + 36);
+            minY = Math.min(minY, n.y - n.r - 24);
+            maxY = Math.max(maxY, n.y + n.r + 34);
+          });
+        }
+        const gw = Math.max(120, maxX - minX);
+        const gh = Math.max(120, maxY - minY);
+        const padTop = isMobile() ? 86 : 56;
+        const padBottom = isMobile() ? 78 : 66;
+        const padSide = 28;
+        const availW = Math.max(100, memSim.width - padSide * 2);
+        const availH = Math.max(100, memSim.height - padTop - padBottom);
+        const z = Math.min(1.65, Math.max(0.42, Math.min(availW / gw, availH / gh)));
+        state.memGraphZoom = z;
+        const cx = (minX + maxX) / 2;
+        const cy = (minY + maxY) / 2;
+        state.memGraphPan = {
+          x: memSim.width / 2 - cx * z,
+          y: padTop + availH / 2 - cy * z,
+        };
+        state.memGraphModified = false;
+        applyMemGraphTransform();
+      }
+
+      function memScreenToWorld(sx, sy) {
+        return {
+          x: (sx - state.memGraphPan.x) / state.memGraphZoom,
+          y: (sy - state.memGraphPan.y) / state.memGraphZoom,
+        };
+      }
+
+      function hitTestMemNode(sx, sy) {
+        const w = memScreenToWorld(sx, sy);
+        const pad = isMobile() ? 14 : 6;
+        for (let i = memSim.nodes.length - 1; i >= 0; i--) {
+          const n = memSim.nodes[i];
+          const hr = (n.r + pad / Math.max(0.5, state.memGraphZoom));
+          if (Math.hypot(w.x - n.x, w.y - n.y) <= hr) return n;
+        }
+        return null;
+      }
+
+      function buildMemSimulationData(preservePositions = false) {
+        const g = state.memGraph || { nodes: [], edges: [] };
         const activeEdges = (g.edges || []).filter(e => e.kind !== 'cluster' && state.memEdgeTypes[e.kind] !== false);
         let allMems = (g.nodes || []).filter(n => n.kind === 'memory');
-        // Never leave graph blank when list items exist!
         if (!allMems.length && state.memItems.length) {
-          allMems = state.memItems.slice(0, 28).map(m => ({
+          allMems = state.memItems.slice(0, 120).map(m => ({
             id: m.id,
             kind: 'memory',
             label: m.title || m.id.slice(0, 8),
             collection: m.collection || 'default',
             display_namespace: m.display_namespace || cleanDisplayNs(m.namespace, m.collection),
             namespace: m.namespace,
+            state: m.archived ? 'archived' : (m.state || 'active'),
+            is_dream: Boolean(m.is_dream),
+            access_count: m.access_count || 0,
+            snippet: String(m.content || '').slice(0, 180),
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            supersedes_id: m.supersedes_id,
             tags: m.tags || [],
           }));
         }
-        if (!allMems.length) {
-          emptyBox(mount, 'No memory graph nodes', 'Adjust filters or add a memory entry.');
-          byId('mem-graph-note').textContent = '';
+
+        // Ego-focus (1–2 hops) filter
+        let mems = allMems;
+        if (state.memGraphFocus) {
+          const hop1 = new Set([state.memGraphFocus]);
+          activeEdges.forEach(e => {
+            if (e.from === state.memGraphFocus) hop1.add(e.to);
+            if (e.to === state.memGraphFocus) hop1.add(e.from);
+          });
+          const focused = allMems.filter(m => hop1.has(m.id));
+          if (focused.length) mems = focused;
+        } else {
+          mems = allMems.slice(0, 220);
+        }
+
+        const keptIds = new Set(mems.map(m => m.id));
+        const extras = (g.nodes || [])
+          .filter(n => n.kind !== 'memory' && n.kind !== 'cluster')
+          .filter(ex => activeEdges.some(e => (e.from === ex.id && keptIds.has(e.to)) || (e.to === ex.id && keptIds.has(e.from))))
+          .slice(0, 60);
+        extras.forEach(ex => keptIds.add(ex.id));
+
+        const rawNodes = [...mems, ...extras];
+        const visEdges = activeEdges.filter(e => keptIds.has(e.from) && keptIds.has(e.to));
+        // Add synthetic supersedes edges if node payload specifies supersedes_id
+        if (state.memEdgeTypes.supersedes !== false) {
+          const edgeKeys = new Set(visEdges.map(e => `${e.from}|${e.to}|${e.kind}`));
+          rawNodes.forEach(n => {
+            if (n.supersedes_id && keptIds.has(n.supersedes_id)) {
+              const k = `${n.id}|${n.supersedes_id}|supersedes`;
+              if (!edgeKeys.has(k)) {
+                edgeKeys.add(k);
+                visEdges.push({ from: n.id, to: n.supersedes_id, kind: 'supersedes', label: 'supersedes' });
+              }
+            }
+          });
+        }
+
+        // Degree count
+        const deg = new Map();
+        visEdges.forEach(e => {
+          deg.set(e.from, (deg.get(e.from) || 0) + 1);
+          deg.set(e.to, (deg.get(e.to) || 0) + 1);
+        });
+
+        // Cluster anchors (deduplicate collection prefix when namespace already includes it)
+        const formatClusterKey = n => {
+          if (n.kind !== 'memory') return (n.kind === 'evidence' || n.kind === 'evidence_chunk' ? 'evidence' : 'entities');
+          const col = String(n.collection || '').trim();
+          const ns = String(n.display_namespace || cleanDisplayNs(n.namespace, col)).trim();
+          if (!col) return ns || 'general';
+          if (!ns || ns.toLowerCase() === col.toLowerCase()) return col;
+          if (ns.toLowerCase().startsWith(col.toLowerCase() + '/')) return ns;
+          return `${col}/${ns}`;
+        };
+        const clusterKeys = [];
+        const clusterCounts = new Map();
+        rawNodes.forEach(n => {
+          const cKey = formatClusterKey(n);
+          if (!clusterCounts.has(cKey)) { clusterCounts.set(cKey, 0); clusterKeys.push(cKey); }
+          clusterCounts.set(cKey, clusterCounts.get(cKey) + 1);
+        });
+        clusterKeys.sort((a, b) => (clusterCounts.get(b) || 0) - (clusterCounts.get(a) || 0));
+
+        const clusters = new Map();
+        const spread = Math.max(120, Math.sqrt(Math.max(1, rawNodes.length)) * 22);
+        clusterKeys.forEach((ck, i) => {
+          const ang = clusterKeys.length === 1 ? 0 : (i / clusterKeys.length) * Math.PI * 2 - Math.PI / 2;
+          const dist = clusterKeys.length === 1 ? 0 : (i === 0 ? spread * 0.14 : spread * (0.52 + 0.2 * (i % 2)));
+          clusters.set(ck, {
+            key: ck,
+            ax: Math.cos(ang) * dist,
+            ay: Math.sin(ang) * dist,
+            color: memSim.clusterPalette[i % memSim.clusterPalette.length],
+            count: clusterCounts.get(ck) || 0,
+          });
+        });
+
+        const prevMap = preservePositions ? memSim.nodeMap : new Map();
+        const nextNodes = [];
+        const nextMap = new Map();
+        rawNodes.forEach((raw, idx) => {
+          const cKey = formatClusterKey(raw);
+          const cl = clusters.get(cKey);
+          const prev = prevMap.get(raw.id);
+          const isDream = Boolean(raw.is_dream || String(raw.tier || '').toLowerCase() === 'dream' || String(raw.state || '').toLowerCase() === 'dream');
+          const nState = String(raw.state || (raw.archived ? 'archived' : 'active')).toLowerCase();
+          const access = Number(raw.access_count || 0);
+          const d = deg.get(raw.id) || 0;
+          const r = raw.kind === 'memory'
+            ? Math.min(18, Math.max(7, 6.5 + Math.log1p(access) * 1.6 + Math.min(6, d * 0.65)))
+            : (raw.kind === 'evidence' || raw.kind === 'evidence_chunk' ? 6.5 : 7);
+
+          const jitterAng = (idx * 2.399963) % (Math.PI * 2);
+          const jitterR = 14 + ((idx * 17) % 54);
+          const node = {
+            id: raw.id,
+            raw,
+            label: String(raw.label || raw.title || raw.id.slice(0, 10)),
+            kind: raw.kind || 'memory',
+            collection: raw.collection || '',
+            ns: raw.display_namespace || cleanDisplayNs(raw.namespace, raw.collection),
+            state: nState,
+            isDream,
+            accessCount: access,
+            snippet: raw.snippet || '',
+            clusterKey: cKey,
+            color: cl?.color || '#5B5BD6',
+            r,
+            x: prev ? prev.x : (state.memGraphFocus === raw.id ? 0 : (cl ? cl.ax + Math.cos(jitterAng) * jitterR : Math.cos(jitterAng) * 80)),
+            y: prev ? prev.y : (state.memGraphFocus === raw.id ? 0 : (cl ? cl.ay + Math.sin(jitterAng) * jitterR : Math.sin(jitterAng) * 80)),
+            vx: prev ? prev.vx : 0,
+            vy: prev ? prev.vy : 0,
+            fx: prev?.fx ?? (state.memGraphFocus === raw.id ? 0 : null),
+            fy: prev?.fy ?? (state.memGraphFocus === raw.id ? 0 : null),
+            deg: d,
+          };
+          nextNodes.push(node);
+          nextMap.set(node.id, node);
+        });
+
+        // Pair multiplicity for subtle Bezier curve separation
+        const pairCounts = new Map();
+        const pairSeen = new Map();
+        visEdges.forEach(e => {
+          const pk = e.from < e.to ? `${e.from}|${e.to}` : `${e.to}|${e.from}`;
+          pairCounts.set(pk, (pairCounts.get(pk) || 0) + 1);
+        });
+        const nextEdges = visEdges.map(e => {
+          const pk = e.from < e.to ? `${e.from}|${e.to}` : `${e.to}|${e.from}`;
+          const total = pairCounts.get(pk) || 1;
+          const idx = pairSeen.get(pk) || 0;
+          pairSeen.set(pk, idx + 1);
+          const curveOffset = total === 1 ? 0.08 : ((idx - (total - 1) / 2) * 0.24);
+          return {
+            from: nextMap.get(e.from),
+            to: nextMap.get(e.to),
+            kind: e.kind || 'relation',
+            label: e.label || '',
+            curve: curveOffset,
+          };
+        }).filter(e => e.from && e.to && e.from !== e.to);
+
+        memSim.nodes = nextNodes;
+        memSim.nodeMap = nextMap;
+        memSim.edges = nextEdges;
+        memSim.clusters = clusters;
+        return { totalAll: allMems.length, shownMems: mems.length };
+      }
+
+      function stepMemSim() {
+        memSim.raf = 0;
+        if (state.space !== 'memory' || state.memView !== 'graph') return;
+        const nodes = memSim.nodes;
+        const edges = memSim.edges;
+        const nLen = nodes.length;
+        const alpha = memSim.alpha;
+
+        if (!state.memPhysicsPaused && alpha > 0.004 && nLen > 0) {
+          // Pairwise repulsion + collision separation
+          const repK = nLen > 120 ? 1100 : 1650;
+          for (let i = 0; i < nLen; i++) {
+            const a = nodes[i];
+            for (let j = i + 1; j < nLen; j++) {
+              const b = nodes[j];
+              let dx = b.x - a.x;
+              let dy = b.y - a.y;
+              let distSq = dx * dx + dy * dy;
+              if (distSq < 1) { dx = (i % 2 ? 1 : -1) * 0.5; dy = 0.5; distSq = 0.5; }
+              if (distSq > 90000) continue; // cutoff at 300px
+              const dist = Math.sqrt(distSq);
+              let force = (repK / distSq) * alpha;
+              const minSep = a.r + b.r + 18;
+              if (dist < minSep) force += ((minSep - dist) * 0.35);
+              const fx = (dx / dist) * force;
+              const fy = (dy / dist) * force;
+              a.vx -= fx; a.vy -= fy;
+              b.vx += fx; b.vy += fy;
+            }
+          }
+
+          // Spring attraction along edges
+          for (let i = 0; i < edges.length; i++) {
+            const e = edges[i];
+            const a = e.from, b = e.to;
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const dist = Math.max(1, Math.hypot(dx, dy));
+            const targetLen = e.kind === 'supersedes' ? 68 : (e.kind === 'shared_tag' ? 128 : 92);
+            const k = e.kind === 'shared_tag' ? 0.015 : (e.kind === 'supersedes' ? 0.055 : 0.036);
+            const force = (dist - targetLen) * k * alpha;
+            const fx = (dx / dist) * force;
+            const fy = (dy / dist) * force;
+            a.vx += fx; a.vy += fy;
+            b.vx -= fx; b.vy -= fy;
+          }
+
+          // Soft cluster gravity & gentle centering
+          for (let i = 0; i < nLen; i++) {
+            const n = nodes[i];
+            if (n.fx != null && n.fy != null) {
+              n.x = n.fx; n.y = n.fy; n.vx = 0; n.vy = 0; continue;
+            }
+            const cl = memSim.clusters.get(n.clusterKey);
+            if (cl) {
+              n.vx += (cl.ax - n.x) * 0.022 * alpha;
+              n.vy += (cl.ay - n.y) * 0.022 * alpha;
+            }
+            n.vx += -n.x * 0.011 * alpha;
+            n.vy += -n.y * 0.011 * alpha;
+            n.vx *= 0.82;
+            n.vy *= 0.82;
+            const speed = Math.hypot(n.vx, n.vy);
+            if (speed > 18) { n.vx = (n.vx / speed) * 18; n.vy = (n.vy / speed) * 18; }
+            n.x += n.vx;
+            n.y += n.vy;
+            // Gently bound extreme outliers so the Observatory stays well-framed
+            const maxR = Math.max(420, Math.sqrt(Math.max(1, nLen)) * 42);
+            const rDist = Math.hypot(n.x, n.y);
+            if (rDist > maxR) {
+              n.x = (n.x / rDist) * maxR;
+              n.y = (n.y / rDist) * maxR;
+            }
+          }
+
+          memSim.alpha *= 0.968;
+        }
+
+        drawMemCanvas();
+        if (!state.memPhysicsPaused && memSim.alpha > 0.004) {
+          memSim.raf = requestAnimationFrame(stepMemSim);
+        }
+      }
+
+      function drawMemCanvas() {
+        const canvas = syncMemCanvasSize();
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        const T = readGraphTheme();
+        const { width, height, dpr } = memSim;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, width, height);
+        ctx.fillStyle = T.canvasBg;
+        ctx.fillRect(0, 0, width, height);
+
+        const nodes = memSim.nodes;
+        if (!nodes.length) {
+          ctx.fillStyle = T.ink3;
+          ctx.font = '500 13px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('No memory nodes match the current filters.', width / 2, height / 2);
           return;
         }
 
-        // Apply 1-hop focus filter if active
-        let mems = allMems;
-        if (state.memGraphFocus) {
-          const hop = new Set([state.memGraphFocus]);
-          activeEdges.forEach(e => {
-            if (e.from === state.memGraphFocus) hop.add(e.to);
-            if (e.to === state.memGraphFocus) hop.add(e.from);
-          });
-          const focused = allMems.filter(m => hop.has(m.id));
-          if (focused.length) mems = focused;
-        } else {
-          mems = allMems.slice(0, 32);
-        }
-        const keptIds = new Set(mems.map(m => m.id));
-        const allExtras = (g.nodes || []).filter(n => n.kind !== 'memory' && n.kind !== 'cluster');
-        const extras = allExtras.filter(ex => activeEdges.some(e => (e.from === ex.id && keptIds.has(e.to)) || (e.to === ex.id && keptIds.has(e.from)))).slice(0, 14);
-        extras.forEach(ex => keptIds.add(ex.id));
-        const visEdges = activeEdges.filter(e => keptIds.has(e.from) && keptIds.has(e.to));
-
-        const nw = 136, nh = 34;
-        const pos = new Map();
-        const clusterBoxes = [];
-        const showClusters = state.memEdgeTypes.clusters !== false && !state.memGraphFocus;
-        let W = 760, H = 520;
-
-        if (showClusters) {
-          // Group nodes by clean namespace cluster frames
-          const groups = new Map();
-          mems.forEach(m => {
-            const nsKey = m.display_namespace || cleanDisplayNs(m.namespace, m.collection);
-            const key = m.cluster_label || ((m.collection ? m.collection + ' / ' : '') + nsKey);
-            if (!groups.has(key)) groups.set(key, []);
-            groups.get(key).push(m);
-          });
-          const sortedGroups = [...groups.entries()].sort((a, b) => b[1].length - a[1].length);
-          const padX = 28, padY = 28, innerPad = 14, hdrH = 22, gapX = 12, gapY = 10, clusterGap = 24;
-          const colsCount = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(sortedGroups.length))));
-          let curX = padX, curY = padY, rowMaxH = 0, maxRight = 0;
-
-          sortedGroups.forEach(([label, arr], gi) => {
-            const innerCols = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(arr.length))));
-            const innerRows = Math.ceil(arr.length / innerCols);
-            const bw = innerPad * 2 + innerCols * nw + (innerCols - 1) * gapX;
-            const bh = innerPad * 2 + hdrH + innerRows * nh + (innerRows - 1) * gapY;
-            if (gi > 0 && gi % colsCount === 0) {
-              curX = padX;
-              curY += rowMaxH + clusterGap;
-              rowMaxH = 0;
-            }
-            clusterBoxes.push({ label, x: curX, y: curY, w: bw, h: bh, count: arr.length });
-            arr.forEach((n, idx) => {
-              const r = Math.floor(idx / innerCols);
-              const c = idx % innerCols;
-              pos.set(n.id, {
-                x: curX + innerPad + c * (nw + gapX) + nw / 2,
-                y: curY + innerPad + hdrH + r * (nh + gapY) + nh / 2,
-                n,
-              });
-            });
-            curX += bw + clusterGap;
-            maxRight = Math.max(maxRight, curX);
-            rowMaxH = Math.max(rowMaxH, bh);
-          });
-          if (extras.length) {
-            const exY = curY + rowMaxH + clusterGap;
-            const exCols = Math.max(1, Math.min(5, Math.floor(Math.max(400, maxRight - padX * 2) / (nw + gapX))));
-            const exRows = Math.ceil(extras.length / exCols);
-            const exW = innerPad * 2 + Math.min(extras.length, exCols) * nw + (Math.min(extras.length, exCols) - 1) * gapX;
-            const exH = innerPad * 2 + hdrH + exRows * nh + (exRows - 1) * gapY;
-            clusterBoxes.push({ label: 'Evidence & Entities', x: padX, y: exY, w: exW, h: exH, count: extras.length });
-            extras.forEach((n, idx) => {
-              const r = Math.floor(idx / exCols);
-              const c = idx % exCols;
-              pos.set(n.id, {
-                x: padX + innerPad + c * (nw + gapX) + nw / 2,
-                y: exY + innerPad + hdrH + r * (nh + gapY) + nh / 2,
-                n,
-              });
-            });
-            maxRight = Math.max(maxRight, padX + exW + clusterGap);
-            rowMaxH = exY + exH - curY;
-          }
-          W = Math.max(520, Math.round(maxRight + padX - clusterGap));
-          H = Math.max(360, Math.round(curY + rowMaxH + padY));
-        } else {
-          const inner = state.memGraphFocus ? mems.filter(m => m.id !== state.memGraphFocus).slice(0, 8) : mems.slice(0, Math.min(8, mems.length));
-          const mid = state.memGraphFocus ? mems.filter(m => m.id !== state.memGraphFocus).slice(8) : mems.slice(inner.length);
-          const rxInner = Math.max(156, (inner.length * (nw + 14)) / (2 * Math.PI));
-          const ryInner = Math.max(100, rxInner * 0.72);
-          const rxMid = Math.max(rxInner + nw + 26, (mid.length * (nw + 14)) / (2 * Math.PI));
-          const ryMid = Math.max(ryInner + nh + 64, rxMid * 0.72);
-          const rxExt = extras.length ? Math.max(rxMid + nw + 26, (extras.length * (nw + 14)) / (2 * Math.PI)) : rxMid;
-          const ryExt = extras.length ? Math.max(ryMid + nh + 64, rxExt * 0.72) : ryMid;
-          const padX = nw / 2 + 28, padY = nh / 2 + 34;
-          W = Math.round(rxExt * 2 + padX * 2); H = Math.round(ryExt * 2 + padY * 2);
-          const cx = W / 2, cy = H / 2;
-          const placeRing = (arr, rx, ry, offsetAng) => {
-            arr.forEach((n, i) => {
-              const ang = (i / Math.max(1, arr.length)) * Math.PI * 2 - Math.PI / 2 + offsetAng;
-              pos.set(n.id, { x: cx + Math.cos(ang) * rx, y: cy + Math.sin(ang) * ry, n });
-            });
-          };
-          if (state.memGraphFocus && mems.some(m => m.id === state.memGraphFocus)) {
-            pos.set(state.memGraphFocus, { x: cx, y: cy, n: mems.find(m => m.id === state.memGraphFocus) });
-            placeRing(inner, rxInner, ryInner, 0);
-            placeRing(mid, rxMid, ryMid, 0.2);
-          } else {
-            placeRing(inner, inner.length <= 1 ? 0 : rxInner, inner.length <= 1 ? 0 : ryInner, 0);
-            placeRing(mid, rxMid, ryMid, 0.2);
-          }
-          if (extras.length) placeRing(extras, rxExt, ryExt, 0.35);
-        }
-
-        const sel = state.memSelectedId;
-        const neigh = new Set();
-        if (sel) {
-          neigh.add(sel);
-          visEdges.forEach(e => {
-            if (e.from === sel) neigh.add(e.to);
-            if (e.to === sel) neigh.add(e.from);
-          });
-        }
+        const z = state.memGraphZoom;
+        const pan = state.memGraphPan;
+        const focusId = memSim.hoverId || state.memSelectedId;
         const searchNeedle = (state.memSearch || '').trim().toLowerCase();
-
-        const svg = svgEl('svg', { width: W, height: H, class: 'mem-graph-svg', role: 'img', 'aria-label': 'Memory relationship graph' });
-        // Cluster frames behind edges & nodes
-        clusterBoxes.forEach(cb => {
-          svg.append(svgEl('rect', { class: 'mem-cluster-rect', x: cb.x, y: cb.y, width: cb.w, height: cb.h, rx: 12 }));
-          const lbl = svgEl('text', { class: 'mem-cluster-label', x: cb.x + 12, y: cb.y + 18 });
-          lbl.textContent = `${cb.label} (${cb.count})`;
-          svg.append(lbl);
-        });
-        visEdges.forEach(e => {
-          const p1 = pos.get(e.from), p2 = pos.get(e.to);
-          if (!p1 || !p2) return;
-          const isHot = sel && (e.from === sel || e.to === sel);
-          const isDim = sel && !isHot;
-          const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2 - 14;
-          const path = svgEl('path', {
-            d: `M ${p1.x} ${p1.y} Q ${mx} ${my} ${p2.x} ${p2.y}`,
-            class: `mem-edge ${e.kind}` + (isHot ? ' hot' : (isDim ? ' dim' : ''))
+        const neigh = new Set();
+        if (focusId) {
+          neigh.add(focusId);
+          memSim.edges.forEach(e => {
+            if (e.from.id === focusId) neigh.add(e.to.id);
+            if (e.to.id === focusId) neigh.add(e.from.id);
           });
-          path.addEventListener('mouseenter', ev => showTip(ev, `${e.kind}: ${e.label || ''}`));
-          path.addEventListener('mouseleave', hideTip);
-          svg.append(path);
+        }
+
+        ctx.save();
+        ctx.translate(pan.x, pan.y);
+        ctx.scale(z, z);
+
+        // Soft organic cluster backdrops (restrained, zero boxy grid borders)
+        if (!state.memGraphFocus && memSim.clusters.size > 1) {
+          memSim.clusters.forEach((cl, key) => {
+            const members = nodes.filter(n => n.clusterKey === key);
+            if (members.length < 2) return;
+            let cx = 0, cy = 0;
+            members.forEach(m => { cx += m.x; cy += m.y; });
+            cx /= members.length; cy /= members.length;
+            let maxD = 26;
+            members.forEach(m => { maxD = Math.max(maxD, Math.hypot(m.x - cx, m.y - cy) + m.r + 16); });
+            ctx.beginPath();
+            ctx.arc(cx, cy, maxD, 0, Math.PI * 2);
+            ctx.fillStyle = cl.color;
+            ctx.globalAlpha = T.isDark ? 0.055 : 0.045;
+            ctx.fill();
+            ctx.globalAlpha = T.isDark ? 0.22 : 0.16;
+            ctx.strokeStyle = cl.color;
+            ctx.lineWidth = 1 / Math.max(0.5, z);
+            ctx.stroke();
+            ctx.globalAlpha = 0.72;
+            ctx.fillStyle = T.ink3;
+            ctx.font = `600 ${Math.max(10, Math.min(13, 11 / Math.sqrt(Math.max(0.4, z))))}px -apple-system, BlinkMacSystemFont, system-ui, sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            const shortKey = key.length > 28 ? key.slice(0, 27) + '…' : key;
+            ctx.fillText(shortKey, cx, cy - maxD - 4);
+            ctx.globalAlpha = 1;
+          });
+        }
+
+        // Directed curved edges with subtle arrowheads
+        memSim.edges.forEach(e => {
+          const a = e.from, b = e.to;
+          const isHot = focusId && (a.id === focusId || b.id === focusId);
+          const isDim = focusId && !isHot;
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const dist = Math.max(1, Math.hypot(dx, dy));
+          const nx = -dy / dist;
+          const ny = dx / dist;
+          const mx = (a.x + b.x) / 2 + nx * dist * e.curve;
+          const my = (a.y + b.y) / 2 + ny * dist * e.curve;
+
+          // Trim end to target circumference
+          const tdx = b.x - mx;
+          const tdy = b.y - my;
+          const tLen = Math.max(1, Math.hypot(tdx, tdy));
+          const ex = b.x - (tdx / tLen) * (b.r + 3);
+          const ey = b.y - (tdy / tLen) * (b.r + 3);
+
+          ctx.save();
+          ctx.beginPath();
+          if (e.kind === 'supersedes') ctx.setLineDash([5, 4]);
+          else if (e.kind === 'shared_tag') ctx.setLineDash([2, 4]);
+          ctx.moveTo(a.x, a.y);
+          ctx.quadraticCurveTo(mx, my, ex, ey);
+          if (isHot) {
+            ctx.strokeStyle = e.kind === 'supersedes' ? T.warn : (e.kind === 'evidence' ? T.ok : T.accent);
+            ctx.lineWidth = 2 / Math.max(0.6, z);
+            ctx.globalAlpha = 0.95;
+          } else {
+            ctx.strokeStyle = e.kind === 'supersedes' ? T.warn : (e.kind === 'evidence' ? T.ok : T.edge);
+            ctx.lineWidth = (e.kind === 'shared_tag' ? 0.9 : 1.25) / Math.max(0.6, z);
+            ctx.globalAlpha = isDim ? 0.14 : (e.kind === 'shared_tag' ? 0.42 : 0.65);
+          }
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Subtle arrowhead for directed edges
+          if (e.kind !== 'shared_tag') {
+            const ang = Math.atan2(ey - my, ex - mx);
+            const al = Math.min(7, Math.max(4.5, 5.5 / Math.sqrt(Math.max(0.5, z))));
+            ctx.beginPath();
+            ctx.moveTo(ex, ey);
+            ctx.lineTo(ex - Math.cos(ang - 0.48) * al, ey - Math.sin(ang - 0.48) * al);
+            ctx.lineTo(ex - Math.cos(ang + 0.48) * al, ey - Math.sin(ang + 0.48) * al);
+            ctx.closePath();
+            ctx.fillStyle = ctx.strokeStyle;
+            ctx.fill();
+          }
+          ctx.restore();
         });
 
-        pos.forEach(({ x, y, n }) => {
-          const isSel = sel === n.id;
-          const isDim = sel && !neigh.has(n.id);
-          const searchHit = searchNeedle && String(n.label || '').toLowerCase().includes(searchNeedle);
-          const searchDim = searchNeedle && !searchHit;
-          const grp = svgEl('g', {
-            class: `mem-node kind-${n.kind}` + (isSel ? ' selected' : '') + (isDim ? ' dim' : '') + (searchHit ? ' search-hit' : '') + (searchDim ? ' search-dim' : ''),
-            transform: `translate(${x - nw / 2} ${y - nh / 2})`,
-            tabindex: 0, role: 'button'
-          });
-          grp.append(svgEl('rect', { class: 'm-box', width: nw, height: nh, rx: n.kind === 'memory' ? 9 : 17 }));
-          const t = svgEl('text', { class: 'm-label', x: nw / 2, y: 21, 'text-anchor': 'middle', 'font-size': 12 });
-          const rawLabel = String(n.label || n.id);
-          t.textContent = rawLabel.length > 16 ? rawLabel.slice(0, 15) + '…' : rawLabel;
-          grp.append(t);
-          grp.addEventListener('mouseenter', ev => showTip(ev, `${n.kind}: ${n.label}${n.namespace ? ' · ' + cleanDisplayNs(n.namespace, n.collection) : ''}`));
-          grp.addEventListener('mouseleave', hideTip);
-          grp.addEventListener('click', () => {
-            if (n.kind === 'memory') {
-              state.memSelectedId = n.id;
-              loadMemoryDetail(n.id, n.collection);
-              renderMemoryGraph();
-              if (isCompact()) openSheet('Memory Reader', byId('mem-inspector'), { borrow: true, restoreFocus: grp, kind: 'mem-reader' });
-            } else if (n.kind === 'evidence') {
-              const id = String(n.label).replace(/^doc:/, '').replaceAll("'", "''");
-              openInWorkbench(`SELECT document_id, digest, kind FROM raw.docs__evidence WHERE document_id = '${id}';`, 'evidence.sql');
+        // Nodes
+        const showAllLabels = nodes.length <= 45 || z >= 0.95;
+        nodes.forEach(n => {
+          const isSel = n.id === state.memSelectedId;
+          const isHover = n.id === memSim.hoverId;
+          const isNeigh = focusId && neigh.has(n.id);
+          const isDim = (focusId && !isNeigh) || (searchNeedle && !n.label.toLowerCase().includes(searchNeedle) && !n.ns.toLowerCase().includes(searchNeedle));
+          const hitSearch = searchNeedle && (n.label.toLowerCase().includes(searchNeedle) || n.ns.toLowerCase().includes(searchNeedle));
+
+          ctx.save();
+          ctx.globalAlpha = isDim ? 0.22 : 1;
+          ctx.translate(n.x, n.y);
+
+          if (n.kind === 'evidence' || n.kind === 'evidence_chunk') {
+            const s = n.r * 1.6;
+            ctx.beginPath();
+            ctx.roundRect(-s / 2, -s / 2, s, s, 3);
+            ctx.fillStyle = T.ok;
+            ctx.fill();
+            ctx.strokeStyle = isSel || isHover ? T.ink : T.surface;
+            ctx.lineWidth = (isSel || isHover ? 2 : 1.2) / Math.max(0.6, z);
+            ctx.stroke();
+          } else if (n.kind !== 'memory') {
+            // control / entity diamond
+            const s = n.r * 1.25;
+            ctx.beginPath();
+            ctx.moveTo(0, -s); ctx.lineTo(s, 0); ctx.lineTo(0, s); ctx.lineTo(-s, 0);
+            ctx.closePath();
+            ctx.fillStyle = T.elevated;
+            ctx.fill();
+            ctx.strokeStyle = isSel || isHover ? T.accent : T.ink3;
+            ctx.lineWidth = 1.5 / Math.max(0.6, z);
+            ctx.stroke();
+          } else {
+            // Memory node styled by lifecycle state
+            if (isSel || isHover || hitSearch) {
+              ctx.beginPath();
+              ctx.arc(0, 0, n.r + 4, 0, Math.PI * 2);
+              ctx.strokeStyle = isSel ? T.accent : (hitSearch ? T.warn : T.ink2);
+              ctx.lineWidth = 2 / Math.max(0.6, z);
+              ctx.stroke();
             }
-          });
-          svg.append(grp);
+            ctx.beginPath();
+            ctx.arc(0, 0, n.r, 0, Math.PI * 2);
+            if (n.isDream) {
+              ctx.fillStyle = T.surface;
+              ctx.fill();
+              ctx.strokeStyle = T.run;
+              ctx.lineWidth = 2.2 / Math.max(0.6, z);
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.arc(0, 0, Math.max(2.5, n.r * 0.42), 0, Math.PI * 2);
+              ctx.fillStyle = T.run;
+              ctx.fill();
+            } else if (n.state === 'archived') {
+              ctx.fillStyle = T.surface;
+              ctx.fill();
+              ctx.setLineDash([3, 2.5]);
+              ctx.strokeStyle = T.ink3;
+              ctx.lineWidth = 1.5 / Math.max(0.6, z);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            } else if (n.state === 'retracted') {
+              ctx.fillStyle = T.surface;
+              ctx.fill();
+              ctx.strokeStyle = T.err;
+              ctx.lineWidth = 1.7 / Math.max(0.6, z);
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.moveTo(-n.r * 0.62, n.r * 0.62);
+              ctx.lineTo(n.r * 0.62, -n.r * 0.62);
+              ctx.stroke();
+            } else {
+              ctx.fillStyle = isSel ? T.accentFill : n.color;
+              ctx.fill();
+              ctx.strokeStyle = T.surface;
+              ctx.lineWidth = 1.5 / Math.max(0.6, z);
+              ctx.stroke();
+            }
+          }
+
+          // Crisp label (NO white halo in dark mode!)
+          const shouldLabel = isSel || isHover || isNeigh || hitSearch || showAllLabels || n.deg >= 2 || n.r >= 11;
+          if (shouldLabel) {
+            const txt = n.label.length > 22 ? n.label.slice(0, 21) + '…' : n.label;
+            const fs = Math.max(10, Math.min(13, (isSel || isHover ? 12 : 11) / Math.sqrt(Math.max(0.55, z))));
+            ctx.font = `${isSel || isHover ? 650 : 500} ${fs.toFixed(1)}px -apple-system, BlinkMacSystemFont, system-ui, sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'top';
+            ctx.fillStyle = isSel || isHover ? T.ink : T.ink2;
+            ctx.fillText(txt, 0, n.r + 4);
+          }
+
+          ctx.restore();
         });
-        mount.replaceChildren(svg);
-        byId('mem-graph-note').textContent = `${pos.size} nodes · ${visEdges.length} edges${allMems.length > mems.length ? ` (showing ${mems.length} of ${allMems.length})` : ''}`;
-        requestAnimationFrame(fitMemGraph);
+
+        ctx.restore();
+      }
+
+      function showCanvasTip(node, sx, sy) {
+        const tipEl = byId('mem-canvas-tip');
+        const wrap = byId('mem-graph-wrap');
+        if (!tipEl || !wrap || isMobile() || !node) { if (tipEl) tipEl.hidden = true; return; }
+        const parts = [el('div', node.label, 'ct-title')];
+        const metaBits = [node.collection, node.ns, node.isDream ? 'dream' : node.state].filter(Boolean);
+        if (node.accessCount) metaBits.push(`${node.accessCount} accesses`);
+        parts.push(el('div', metaBits.join(' · '), 'ct-meta'));
+        if (node.snippet) parts.push(el('div', node.snippet, 'ct-snip'));
+        tipEl.replaceChildren(...parts);
+        tipEl.hidden = false;
+        const maxX = Math.max(8, wrap.clientWidth - 292);
+        const maxY = Math.max(8, wrap.clientHeight - 130);
+        tipEl.style.left = Math.min(maxX, Math.max(8, sx + 14)) + 'px';
+        tipEl.style.top = Math.min(maxY, Math.max(8, sy + 14)) + 'px';
+      }
+
+      function bindMemCanvasEvents() {
+        const canvas = byId('mem-graph-canvas');
+        const wrap = byId('mem-graph-wrap');
+        if (!canvas || !wrap || memSim.pointerBound) return;
+        memSim.pointerBound = true;
+
+        const pointers = new Map();
+        let panStart = null;
+        let pinchStart = null;
+        let dragOffset = null;
+        let lastTap = { t: 0, id: null };
+
+        const getXY = e => {
+          const rect = canvas.getBoundingClientRect();
+          return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+        };
+
+        canvas.addEventListener('pointerdown', e => {
+          if (e.pointerType === 'mouse' && e.button !== 0) return;
+          try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+          const pt = getXY(e);
+          pointers.set(e.pointerId, pt);
+
+          if (pointers.size === 2) {
+            const [p1, p2] = [...pointers.values()];
+            const mid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+            pinchStart = {
+              dist: Math.max(10, Math.hypot(p1.x - p2.x, p1.y - p2.y)),
+              zoom: state.memGraphZoom,
+              world: memScreenToWorld(mid.x, mid.y),
+            };
+            memSim.dragId = null;
+            panStart = null;
+            return;
+          }
+
+          const hit = hitTestMemNode(pt.x, pt.y);
+          if (hit) {
+            const w = memScreenToWorld(pt.x, pt.y);
+            memSim.dragId = hit.id;
+            memSim.dragMoved = false;
+            dragOffset = { dx: hit.x - w.x, dy: hit.y - w.y };
+            hit.fx = hit.x; hit.fy = hit.y;
+            wakeMemSim(0.32);
+          } else {
+            panStart = { x: e.clientX - state.memGraphPan.x, y: e.clientY - state.memGraphPan.y };
+            wrap.classList.add('panning');
+          }
+        });
+
+        canvas.addEventListener('pointermove', e => {
+          const pt = getXY(e);
+          if (pointers.has(e.pointerId)) pointers.set(e.pointerId, pt);
+
+          if (pointers.size === 2 && pinchStart) {
+            const [p1, p2] = [...pointers.values()];
+            const mid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+            const nz = Math.min(3.2, Math.max(0.22, pinchStart.zoom * (Math.hypot(p1.x - p2.x, p1.y - p2.y) / pinchStart.dist)));
+            state.memGraphZoom = nz;
+            state.memGraphPan = {
+              x: mid.x - pinchStart.world.x * nz,
+              y: mid.y - pinchStart.world.y * nz,
+            };
+            state.memGraphModified = true;
+            applyMemGraphTransform();
+            return;
+          }
+
+          if (memSim.dragId) {
+            const n = memSim.nodeMap.get(memSim.dragId);
+            if (n) {
+              const w = memScreenToWorld(pt.x, pt.y);
+              if (Math.hypot(w.x + dragOffset.dx - n.x, w.y + dragOffset.dy - n.y) > 2) memSim.dragMoved = true;
+              n.fx = w.x + dragOffset.dx;
+              n.fy = w.y + dragOffset.dy;
+              n.x = n.fx; n.y = n.fy;
+              state.memGraphModified = true;
+              wakeMemSim(0.28);
+            }
+            return;
+          }
+
+          if (panStart) {
+            state.memGraphPan = { x: e.clientX - panStart.x, y: e.clientY - panStart.y };
+            state.memGraphModified = true;
+            applyMemGraphTransform();
+            return;
+          }
+
+          const hit = hitTestMemNode(pt.x, pt.y);
+          const nextHover = hit ? hit.id : null;
+          if (nextHover !== memSim.hoverId) {
+            memSim.hoverId = nextHover;
+            canvas.style.cursor = hit ? 'pointer' : 'grab';
+            drawMemCanvas();
+          }
+          showCanvasTip(hit, pt.x, pt.y);
+        });
+
+        const endPointer = e => {
+          const pt = getXY(e);
+          pointers.delete(e.pointerId);
+          if (memSim.dragId) {
+            const n = memSim.nodeMap.get(memSim.dragId);
+            const wasMoved = memSim.dragMoved;
+            memSim.dragId = null;
+            dragOffset = null;
+            if (n && !wasMoved) {
+              // Tap / click node
+              const now = Date.now();
+              if (lastTap.id === n.id && now - lastTap.t < 320) {
+                // Double tap -> ego-focus
+                lastTap = { t: 0, id: null };
+                if (n.kind === 'memory') {
+                  state.memGraphFocus = state.memGraphFocus === n.id ? null : n.id;
+                  state.memSelectedId = n.id;
+                  renderMemory();
+                }
+              } else {
+                lastTap = { t: now, id: n.id };
+                if (n.kind === 'memory') {
+                  state.memSelectedId = n.id;
+                  loadMemoryDetail(n.id, n.collection);
+                  drawMemCanvas();
+                  syncMemGraphControls();
+                  if (isCompact()) openSheet('Memory Reader', byId('mem-inspector'), { borrow: true, restoreFocus: canvas, kind: 'mem-reader' });
+                } else if (n.kind === 'evidence' || n.kind === 'evidence_chunk') {
+                  const docId = String(n.label).replace(/^doc:/, '').replaceAll("'", "''");
+                  openInWorkbench(`SELECT document_id, digest, kind FROM raw.docs__evidence WHERE document_id = '${docId}';`, 'evidence.sql');
+                }
+              }
+            } else if (n && wasMoved) {
+              // Release pin smoothly so physics keeps things organic
+              n.fx = null; n.fy = null;
+            }
+          }
+          if (pointers.size === 0) {
+            panStart = null;
+            pinchStart = null;
+            wrap.classList.remove('panning');
+          }
+        };
+        canvas.addEventListener('pointerup', endPointer);
+        canvas.addEventListener('pointercancel', endPointer);
+        canvas.addEventListener('pointerleave', () => {
+          memSim.hoverId = null;
+          const tipEl = byId('mem-canvas-tip');
+          if (tipEl) tipEl.hidden = true;
+          drawMemCanvas();
+        });
+        canvas.addEventListener('wheel', e => {
+          e.preventDefault();
+          const pt = getXY(e);
+          const before = memScreenToWorld(pt.x, pt.y);
+          const factor = e.deltaY < 0 ? 1.12 : 0.89;
+          const nz = Math.min(3.2, Math.max(0.22, state.memGraphZoom * factor));
+          state.memGraphZoom = nz;
+          state.memGraphPan = { x: pt.x - before.x * nz, y: pt.y - before.y * nz };
+          state.memGraphModified = true;
+          applyMemGraphTransform();
+        }, { passive: false });
+      }
+
+      function renderMemoryGraph(opts = {}) {
+        bindMemCanvasEvents();
+        const { totalAll, shownMems } = buildMemSimulationData(Boolean(opts.preservePositions));
+        syncMemGraphControls();
+        byId('mem-graph-note').textContent = `${memSim.nodes.length} nodes · ${memSim.edges.length} edges${totalAll > shownMems ? ` (of ${totalAll})` : ''} · Double-click to focus`;
+        if (!opts.preservePositions) {
+          // Warm up initial layout quickly for 40 ticks so first paint looks organic immediately
+          memSim.alpha = 0.9;
+          const prevPaused = state.memPhysicsPaused;
+          state.memPhysicsPaused = false;
+          for (let k = 0; k < 36; k++) {
+            const nodes = memSim.nodes, edges = memSim.edges;
+            const nLen = nodes.length;
+            const alpha = memSim.alpha;
+            for (let i = 0; i < nLen; i++) {
+              const a = nodes[i];
+              for (let j = i + 1; j < nLen; j++) {
+                const b = nodes[j];
+                let dx = b.x - a.x, dy = b.y - a.y;
+                let ds = dx * dx + dy * dy;
+                if (ds < 1) { dx = 0.5; dy = 0.5; ds = 0.5; }
+                if (ds > 90000) continue;
+                const d = Math.sqrt(ds);
+                let f = (1500 / ds) * alpha;
+                const ms = a.r + b.r + 18;
+                if (d < ms) f += (ms - d) * 0.32;
+                a.vx -= (dx / d) * f; a.vy -= (dy / d) * f;
+                b.vx += (dx / d) * f; b.vy += (dy / d) * f;
+              }
+            }
+            edges.forEach(e => {
+              const dx = e.to.x - e.from.x, dy = e.to.y - e.from.y;
+              const d = Math.max(1, Math.hypot(dx, dy));
+              const f = (d - 92) * 0.036 * alpha;
+              e.from.vx += (dx / d) * f; e.from.vy += (dy / d) * f;
+              e.to.vx -= (dx / d) * f; e.to.vy -= (dy / d) * f;
+            });
+            nodes.forEach(n => {
+              if (n.fx != null && n.fy != null) { n.x = n.fx; n.y = n.fy; return; }
+              const cl = memSim.clusters.get(n.clusterKey);
+              if (cl) { n.vx += (cl.ax - n.x) * 0.024 * alpha; n.vy += (cl.ay - n.y) * 0.024 * alpha; }
+              n.vx *= 0.8; n.vy *= 0.8;
+              n.x += n.vx; n.y += n.vy;
+            });
+            memSim.alpha *= 0.96;
+          }
+          state.memPhysicsPaused = prevPaused;
+          fitMemGraph();
+          wakeMemSim(0.45);
+        } else {
+          drawMemCanvas();
+          wakeMemSim(0.22);
+        }
+      }
+
+      // Memory Flow & Lifecycle View (/api/memory/telemetry)
+      function renderObsBars(title, entries, maxItems = 10) {
+        const card = el('div', null, 'obs-card');
+        card.append(el('h3', title));
+        const list = (entries || []).filter(x => x && x.value != null).slice(0, maxItems);
+        if (!list.length) {
+          card.append(el('div', 'No data reported yet.', 'muted'));
+          return card;
+        }
+        const maxV = Math.max(1, ...list.map(x => Number(x.count || 0)));
+        const wrap = el('div', null, 'obs-bar-list');
+        list.forEach(x => {
+          const row = el('div', null, 'obs-bar-row');
+          const lbl = el('span', String(x.value), 'obs-bar-lbl'); lbl.title = String(x.value);
+          const trk = el('div', null, 'obs-bar-track');
+          const fill = el('div', null, 'obs-bar-fill');
+          fill.style.width = Math.max(3, Math.round((Number(x.count || 0) / maxV) * 100)) + '%';
+          trk.append(fill);
+          row.append(lbl, trk, el('span', fmtCompact(x.count), 'obs-bar-val'));
+          wrap.append(row);
+        });
+        card.append(wrap);
+        return card;
+      }
+
+      function normalizeFacetArray(raw) {
+        if (!raw) return [];
+        if (Array.isArray(raw)) {
+          return raw.map(x => ({ value: x.value ?? x.key ?? x.name ?? '-', count: Number(x.count ?? x.hits ?? 0) }));
+        }
+        if (typeof raw === 'object') {
+          return Object.entries(raw).map(([k, v]) => ({ value: k, count: Number(v || 0) })).sort((a, b) => b.count - a.count);
+        }
+        return [];
+      }
+
+      function renderMemoryTelemetry() {
+        const host = byId('mem-telemetry-wrap');
+        if (!host) return;
+        const t = state.memTelemetry;
+        if (!t) {
+          emptyBox(host, 'Telemetry unavailable', 'Memory telemetry endpoint (/api/memory/telemetry) has not responded yet.');
+          return;
+        }
+        const stateFacets = normalizeFacetArray(t.facets?.state || t.states);
+        const byState = new Map(stateFacets.map(x => [String(x.value).toLowerCase(), x.count]));
+        const activeCount = t.summary?.active ?? byState.get('active') ?? 0;
+        const dreamCount = t.summary?.dream_sampled ?? t.summary?.dream ?? t.dream_count ?? t.dreamCount ?? 0;
+        const archivedCount = t.summary?.archived ?? byState.get('archived') ?? 0;
+        const retractedCount = t.summary?.retracted ?? byState.get('retracted') ?? 0;
+        const totalStage = Math.max(1, activeCount + dreamCount + archivedCount + retractedCount);
+
+        const flowCard = el('div', null, 'obs-card');
+        const flowHead = el('div', null, 'pd-strip-head');
+        flowHead.append(el('h3', 'Memory Lifecycle Flow'));
+        if (t.summary?.sample_size) flowHead.append(el('span', `Dream count from ${fmtNum(t.summary.sample_size)}-point sample`, 'muted num'));
+        flowCard.append(flowHead);
+        const flowGrid = el('div', null, 'obs-stage-flow');
+        [
+          ['Active', activeCount, 'active'],
+          ['Dream / Consolidated', dreamCount, 'dream'],
+          ['Archived', archivedCount, 'archived'],
+          ['Retracted', retractedCount, 'retracted'],
+        ].forEach(([lbl, val, cls]) => {
+          const st = el('div', null, 'obs-stage');
+          const bar = el('div', null, 'obs-stage-bar');
+          const fill = el('div', null, 'obs-stage-fill ' + cls);
+          fill.style.width = Math.max(val > 0 ? 4 : 0, Math.round((val / totalStage) * 100)) + '%';
+          bar.append(fill);
+          st.append(el('span', lbl, 'obs-stage-k'), el('span', fmtNum(val), 'obs-stage-v'), bar);
+          flowGrid.append(st);
+        });
+        flowCard.append(flowGrid);
+
+        // Artesian Token Savings Card
+        const art = t.token_savings || t.artesian || t.tokenSavings || null;
+        const artCard = el('div', null, 'obs-card');
+        artCard.append(el('h3', 'Artesian Token Savings'));
+        if (!art || art.available === false) {
+          artCard.append(el('div', 'No ~/.artesian/token_savings.json telemetry found.', 'muted'));
+        } else {
+          const kpis = el('div', null, 'pd-kpis');
+          const mk = (k, v, s) => {
+            const c = el('div', null, 'pd-kpi');
+            c.append(el('span', k, 'pd-kpi-k'), el('span', v, 'pd-kpi-v num'), el('span', s, 'pd-kpi-s'));
+            return c;
+          };
+          const calls = Number(art.calls || 0);
+          const saved = Number(art.saved_total || 0);
+          const returned = Number(art.returned_total || 0);
+          const baseline = Number(art.baseline_total || (saved + returned));
+          const pct = art.savings_ratio != null
+            ? (Number(art.savings_ratio) * 100).toFixed(1) + '%'
+            : (baseline > 0 ? ((saved / baseline) * 100).toFixed(1) + '%' : '-');
+          kpis.append(
+            mk('Calls', fmtCompact(calls), art.last_ts ? 'Last ' + relTime(art.last_ts) : 'All recorded ops'),
+            mk('Tokens Saved', fmtCompact(saved), `${pct} reduction`),
+            mk('Returned Tokens', fmtCompact(returned), 'Compact payloads'),
+            mk('Baseline Tokens', fmtCompact(baseline), 'Uncompressed estimate')
+          );
+          artCard.append(kpis);
+          const byOp = art.by_op && typeof art.by_op === 'object' ? Object.entries(art.by_op) : [];
+          if (byOp.length) {
+            const sc = el('div', null, 'table-scroll hug');
+            const tbl = el('table', null, 'dt');
+            const hr = tbl.createTHead().insertRow();
+            ['Operation', 'Calls', 'Saved', 'Returned'].forEach(h => hr.append(el('th', h)));
+            const tb = tbl.createTBody();
+            byOp.slice(0, 12).forEach(([op, v]) => {
+              const tr = tb.insertRow();
+              const obj = typeof v === 'object' && v ? v : { calls: v };
+              tr.append(
+                el('td', op, 'mono'),
+                el('td', fmtCompact(obj.calls ?? 0), 'num'),
+                el('td', fmtCompact(obj.saved ?? obj.saved_total ?? 0), 'num'),
+                el('td', fmtCompact(obj.returned ?? obj.returned_total ?? 0), 'num muted')
+              );
+            });
+            sc.append(tbl);
+            artCard.append(sc);
+          }
+        }
+
+        // Breakdown Grid
+        const grid = el('div', null, 'obs-grid');
+        grid.append(
+          renderObsBars('Collections', normalizeFacetArray(t.collection_counts || t.collections)),
+          renderObsBars('Entity Kinds', normalizeFacetArray(t.facets?.entity_kind || t.entity_kinds)),
+          renderObsBars('Record Kinds', normalizeFacetArray(t.facets?.record_kind || t.record_kinds)),
+          renderObsBars('Scopes', normalizeFacetArray(t.facets?.scope || t.scopes))
+        );
+
+        // Recent sanitized lifecycle / eviction events
+        const evCard = el('div', null, 'obs-card');
+        const le = t.lifecycle_events || {};
+        const evHead = el('div', null, 'pd-strip-head');
+        evHead.append(el('h3', 'Recent Lifecycle & Eviction Events'));
+        if (le.redacted) evHead.append(el('span', 'Redacted (locked session)', 'pd-chip'));
+        else if (le.total != null) evHead.append(el('span', `${fmtNum(le.total)} total`, 'muted num'));
+        evCard.append(evHead);
+        const events = le.recent || t.events || t.recent_events || t.evictions || [];
+        if (!events.length) {
+          evCard.append(el('div', 'No recent eviction or lifecycle events.', 'muted'));
+        } else {
+          const sc = el('div', null, 'table-scroll hug');
+          const tbl = el('table', null, 'dt');
+          const hr = tbl.createTHead().insertRow();
+          ['Time', 'Action', 'Reason', 'Target', 'Strength'].forEach(h => hr.append(el('th', h)));
+          const tb = tbl.createTBody();
+          events.slice(0, 30).forEach(ev => {
+            const tr = tb.insertRow();
+            const target = ev.record_id || ev.node_id ? String(ev.record_id || ev.node_id).slice(0, 12) : (ev.redacted ? '(redacted)' : '-');
+            const strength = ev.retrieval_strength != null ? Number(ev.retrieval_strength).toFixed(2) : '-';
+            tr.append(
+              el('td', ev.ts || ev.timestamp ? relTime(ev.ts || ev.timestamp) : '-', 'muted num'),
+              el('td', ev.action || ev.event || '-', 'mono'),
+              el('td', ev.reason || '-', 'muted'),
+              el('td', target, 'mono muted'),
+              el('td', strength, 'num dim')
+            );
+          });
+          sc.append(tbl);
+          evCard.append(sc);
+        }
+
+        host.replaceChildren(flowCard, artCard, grid, evCard);
+      }
+
+      // Memory Timeline View (Chronological grouped feed)
+      function renderMemoryTimeline() {
+        const host = byId('mem-timeline-wrap');
+        if (!host) return;
+        const filters = el('div', null, 'tl-filters');
+        [['all', 'All Activity'], ['memory', 'Memories'], ['dream', 'Dreams Only'], ['event', 'Lifecycle Events']].forEach(([k, lbl]) => {
+          const b = el('button', lbl, 'mem-pill' + (state.memTimelineFilter === k ? ' active' : ''));
+          b.type = 'button';
+          b.addEventListener('click', () => { state.memTimelineFilter = k; renderMemoryTimeline(); });
+          filters.append(b);
+        });
+
+        const entries = [];
+        if (state.memTimelineFilter !== 'event') {
+          state.memItems.forEach(m => {
+            const isDream = Boolean(m.is_dream || String(m.tier || '').toLowerCase() === 'dream' || String(m.state || '').toLowerCase() === 'dream');
+            if (state.memTimelineFilter === 'dream' && !isDream) return;
+            entries.push({
+              kind: isDream ? 'dream' : (m.archived ? 'archived' : 'memory'),
+              ts: m.updated_at || m.created_at || '',
+              title: m.title || m.id.slice(0, 10),
+              desc: String(m.content || '').slice(0, 200),
+              col: m.collection || '',
+              ns: m.display_namespace || cleanDisplayNs(m.namespace, m.collection),
+              item: m,
+            });
+          });
+        }
+        if (state.memTimelineFilter === 'all' || state.memTimelineFilter === 'event') {
+          const evs = state.memTelemetry?.lifecycle_events?.recent || state.memTelemetry?.events || state.memTelemetry?.recent_events || state.memTelemetry?.evictions || [];
+          evs.forEach(ev => {
+            entries.push({
+              kind: 'event',
+              ts: ev.ts || ev.timestamp || '',
+              title: `${ev.action || ev.event || 'lifecycle'}${ev.reason ? ' · ' + ev.reason : ''}`,
+              desc: ev.record_id || ev.node_id ? `Target ${String(ev.record_id || ev.node_id).slice(0, 12)}` : (ev.redacted ? 'Redacted lifecycle event' : (ev.summary || ev.note || '')),
+              col: ev.collection || '',
+              ns: ev.scope || '',
+              item: null,
+            });
+          });
+        }
+
+        entries.sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
+        if (!entries.length) {
+          const empty = el('div', null, 'empty-state');
+          empty.append(el('h3', 'No timeline entries'), el('p', 'Try another filter or adjust your collection/state selection.'));
+          host.replaceChildren(filters, empty);
+          return;
+        }
+
+        const groups = new Map();
+        const todayStr = new Date().toDateString();
+        const yestStr = new Date(Date.now() - 86400000).toDateString();
+        entries.forEach(en => {
+          let label = 'Earlier';
+          if (en.ts) {
+            const d = new Date(en.ts);
+            if (!Number.isNaN(d.getTime())) {
+              const ds = d.toDateString();
+              label = ds === todayStr ? 'Today' : (ds === yestStr ? 'Yesterday' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }));
+            }
+          }
+          if (!groups.has(label)) groups.set(label, []);
+          groups.get(label).push(en);
+        });
+
+        const parts = [filters];
+        groups.forEach((list, dayLabel) => {
+          const grp = el('div', null, 'tl-group');
+          grp.append(el('div', dayLabel, 'tl-day'));
+          list.forEach(en => {
+            const row = el(en.item ? 'button' : 'div', null, 'tl-item' + (en.item ? ' click' : ''));
+            if (en.item) row.type = 'button';
+            const content = el('div', null, 'tl-content');
+            content.append(el('div', en.title, 'tl-title'));
+            if (en.desc) content.append(el('div', en.desc, 'tl-desc'));
+            const meta = el('div', null, 'tl-meta');
+            if (en.col) meta.append(el('span', en.col, 'mem-pill'));
+            if (en.ns) meta.append(el('span', en.ns, 'mono'));
+            if (en.kind === 'dream') meta.append(el('span', 'dream'));
+            if (en.kind === 'event') meta.append(el('span', 'lifecycle'));
+            content.append(meta);
+            row.append(el('span', shortClock(en.ts) || '-', 'tl-time'), el('span', null, 'tl-rail-dot ' + en.kind), content);
+            if (en.item) {
+              row.addEventListener('click', () => {
+                state.memSelectedId = en.item.id;
+                loadMemoryDetail(en.item.id, en.item.collection);
+                if (isCompact()) openSheet('Memory Reader', byId('mem-inspector'), { borrow: true, restoreFocus: row, kind: 'mem-reader' });
+              });
+            }
+            grp.append(row);
+          });
+          parts.push(grp);
+        });
+        host.replaceChildren(...parts);
       }
 
       function syncMemFilterBadge() {
@@ -3258,6 +4938,7 @@ enum EmbeddedUIScript {
 
       async function lockMemory() {
         try {
+          stopMemStream();
           await api('memory/lock', { method: 'POST' });
           state.memUnlockedViaToken = false;
           purgeRuntimeCache();
@@ -3309,8 +4990,9 @@ enum EmbeddedUIScript {
         setTimeout(() => tok.focus(), 50);
       }
 
-      async function renderMemory() {
+      async function renderMemory(opts = {}) {
         const seq = ++state.memoryRenderSeq;
+        const soft = Boolean(opts.softRefresh);
         mountListbox(byId('mem-sort-lb'), [
           { value: 'recent', label: 'Recent' },
           { value: 'used', label: 'Most Used' },
@@ -3321,9 +5003,16 @@ enum EmbeddedUIScript {
         byId('mem-filter').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.state === state.memState));
         byId('mem-list-wrap').hidden = state.memView !== 'list';
         byId('mem-graph-wrap').hidden = state.memView !== 'graph';
+        const telWrap = byId('mem-telemetry-wrap');
+        if (telWrap) telWrap.hidden = state.memView !== 'telemetry';
+        const tlWrap = byId('mem-timeline-wrap');
+        if (tlWrap) tlWrap.hidden = state.memView !== 'timeline';
+        if (state.memView !== 'graph') stopMemSim();
 
         const list = byId('mem-list');
-        if (state.memView === 'list') emptyBox(list, 'Loading memory…', 'Fetching context entries.');
+        if (!soft && state.memView === 'list') emptyBox(list, 'Loading memory…', 'Fetching context entries.');
+        if (!soft && state.memView === 'telemetry' && telWrap && !state.memTelemetry) emptyBox(telWrap, 'Loading telemetry…', 'Querying lifecycle and token savings.');
+        if (!soft && state.memView === 'timeline' && tlWrap && !state.memItems.length) emptyBox(tlWrap, 'Loading timeline…', 'Fetching recent memories and events.');
 
         const fQs = new URLSearchParams();
         if (state.memCol) fQs.set('collection', state.memCol);
@@ -3337,7 +5026,11 @@ enum EmbeddedUIScript {
         if (state.memKind) qQs.set('record_kind', state.memKind);
 
         try {
-          const [fRes, pRes] = await Promise.allSettled([api('memory/facets?' + fQs), api('memory?' + qQs)]);
+          const calls = [api('memory/facets?' + fQs), api('memory?' + qQs)];
+          const needTelemetry = state.memView === 'telemetry' || state.memView === 'timeline';
+          if (needTelemetry) calls.push(api('memory/telemetry'));
+          const results = await Promise.allSettled(calls);
+          const fRes = results[0], pRes = results[1], tRes = results[2];
           if (seq !== state.memoryRenderSeq) return;
           if (pRes.status === 'rejected') {
             const e = pRes.reason;
@@ -3353,7 +5046,9 @@ enum EmbeddedUIScript {
           state.memUnlocked = Array.isArray(raw) ? true : (raw.unlocked !== false);
           state.memLockedCols = Array.isArray(raw) ? [] : (raw.lockedCollections || []);
           if (fRes.status === 'fulfilled') state.memFacets = fRes.value;
+          if (tRes && tRes.status === 'fulfilled') state.memTelemetry = tRes.value;
           renderMemoryFacets();
+          ensureMemStream();
 
           const lockBar = byId('mem-lock-bar');
           if (!state.memUnlocked && state.memLockedCols.length) {
@@ -3370,12 +5065,20 @@ enum EmbeddedUIScript {
 
           byId('mem-count').textContent = `${fmtNum(state.memTotal)} entr${state.memTotal === 1 ? 'y' : 'ies'}`;
 
+          if (state.memView === 'telemetry') {
+            renderMemoryTelemetry();
+            return;
+          }
+          if (state.memView === 'timeline') {
+            renderMemoryTimeline();
+            return;
+          }
           if (state.memView === 'graph') {
             const gQs = new URLSearchParams({
               q: state.memSearch,
-              limit: '80',
+              limit: '220',
               shared_tags: state.memEdgeTypes.shared_tag ? '1' : '0',
-              clusters: state.memEdgeTypes.clusters ? '1' : '0',
+              clusters: '1',
             });
             if (state.memCol) gQs.set('collection', state.memCol);
             if (state.memNs) gQs.set('namespace', state.memNs);
@@ -3384,12 +5087,11 @@ enum EmbeddedUIScript {
             if (seq !== state.memoryRenderSeq) return;
             state.memGraph = gData;
             if (gData.autoSharedTags) state.memEdgeTypes.shared_tag = true;
-            if (gData.autoClusters) state.memEdgeTypes.clusters = true;
             byId('mem-edge-filters').querySelectorAll('button[data-edge]').forEach(btn => {
               btn.classList.toggle('active', state.memEdgeTypes[btn.dataset.edge] !== false);
             });
-            renderMemoryGraph();
-            loadMemoryDetail(state.memSelectedId || items[0]?.id, items[0]?.collection);
+            renderMemoryGraph({ preservePositions: soft });
+            if (!soft) loadMemoryDetail(state.memSelectedId || items[0]?.id, items[0]?.collection);
             return;
           }
 
@@ -3462,17 +5164,54 @@ enum EmbeddedUIScript {
         else if (state.memSelectedId) state.memGraphFocus = state.memSelectedId;
         renderMemory();
       });
-      byId('mg-in').addEventListener('click', () => { state.memGraphZoom = Math.min(2.4, state.memGraphZoom * 1.18); applyMemGraphTransform(); });
-      byId('mg-out').addEventListener('click', () => { state.memGraphZoom = Math.max(0.24, state.memGraphZoom / 1.18); applyMemGraphTransform(); });
+      byId('mg-back-all')?.addEventListener('click', () => {
+        state.memGraphFocus = null;
+        state.memCol = '';
+        state.memNs = '';
+        state.memTag = '';
+        state.memKind = '';
+        state.memSearch = '';
+        state.memOffset = 0;
+        if (byId('mem-search')) byId('mem-search').value = '';
+        renderMemory();
+      });
+      byId('mg-reset')?.addEventListener('click', () => {
+        state.memGraphFocus = null;
+        state.memSelectedId = null;
+        state.memCol = '';
+        state.memNs = '';
+        state.memTag = '';
+        state.memKind = '';
+        state.memSearch = '';
+        state.memOffset = 0;
+        if (byId('mem-search')) byId('mem-search').value = '';
+        memSim.nodes.forEach(n => { n.fx = null; n.fy = null; });
+        state.memGraphModified = false;
+        renderMemory();
+      });
+      byId('mg-physics-toggle')?.addEventListener('click', () => {
+        state.memPhysicsPaused = !state.memPhysicsPaused;
+        syncMemGraphControls();
+        if (!state.memPhysicsPaused) wakeMemSim(0.45);
+        else stopMemSim();
+      });
+      byId('mg-in').addEventListener('click', () => {
+        const cx = memSim.width / 2, cy = memSim.height / 2;
+        const w = memScreenToWorld(cx, cy);
+        state.memGraphZoom = Math.min(3.2, state.memGraphZoom * 1.18);
+        state.memGraphPan = { x: cx - w.x * state.memGraphZoom, y: cy - w.y * state.memGraphZoom };
+        state.memGraphModified = true;
+        applyMemGraphTransform();
+      });
+      byId('mg-out').addEventListener('click', () => {
+        const cx = memSim.width / 2, cy = memSim.height / 2;
+        const w = memScreenToWorld(cx, cy);
+        state.memGraphZoom = Math.max(0.22, state.memGraphZoom / 1.18);
+        state.memGraphPan = { x: cx - w.x * state.memGraphZoom, y: cy - w.y * state.memGraphZoom };
+        state.memGraphModified = true;
+        applyMemGraphTransform();
+      });
       byId('mg-fit').addEventListener('click', fitMemGraph);
-
-      attachPinchPan(
-        byId('mem-graph-wrap'),
-        () => ({ zoom: state.memGraphZoom, pan: state.memGraphPan }),
-        (z, p) => { state.memGraphZoom = z; state.memGraphPan = p; applyMemGraphTransform(); },
-        { min: 0.24, max: 2.4 },
-        { onFit: fitMemGraph }
-      );
 
       // Settings mobile horizontal scrollable pill bar
       const SET_SECTIONS = [
@@ -4089,6 +5828,7 @@ enum EmbeddedUIScript {
       window.addEventListener('keydown', e => {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); byId('cmd-bg').hidden ? openCmd() : (byId('cmd-bg').hidden = true); return; }
         if (e.key === 'Escape') {
+          if (state.lvOpen) { closeRunLogViewer(); return; }
           if (!byId('cmd-bg').hidden) { byId('cmd-bg').hidden = true; return; }
           if (!byId('drawer-bg').hidden) { closeDrawer(); return; }
           if (sheetState) { closeSheet(); return; }
