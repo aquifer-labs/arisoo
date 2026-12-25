@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arisoo-hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/arisoo-hero-light.svg">
-    <img alt="Arisoo (아리수) v0.5.0 — native Swift 6.4 lakehouse engine for Apple Silicon" src="docs/assets/arisoo-hero-light.svg" width="100%">
+    <img alt="Arisoo (아리수) v0.5.1 — native Swift 6.4 lakehouse engine for Apple Silicon" src="docs/assets/arisoo-hero-light.svg" width="100%">
   </picture>
 </p>
 
@@ -10,7 +10,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arisoo-badges-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/arisoo-badges.svg">
-    <img alt="v0.5.0, Swift 6.4, DuckDB 2.0, DuckLake 1.1, Zero 3rd-Party Deps, macOS 15+, MCP, MIT" src="docs/assets/arisoo-badges.svg">
+    <img alt="v0.5.1, Swift 6.4, DuckDB 2.0, DuckLake 1.1, Zero 3rd-Party Deps, macOS 15+, MCP, MIT" src="docs/assets/arisoo-badges.svg">
   </picture>
 </p>
 
@@ -37,13 +37,19 @@ Standalone marks and lockups live at [`docs/assets/arisoo-icon.png`](docs/assets
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arisoo-architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/arisoo-architecture.svg">
-    <img alt="Arisoo v0.5.0 single-binary lakehouse architecture" src="docs/assets/arisoo-architecture.svg" width="100%">
+    <img alt="Arisoo v0.5.1 single-binary lakehouse architecture" src="docs/assets/arisoo-architecture.svg" width="100%">
   </picture>
 </p>
 
 Every subsystem ships inside one signed binary: zero-copy `~Copyable` DuckDB C API wrappers, multi-tenant DuckLake catalogs (`lake_shared` read-only + isolated `lake_<tenant>` with POSIX `0700` Parquet directories and dedicated Postgres roles), an adaptive Liquid Glass PWA, an interactive Memory Observatory, and a unified RBAC MCP server.
 
 ---
+
+## What's New in v0.5.1
+
+- **Official Plugin System & Full-Bleed OpenBot Workspace**: Declarative plugin registry (`GET /api/plugins`, `POST /api/plugins/pin`) backed by SQLite variables, pinned plugin icons on the left navigation rail (`OpenBot` pinned by default, `Graphify` pinnable), `Cmd+K` plugin shortcuts, and a 3-pane OpenBot workspace (Instances, Routines/Agents/Overview, readable prompt reader with copy action).
+- **UI & Click Fixes**: Fixed `← Back to All` / `Reset` click capture in the graph canvas, scoped Needs Attention flex layout so actions never overflow cards, wrapped memory toolbar tabs and sidebar filter pills cleanly, and replaced overlapping graph footer anchors with a non-overlapping flex footer.
+- **Performance**: Parallelized Qdrant telemetry fan-out with 15s TTL caching, added indexed `work-items` Qdrant pre-filtering + 15s TTL caching, parallelized frontend `memory/graph` fetch with client-side facets cache, debounced SSE soft refreshes, and capped graph canvas `dpr` at `2.0`.
 
 ## What's New in v0.5.0
 

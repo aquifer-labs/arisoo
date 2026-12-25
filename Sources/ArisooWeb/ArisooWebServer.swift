@@ -499,6 +499,21 @@ private struct HTTPRequest {
           throw HTTPFailure(403, "Private session is locked. Unlock to inspect connectors.")
         }
         return try await .json(backend.listConnectors())
+      case "/api/plugins":
+        try require("GET")
+        let unlocked = await hasPrivateAccess(using: backend)
+        var resp = try await HTTPResponse.json(backend.listPlugins(unlocked: unlocked))
+        resp.cacheControl = "no-store"
+        return resp
+      case "/api/plugins/pin":
+        try require("POST")
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to pin or unpin plugins.")
+        }
+        guard let req = try? JSONDecoder().decode(PluginPinRequest.self, from: body),
+          !req.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw HTTPFailure.badRequest("Expected plugin id and pinned boolean.") }
+        return try await .json(backend.setPluginPinned(id: req.id, pinned: req.pinned))
       case "/api/graphify/summary":
         try require("GET")
         return try await .json(backend.graphifySummary())
@@ -860,7 +875,9 @@ private struct HTTPRequest {
         }
         var adjusted = req
         adjusted.collection = col
-        return try await .json(memory.create(adjusted))
+        let created = try await memory.create(adjusted)
+        await memory.invalidateCaches()
+        return try .json(created)
       case "/api/memory/revise":
         try require("POST")
         guard let memory = backend.memoryStore,
@@ -875,7 +892,9 @@ private struct HTTPRequest {
             throw HTTPFailure(403, "Memory collection '\(col)' is locked or not permitted.")
           }
         }
-        return try await .json(memory.reviseExtended(update, allowedCollections: access.allowed))
+        let revised = try await memory.reviseExtended(update, allowedCollections: access.allowed)
+        await memory.invalidateCaches()
+        return try .json(revised)
       case "/api/memory/link":
         try require("POST")
         guard let memory = backend.memoryStore,
@@ -896,7 +915,9 @@ private struct HTTPRequest {
             "Memory link mutations are disabled on read-only Qdrant until Artesian journal-backed CAS ships."
           )
         }
-        return try await .json(memory.link(req, allowedCollections: access.allowed))
+        let linked = try await memory.link(req, allowedCollections: access.allowed)
+        await memory.invalidateCaches()
+        return try .json(linked)
       case "/api/memory/retract":
         try require("POST")
         guard let memory = backend.memoryStore,
@@ -917,9 +938,11 @@ private struct HTTPRequest {
             "Memory retract mutations are disabled on read-only Qdrant until Artesian journal-backed CAS ships."
           )
         }
-        return try await .json(memory.retract(
+        let retracted = try await memory.retract(
           id: req.id, collection: req.collection, allowedCollections: access.allowed
-        ))
+        )
+        await memory.invalidateCaches()
+        return try .json(retracted)
       case "/api/memory/unlock":
         try require("POST")
         guard let req = try? JSONDecoder().decode(MemoryUnlockRequest.self, from: body),
@@ -928,6 +951,7 @@ private struct HTTPRequest {
         guard await backend.verifyMemoryUnlockToken(req.token),
           let key = await backend.memorySessionSigningKey()
         else { throw HTTPFailure(403, "Invalid unlock token.") }
+        await backend.memoryStore?.invalidateCaches()
         let remember = req.remember ?? true
         let ttl = remember ? 31_536_000 : 86_400
         let exp = Int(Date().timeIntervalSince1970) + ttl
@@ -946,6 +970,7 @@ private struct HTTPRequest {
         _ = try? await backend.updatePrivateSessionSettings(
           PrivateSessionSettings(keptOpenCollections: [], keepOpenEnabled: false)
         )
+        await backend.memoryStore?.invalidateCaches()
         var resp = try HTTPResponse.json(JSONValue.object(["unlocked": .bool(false)]))
         resp.setCookies = [
           "arisoo_mem_session=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0",
@@ -1639,6 +1664,11 @@ private struct HTTPRequest {
 private struct MemoryUnlockRequest: Decodable {
   let token: String
   let remember: Bool?
+}
+
+private struct PluginPinRequest: Decodable {
+  let id: String
+  let pinned: Bool
 }
 
 private struct MemoryRetractRequest: Decodable {

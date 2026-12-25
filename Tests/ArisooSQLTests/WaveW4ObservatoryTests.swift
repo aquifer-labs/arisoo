@@ -656,6 +656,72 @@ struct WaveW4ObservatoryTests {
     #expect(Set(combined) == ["local:T-001", "local:T-002", "local:T-003"])
   }
 
+  @Test
+  func qdrantTTLCacheInvalidationAndWorkItemPrefilter() async throws {
+    // 1. Verify buildWorkItemScanFilter keeps must_not exclusions and adds indexed should pre-filter
+    let filter = QdrantMemoryStore.buildWorkItemScanFilter(project: "homelab/a")
+    let filterJSON = String(decoding: try JSONEncoder().encode(filter), as: UTF8.self)
+    #expect(filterJSON.contains(#""task_id""#))
+    #expect(filterJSON.contains(#""task_refs""#))
+    #expect(filterJSON.contains(#""work_item""#))
+    #expect(filterJSON.contains(#""must_not""#))
+    #expect(filterJSON.contains(#""__artesian_compat""#))
+    #expect(filterJSON.contains(#""staged""#))
+
+    // 2. Verify TTL cache hits & invalidation for telemetry and workItems
+    let session = makeW4MockSession()
+    let store = QdrantMemoryStore(
+      baseURL: URL(string: "http://127.0.0.1:6333")!,
+      collections: ["homelab", "personal"],
+      allowLoopbackHTTP: true,
+      cacheTTL: 15,
+      session: session
+    )
+    let wiPoint = #"{"id":"\#(UUID().uuidString.lowercased())","payload":{"entity_kind":"work_item","namespace_path":"homelab/a","node_id":"work_item:local:T-010","task_id":"local:T-010","title":"Cached Item","content":"Body","created_at":"2026-12-25T12:00:00Z"}}"#
+
+    MockW4QdrantProtocol.reset { req, _ in
+      let path = req.url?.path ?? ""
+      if path.hasSuffix("/points/count") {
+        return (200, Data(#"{"result":{"count":5}}"#.utf8))
+      }
+      if path.hasSuffix("/facet") {
+        return (200, Data(#"{"result":{"hits":[{"value":"active","count":5}]}}"#.utf8))
+      }
+      if path.hasSuffix("/points/scroll") {
+        return (200, Data((#"{"result":{"points":["# + wiPoint + #"],"next_page_offset":null}}"#).utf8))
+      }
+      return (404, Data())
+    }
+
+    // Telemetry: first call hits Qdrant, second call is served from 15s TTL cache
+    let tel1 = try await store.telemetry(collections: ["homelab", "personal"])
+    #expect(tel1.totalPoints == 10)
+    let afterTel1 = MockW4QdrantProtocol.requests().count
+    #expect(afterTel1 >= 10)
+
+    let tel2 = try await store.telemetry(collections: ["personal", "homelab"])
+    #expect(tel2.totalPoints == 10)
+    #expect(MockW4QdrantProtocol.requests().count == afterTel1)
+
+    // Work items: first call hits Qdrant, second call hits cache
+    let wi1 = try await store.workItems(WorkItemQuery(collections: ["homelab"], project: "homelab/a", limit: 50))
+    #expect(wi1.items.map(\.key.canonicalTaskRef) == ["local:T-010"])
+    let afterWI1 = MockW4QdrantProtocol.requests().count
+    #expect(afterWI1 > afterTel1)
+
+    let wi2 = try await store.workItems(WorkItemQuery(collections: ["homelab"], project: "homelab/a", limit: 50))
+    #expect(wi2.items.count == 1)
+    #expect(MockW4QdrantProtocol.requests().count == afterWI1)
+
+    // Invalidation forces fresh Qdrant calls
+    await store.invalidateCaches()
+    _ = try await store.telemetry(collections: ["homelab", "personal"])
+    #expect(MockW4QdrantProtocol.requests().count > afterWI1)
+    let afterTel3 = MockW4QdrantProtocol.requests().count
+    _ = try await store.workItems(WorkItemQuery(collections: ["homelab"], project: "homelab/a", limit: 50))
+    #expect(MockW4QdrantProtocol.requests().count > afterTel3)
+  }
+
   private func jsonEscape(_ raw: String) throws -> String {
     let data = try JSONEncoder().encode(raw)
     return String(decoding: data, as: UTF8.self)

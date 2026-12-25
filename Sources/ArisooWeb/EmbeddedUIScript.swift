@@ -137,6 +137,7 @@ enum EmbeddedUIScript {
         pipelines: 'Pipelines',
         memory: 'Memory',
         settings: 'Settings',
+        'plugin-openbot': 'OpenBot',
       };
 
       async function api(path, options) {
@@ -226,10 +227,7 @@ enum EmbeddedUIScript {
         let pinchStart = null;
         let lastTap = { t: 0, x: 0, y: 0 };
         const isIgnoredTarget = t => Boolean(
-          t.closest?.('.river-node') ||
-          t.closest?.('.mem-node') ||
-          t.closest?.('.graph-hud') ||
-          t.closest?.('.mem-edge-filters')
+          t.closest?.('button, a, input, select, textarea, [role="button"], .mem-graph-topbar, .mem-graph-nav, .mg-insights-strip, .graph-hud, .mem-edge-filters, .mem-node, .river-node')
         );
         const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
         const midpoint = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
@@ -438,10 +436,26 @@ enum EmbeddedUIScript {
         wikiLint: null,
         wikiLintOpen: false,
         graphifySummary: null,
+        plugins: [],
+        pluginsLoaded: false,
+        obInstances: [],
+        obSelectedInstance: 'all',
+        obView: 'routines',
+        obSearch: '',
+        obActiveOnly: false,
+        obAgents: [],
+        obRoutines: [],
+        obSelectedId: null,
+        obLoading: false,
+        obError: null,
+        obRenderSeq: 0,
         connectors: [],
         connExpanded: new Map(),
         connAgents: new Map(),
         connRoutines: new Map(),
+        memFacetsCache: new Map(),
+        memSseLastRefresh: 0,
+        memSseTimer: null,
         memGraphAutoClustered: false,
         memEdgeTypes: { relation: true, supersedes: true, evidence: true, shared_tag: false, clusters: false },
         memTelemetry: null,
@@ -805,7 +819,7 @@ enum EmbeddedUIScript {
         if (titleEl) titleEl.textContent = SPACE_TITLES[id] || 'Arisoo';
         bottomBtns.forEach(b => {
           const sp = b.dataset.space;
-          const on = sp === id || (sp === 'more' && (id === 'memory' || id === 'settings'));
+          const on = sp === id || (sp === 'more' && (id === 'memory' || id === 'settings' || id.startsWith('plugin-')));
           b.classList.toggle('active', on);
           if (on) b.setAttribute('aria-current', 'page');
           else b.removeAttribute('aria-current');
@@ -827,7 +841,18 @@ enum EmbeddedUIScript {
           const on = target === id;
           t.setAttribute('aria-selected', String(on));
           t.tabIndex = on ? 0 : -1;
-          byId('space-' + target).hidden = !on;
+          const sec = byId('space-' + target);
+          if (sec) sec.hidden = !on;
+        });
+        document.querySelectorAll('.space').forEach(sec => {
+          if (sec.id === 'space-' + id) sec.hidden = false;
+          else sec.hidden = true;
+        });
+        document.querySelectorAll('.rail-plugin-btn').forEach(btn => {
+          const pid = btn.dataset.pluginId;
+          const on = (pid === 'openbot' && id === 'plugin-openbot');
+          btn.classList.toggle('active', on);
+          btn.setAttribute('aria-pressed', String(on));
         });
         syncMobileNav(id);
         if (load) loaders[id]?.();
@@ -843,9 +868,17 @@ enum EmbeddedUIScript {
       function openMoreSheet() {
         const container = byId('more-sheet') || el('div', null, 'more-sheet');
         const list = el('div', null, 'more-menu-list');
+        const pinnedPluginItems = (state.plugins || []).filter(p => p.pinned).map(p => [
+          p.name,
+          p.readOnly ? 'Plugin · Read-only' : 'Plugin',
+          p.id === 'openbot' && state.space === 'plugin-openbot',
+          () => openPluginWorkspace(p.id),
+          'plugin-' + p.id,
+        ]);
         const items = [
           ['Memory', state.memUnlocked ? 'Browse & search' : 'Locked private store', state.space === 'memory', () => switchSpace('memory'), 'memory'],
-          ['Settings', 'Tenants, access, secrets & app', state.space === 'settings', () => switchSpace('settings'), 'settings'],
+          ...pinnedPluginItems,
+          ['Settings', 'Tenants, plugins, secrets & app', state.space === 'settings', () => switchSpace('settings'), 'settings'],
           ['Quick Jump', 'Search assets & jobs', false, () => { closeSheet(true); openCmd(); }, null],
           ['Switch Theme', document.documentElement.getAttribute('data-theme') === 'dark' ? 'Use Light' : 'Use Dark', false, () => { byId('theme-toggle')?.click(); closeSheet(); }, null],
         ];
@@ -3661,9 +3694,30 @@ enum EmbeddedUIScript {
             if (fp && fp === state.memSseFingerprint) return;
             const hadFp = Boolean(state.memSseFingerprint);
             if (fp) state.memSseFingerprint = fp;
-            if (hadFp && state.space === 'memory') {
+            if (!hadFp || state.space !== 'memory') return;
+            // Skip soft refreshes while user is dragging canvas, typing in search, or using a drawer
+            const userBusy = () => Boolean(
+              memSim.dragId ||
+              document.activeElement === byId('mem-search') ||
+              (byId('drawer-bg') && !byId('drawer-bg').hidden)
+            );
+            const runSoft = () => {
+              state.memSseTimer = null;
+              if (state.space !== 'memory' || userBusy()) return;
+              state.memSseLastRefresh = Date.now();
+              state.memFacetsCache.clear();
               renderMemory({ softRefresh: true });
+            };
+            const elapsed = Date.now() - (state.memSseLastRefresh || 0);
+            if (userBusy()) {
+              if (!state.memSseTimer) state.memSseTimer = setTimeout(runSoft, 10000);
+              return;
             }
+            if (elapsed < 10000) {
+              if (!state.memSseTimer) state.memSseTimer = setTimeout(runSoft, Math.max(1000, 10000 - elapsed));
+              return;
+            }
+            runSoft();
           });
           es.addEventListener('error', () => {
             if (state.space !== 'memory') { stopMemStream(); return; }
@@ -3752,7 +3806,7 @@ enum EmbeddedUIScript {
         if (!canvas || !wrap) return null;
         const w = Math.max(100, wrap.clientWidth || 720);
         const h = Math.max(100, wrap.clientHeight || 480);
-        const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+        const dpr = Math.min(2.0, window.devicePixelRatio || 1);
         if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
           canvas.width = Math.round(w * dpr);
           canvas.height = Math.round(h * dpr);
@@ -6258,7 +6312,7 @@ enum EmbeddedUIScript {
                 evidence_ref: ev.value.trim() || null,
               })
             });
-            closeDrawer(); state.memSelectedId = created.id; toast('Memory created'); renderMemory();
+            closeDrawer(); state.memSelectedId = created.id; state.memFacetsCache.clear(); toast('Memory created'); renderMemory();
           } catch (err) { toast(err.message, true); } finally { sub.disabled = false; }
         });
         openDrawer('New Memory', f);
@@ -6285,7 +6339,7 @@ enum EmbeddedUIScript {
                 evidence_ref: ev.value.trim()
               })
             });
-            closeDrawer(); toast('Saved memory revision'); renderMemory();
+            closeDrawer(); toast('Saved memory revision'); state.memFacetsCache.clear(); renderMemory();
           } catch (err) { toast(err.message, true); } finally { sub.disabled = false; }
         });
         openDrawer('Edit Memory', f);
@@ -6325,6 +6379,7 @@ enum EmbeddedUIScript {
           await api('memory/lock', { method: 'POST' });
           state.memUnlockedViaToken = false;
           state.memUnlocked = false;
+          state.memFacetsCache.clear();
           clearWorkItemState();
           purgeRuntimeCache();
           toast('Private collections locked');
@@ -6372,6 +6427,7 @@ enum EmbeddedUIScript {
             state.memUnlockedViaToken = true;
             state.memUnlocked = true;
             state.memLockedCols = [];
+            state.memFacetsCache.clear();
             closeDrawer(); toast('Session unlocked');
             if (typeof opts.onUnlocked === 'function') opts.onUnlocked();
             else renderMemory();
@@ -6828,11 +6884,41 @@ enum EmbeddedUIScript {
         if (state.memKind) qQs.set('record_kind', state.memKind);
 
         try {
-          const calls = [api('memory/facets?' + fQs), api('memory?' + qQs), api('memory/status')];
+          const facetKey = state.memCol || '__all__';
+          const cachedFacet = !soft ? state.memFacetsCache.get(facetKey) : null;
+          const facetFresh = Boolean(cachedFacet && (Date.now() - cachedFacet.ts) < 15000);
+          const facetPromise = facetFresh
+            ? Promise.resolve(cachedFacet.data)
+            : api('memory/facets?' + fQs).then(d => {
+                state.memFacetsCache.set(facetKey, { ts: Date.now(), data: d });
+                return d;
+              });
+
+          const calls = [facetPromise, api('memory?' + qQs), api('memory/status')];
           const needTelemetry = state.memView === 'telemetry' || state.memView === 'timeline' || state.memView === 'dreams';
+          const telIdx = needTelemetry ? calls.length : -1;
           if (needTelemetry) calls.push(api('memory/telemetry'));
+
+          const needGraph = state.memView === 'graph';
+          let graphIdx = -1;
+          if (needGraph) {
+            const gQs = new URLSearchParams({
+              q: state.memSearch,
+              limit: '220',
+              shared_tags: state.memEdgeTypes.shared_tag ? '1' : '0',
+              clusters: state.memEdgeTypes.clusters ? '1' : '0',
+            });
+            if (state.memCol) gQs.set('collection', state.memCol);
+            if (state.memNs) gQs.set('namespace', state.memNs);
+            if (state.memGraphFocus) gQs.set('focus', state.memGraphFocus);
+            graphIdx = calls.length;
+            calls.push(api('memory/graph?' + gQs));
+          }
+
           const results = await Promise.allSettled(calls);
-          const fRes = results[0], pRes = results[1], sRes = results[2], tRes = results[3];
+          const fRes = results[0], pRes = results[1], sRes = results[2];
+          const tRes = telIdx >= 0 ? results[telIdx] : null;
+          const gRes = graphIdx >= 0 ? results[graphIdx] : null;
           if (seq !== state.memoryRenderSeq) return;
           if (sRes && sRes.status === 'fulfilled' && sRes.value) {
             state.memSupportsLinkAndRetract = sRes.value.supportsLinkAndRetract !== false;
@@ -6888,18 +6974,11 @@ enum EmbeddedUIScript {
             return;
           }
           if (state.memView === 'graph') {
-            const gQs = new URLSearchParams({
-              q: state.memSearch,
-              limit: '220',
-              shared_tags: state.memEdgeTypes.shared_tag ? '1' : '0',
-              clusters: state.memEdgeTypes.clusters ? '1' : '0',
-            });
-            if (state.memCol) gQs.set('collection', state.memCol);
-            if (state.memNs) gQs.set('namespace', state.memNs);
-            if (state.memGraphFocus) gQs.set('focus', state.memGraphFocus);
-            const gData = await api('memory/graph?' + gQs);
-            if (seq !== state.memoryRenderSeq) return;
-            state.memGraph = gData;
+            if (gRes && gRes.status === 'fulfilled') {
+              state.memGraph = gRes.value;
+            } else if (gRes && gRes.status === 'rejected') {
+              throw gRes.reason;
+            }
             byId('mem-edge-filters').querySelectorAll('button[data-edge]').forEach(btn => {
               btn.classList.toggle('active', state.memEdgeTypes[btn.dataset.edge] !== false);
             });
@@ -7016,7 +7095,14 @@ enum EmbeddedUIScript {
         state.memKind = '';
         state.memSearch = '';
         state.memOffset = 0;
+        state.memGraphZoom = 1;
+        state.memGraphPan = { x: 0, y: 0 };
+        state.memPhysicsPaused = false;
+        state.memGraphModified = false;
         if (byId('mem-search')) byId('mem-search').value = '';
+        if (byId('mem-search-clear')) byId('mem-search-clear').hidden = true;
+        syncMemGraphControls();
+        fitMemGraph();
         renderMemory();
       });
       byId('mg-reset')?.addEventListener('click', () => {
@@ -7028,9 +7114,15 @@ enum EmbeddedUIScript {
         state.memKind = '';
         state.memSearch = '';
         state.memOffset = 0;
+        state.memGraphZoom = 1;
+        state.memGraphPan = { x: 0, y: 0 };
+        state.memPhysicsPaused = false;
         if (byId('mem-search')) byId('mem-search').value = '';
+        if (byId('mem-search-clear')) byId('mem-search-clear').hidden = true;
         memSim.nodes.forEach(n => { n.fx = null; n.fy = null; });
         state.memGraphModified = false;
+        syncMemGraphControls();
+        fitMemGraph();
         renderMemory();
       });
       byId('mg-physics-toggle')?.addEventListener('click', () => {
@@ -7062,7 +7154,7 @@ enum EmbeddedUIScript {
         ['tenants', 'Tenants'],
         ['access', 'Access & MCP'],
         ['private-session', 'Private Session'],
-        ['connectors', 'Connectors'],
+        ['connectors', 'Plugins'],
         ['secrets', 'Secrets'],
         ['vars', 'Variables'],
         ['xcom', 'XCom'],
@@ -7528,124 +7620,135 @@ enum EmbeddedUIScript {
           body.classList.add('card-mode');
           body.replaceChildren(stack);
         } else if (state.setSec === 'connectors') {
-          byId('set-heading').textContent = 'Connectors (Read-Only)';
-          const renderConnList = () => {
-            if (!state.connectors.length) {
-              emptyBox(body, 'No connectors configured', 'Add [connectors.<id>] entries in arisoo.toml (e.g. openbot) to inspect agents and routines.');
-              return;
-            }
-            const grid = el('div', null, 'conn-grid');
-            state.connectors.forEach(c => {
-              const card = el('div', null, 'conn-card');
-              const head = el('div', null, 'conn-head');
-              const titleGrp = el('div'); titleGrp.style.display = 'flex'; titleGrp.style.alignItems = 'center'; titleGrp.style.gap = '8px';
-              titleGrp.append(el('span', c.displayName || c.id, 'kv-card-title'), stInline(c.available ? 'available' : 'unavailable', c.available ? 'ok' : 'warn'));
-              const isAllowlisted = !c.readOnly && c.allowMutations && (c.allowedAgentIDs || []).length > 0;
-              const policy = el('span', isAllowlisted ? 'Admin allowlisted' : 'Read-only', 'conn-policy' + (isAllowlisted ? ' admin' : ''));
-              head.append(titleGrp, policy);
-              card.append(head);
+          byId('set-heading').textContent = 'Plugins & Connectors';
+          const renderPluginsAndConnectors = () => {
+            const stack = el('div');
+            stack.style.display = 'flex';
+            stack.style.flexDirection = 'column';
+            stack.style.gap = '6px';
 
-              const kv = el('div', null, 'kv-rows');
-              const rows = [
-                ['ID', c.id],
-                ['Kind', c.kind || '-'],
-                ['Mode', c.mode || '-'],
-                ['Checked', c.checkedAt ? relTime(c.checkedAt) : '-'],
-              ];
-              if (c.allowedAgentIDs?.length) rows.push(['Allowed agents', c.allowedAgentIDs.join(', ')]);
-              rows.forEach(([k, v]) => {
-                const r = el('div', null, 'kv-row');
-                r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono'));
-                kv.append(r);
-              });
-              card.append(kv);
-              if (c.detail) card.append(el('div', c.detail, 'muted'));
+            // Section 1: Official Plugins
+            stack.append(el('h3', 'Official Plugins', 'plugin-section-title'));
+            const pGrid = el('div', null, 'plugin-grid');
+            const pluginList = state.plugins.length ? state.plugins : [
+              { id: 'openbot', name: 'OpenBot', description: 'Official read-only workspace for OpenBot agents, routines, schedules, and prompts.', category: 'agents', icon: 'bot', pinned: true, defaultPinned: true, available: false, readOnly: true, mode: 'unconfigured', badgeCount: 0, instanceCount: 0, capabilities: ['agents', 'routines', 'prompts', 'schedules'] },
+            ];
+            pluginList.forEach(p => {
+              const card = el('div', null, 'plugin-card');
+              const head = el('div', null, 'plugin-card-head');
+              const ident = el('div', null, 'plugin-card-ident');
+              const tile = el('div', null, 'plugin-icon-tile');
+              tile.append(createPluginIconSVG(p.icon));
+              const titles = el('div');
+              const tRow = el('div'); tRow.style.display = 'flex'; tRow.style.alignItems = 'center'; tRow.style.gap = '6px'; tRow.style.flexWrap = 'wrap';
+              tRow.append(el('span', p.name, 'plugin-card-title'));
+              if (p.defaultPinned) tRow.append(el('span', 'Official', 'plugin-tag official'));
+              if (p.readOnly !== false) tRow.append(el('span', 'Read-only', 'plugin-tag'));
+              titles.append(tRow, el('div', `${p.category || 'plugin'} · ${p.mode || 'unavailable'}${p.instanceCount ? ` · ${p.instanceCount} instance${p.instanceCount === 1 ? '' : 's'}` : ''}`, 'dim mono'));
+              ident.append(tile, titles);
+              head.append(ident, stInline(p.available ? 'ready' : (p.mode === 'locked' ? 'locked' : 'standby'), p.available ? 'ok' : 'warn'));
+              card.append(head, el('p', p.description || '', 'plugin-card-desc'));
 
-              const btnRow = el('div', null, 'toolbar');
-              const exp = state.connExpanded.get(c.id) || '';
-              const agBtn = el('button', exp === 'agents' ? 'Hide Agents' : 'Agents', 'btn capsule sm' + (exp === 'agents' ? ' prominent' : '')); agBtn.type = 'button';
-              agBtn.addEventListener('click', async () => {
-                if (state.connExpanded.get(c.id) === 'agents') { state.connExpanded.delete(c.id); renderConnList(); return; }
-                state.connExpanded.set(c.id, 'agents');
-                renderConnList();
+              const foot = el('div', null, 'plugin-card-foot');
+              const pinBtn = el('button', null, 'plugin-pin-btn');
+              pinBtn.type = 'button';
+              pinBtn.setAttribute('role', 'switch');
+              pinBtn.setAttribute('aria-checked', String(Boolean(p.pinned)));
+              const sw = el('span', null, 'ui-switch'); sw.append(el('span', null, 'ui-switch-thumb'));
+              pinBtn.append(sw, el('span', 'Pin to Rail'));
+              pinBtn.addEventListener('click', async () => {
+                pinBtn.disabled = true;
                 try {
-                  const res = await api('connectors/' + encodeURIComponent(c.id) + '/agents');
-                  state.connAgents.set(c.id, res.agents || []);
-                  renderConnList();
+                  await togglePluginPin(p.id, !p.pinned);
+                  renderPluginsAndConnectors();
                 } catch (err) {
-                  toast(err.message || 'Failed to load agents', true);
-                }
+                  toast(err.message || 'Failed to update pin', true);
+                } finally { pinBtn.disabled = false; }
               });
-              const rtBtn = el('button', exp === 'routines' ? 'Hide Routines' : 'Routines', 'btn capsule sm' + (exp === 'routines' ? ' prominent' : '')); rtBtn.type = 'button';
-              rtBtn.addEventListener('click', async () => {
-                if (state.connExpanded.get(c.id) === 'routines') { state.connExpanded.delete(c.id); renderConnList(); return; }
-                state.connExpanded.set(c.id, 'routines');
-                renderConnList();
-                try {
-                  const res = await api('connectors/' + encodeURIComponent(c.id) + '/routines');
-                  state.connRoutines.set(c.id, res.routines || []);
-                  renderConnList();
-                } catch (err) {
-                  toast(err.message || 'Failed to load routines', true);
-                }
-              });
-              btnRow.append(agBtn, rtBtn);
-              card.append(btnRow);
 
-              if (exp === 'agents') {
-                const box = el('div', null, 'conn-expand');
-                const list = state.connAgents.get(c.id);
-                if (!list) box.append(el('span', 'Loading agents…', 'dim'));
-                else if (!list.length) box.append(el('span', 'No agents reported.', 'dim'));
-                else list.forEach(a => {
-                  const it = el('div', null, 'conn-item');
-                  const ih = el('div', null, 'conn-item-head');
-                  ih.append(el('span', a.name || a.id), el('span', a.model || a.provider || a.source || '', 'dim mono'));
-                  it.append(ih, el('div', `id: ${a.id}${a.updatedAt ? ' · ' + relTime(a.updatedAt) : ''}`, 'conn-item-meta'));
-                  if (a.description || a.title) it.append(el('div', a.title || a.description, 'muted'));
-                  box.append(it);
-                });
-                card.append(box);
-              } else if (exp === 'routines') {
-                const box = el('div', null, 'conn-expand');
-                const list = state.connRoutines.get(c.id);
-                if (!list) box.append(el('span', 'Loading routines…', 'dim'));
-                else if (!list.length) box.append(el('span', 'No routines reported.', 'dim'));
-                else list.forEach(rt => {
-                  const it = el('div', null, 'conn-item');
-                  const ih = el('div', null, 'conn-item-head');
-                  ih.append(el('span', rt.name || rt.id), stInline(rt.active ? 'active' : 'paused', rt.active ? 'ok' : ''));
-                  const meta = [`agent: ${rt.agentID || '-'}`];
-                  if (rt.timezone) meta.push(rt.timezone);
-                  if (rt.triggers?.length) meta.push(`${rt.triggers.length} trigger${rt.triggers.length === 1 ? '' : 's'}`);
-                  if (rt.webhooks?.length) meta.push(`${rt.webhooks.length} webhook${rt.webhooks.length === 1 ? '' : 's'}`);
-                  it.append(ih, el('div', meta.join(' · '), 'conn-item-meta'));
-                  if (rt.instruction) it.append(el('div', rt.instruction, 'conn-item-body'));
-                  box.append(it);
-                });
-                card.append(box);
-              }
-              grid.append(card);
+              const openBtn = el('button', 'Open Workspace →', 'btn capsule prominent sm');
+              openBtn.type = 'button';
+              openBtn.addEventListener('click', () => openPluginWorkspace(p.id));
+              foot.append(pinBtn, openBtn);
+              card.append(foot);
+              pGrid.append(card);
             });
-            body.classList.add('card-mode');
-            body.replaceChildren(grid);
-          };
-          try {
-            const res = await api('connectors');
-            if (seq !== state.opsRenderSeq) return;
-            state.connectors = Array.isArray(res) ? res : (res.connectors || []);
-            renderConnList();
-          } catch (e) {
-            if (seq !== state.opsRenderSeq) return;
-            if (e.status === 403) {
-              const box = el('div', null, 'empty-state');
-              const ub = el('button', 'Unlock Session', 'btn capsule prominent sm'); ub.type = 'button';
-              ub.addEventListener('click', () => openUnlockDrawer({ reason: 'Unlock this session to inspect configured connectors.', onUnlocked: renderSettings }));
-              box.append(el('h3', 'Connectors locked'), el('p', 'Private access is required to inspect external agent connectors.'), ub);
-              body.replaceChildren(box);
+            stack.append(pGrid);
+
+            // Section 2: Compact Configured Connector Instances (no cramped inline routine boxes)
+            stack.append(el('h3', 'Configured Connectors', 'plugin-section-title'));
+            if (!state.connectors.length) {
+              const emptyWrap = el('div'); emptyWrap.style.padding = '8px 14px 16px';
+              emptyBox(emptyWrap, 'No connectors configured', 'Add [connectors.<id>] entries in arisoo.toml (e.g. openbot) to connect agent runtimes.');
+              stack.append(emptyWrap);
             } else {
-              emptyBox(body, 'Connectors unavailable', e.message || 'Error');
+              const grid = el('div', null, 'conn-grid');
+              state.connectors.forEach(c => {
+                const card = el('div', null, 'conn-card');
+                const head = el('div', null, 'conn-head');
+                const titleGrp = el('div'); titleGrp.style.display = 'flex'; titleGrp.style.alignItems = 'center'; titleGrp.style.gap = '8px';
+                titleGrp.append(el('span', c.displayName || c.id, 'kv-card-title'), stInline(c.available ? 'available' : 'unavailable', c.available ? 'ok' : 'warn'));
+                const isAllowlisted = !c.readOnly && c.allowMutations && (c.allowedAgentIDs || []).length > 0;
+                const policy = el('span', isAllowlisted ? 'Admin allowlisted' : 'Read-only', 'conn-policy' + (isAllowlisted ? ' admin' : ''));
+                head.append(titleGrp, policy);
+                card.append(head);
+
+                const kv = el('div', null, 'kv-rows');
+                const rows = [
+                  ['ID', c.id],
+                  ['Kind', c.kind || '-'],
+                  ['Mode', c.mode || '-'],
+                  ['Checked', c.checkedAt ? relTime(c.checkedAt) : '-'],
+                ];
+                if (c.allowedAgentIDs?.length) rows.push(['Allowed agents', c.allowedAgentIDs.join(', ')]);
+                rows.forEach(([k, v]) => {
+                  const r = el('div', null, 'kv-row');
+                  r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono'));
+                  kv.append(r);
+                });
+                card.append(kv);
+                if (c.detail) card.append(el('div', c.detail, 'muted'));
+
+                if ((c.kind || '').toLowerCase() === 'openbot' || String(c.id || '').toLowerCase().startsWith('openbot')) {
+                  const btnRow = el('div', null, 'toolbar');
+                  const openInst = el('button', 'Open in OpenBot →', 'btn capsule sm');
+                  openInst.type = 'button';
+                  openInst.addEventListener('click', () => {
+                    state.obSelectedInstance = c.id;
+                    openPluginWorkspace('openbot');
+                  });
+                  btnRow.append(openInst);
+                  card.append(btnRow);
+                }
+                grid.append(card);
+              });
+              stack.append(grid);
             }
+
+            body.classList.add('card-mode');
+            body.replaceChildren(stack);
+          };
+          const [pRes, cRes] = await Promise.allSettled([api('plugins'), api('connectors')]);
+          if (seq !== state.opsRenderSeq) return;
+          if (pRes.status === 'fulfilled' && Array.isArray(pRes.value)) {
+            state.plugins = pRes.value;
+            state.pluginsLoaded = true;
+            renderRailPlugins();
+          }
+          if (cRes.status === 'fulfilled') {
+            state.connectors = Array.isArray(cRes.value) ? cRes.value : (cRes.value?.connectors || []);
+            renderPluginsAndConnectors();
+          } else if (cRes.reason?.status === 403) {
+            state.connectors = [];
+            renderPluginsAndConnectors();
+            const lockNote = el('div', null, 'mem-lock-bar');
+            lockNote.style.margin = '0 14px 14px';
+            const ub = el('button', 'Unlock Session', 'btn capsule prominent sm'); ub.type = 'button';
+            ub.addEventListener('click', () => openUnlockDrawer({ reason: 'Unlock this session to inspect configured connectors and pin plugins.', onUnlocked: renderSettings }));
+            lockNote.append(el('span', 'Private access is required to inspect connector instances and edit pinned plugins.'), ub);
+            body.prepend(lockNote);
+          } else {
+            emptyBox(body, 'Plugins & connectors unavailable', cRes.reason?.message || 'Error');
           }
         } else if (state.setSec === 'secrets') {
           byId('set-heading').textContent = 'Secrets (Keychain)';
@@ -7877,9 +7980,520 @@ enum EmbeddedUIScript {
         renderSettings();
       }));
 
+      // Official Plugin System & Full-Bleed OpenBot Plugin Workspace
+      function createPluginIconSVG(icon) {
+        const s = svgEl('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+        if (icon === 'graph') {
+          s.append(
+            svgEl('circle', { cx: '6', cy: '12', r: '2.4' }),
+            svgEl('circle', { cx: '18', cy: '6', r: '2.4' }),
+            svgEl('circle', { cx: '18', cy: '18', r: '2.4' }),
+            svgEl('path', { d: 'M8.2 10.9l7.5-3.8M8.2 13.1l7.5 3.8' })
+          );
+        } else {
+          s.append(
+            svgEl('rect', { x: '4', y: '8', width: '16', height: '11', rx: '3' }),
+            svgEl('path', { d: 'M12 4v4M9 13h.01M15 13h.01M9.5 16h5M2 13h2M20 13h2' })
+          );
+        }
+        return s;
+      }
+
+      async function loadPlugins() {
+        try {
+          const list = await api('plugins');
+          if (Array.isArray(list)) {
+            state.plugins = list;
+            state.pluginsLoaded = true;
+            renderRailPlugins();
+          }
+        } catch (_) {}
+      }
+
+      function renderRailPlugins() {
+        const host = byId('rail-plugins');
+        const sep = byId('rail-plugins-sep');
+        if (!host || !sep) return;
+        const pinned = (state.plugins || []).filter(p => p.pinned);
+        sep.hidden = pinned.length === 0;
+        host.replaceChildren(...pinned.map(p => {
+          const btn = el('button', null, 'rail-btn rail-plugin-btn' + (p.id === 'openbot' && state.space === 'plugin-openbot' ? ' active' : ''));
+          btn.type = 'button';
+          btn.dataset.pluginId = p.id;
+          btn.title = p.name;
+          btn.setAttribute('data-tip', p.name);
+          btn.setAttribute('aria-label', p.name + ' plugin');
+          btn.setAttribute('aria-pressed', String(p.id === 'openbot' && state.space === 'plugin-openbot'));
+          btn.append(createPluginIconSVG(p.icon));
+          const dot = el('span', null, 'rail-plugin-status ' + (p.available ? 'ok' : (p.mode === 'locked' ? 'warn' : '')));
+          dot.setAttribute('aria-hidden', 'true');
+          btn.append(dot);
+          if (Number(p.badgeCount) > 0) {
+            const b = el('span', p.badgeCount > 99 ? '99+' : String(p.badgeCount), 'rail-plugin-badge');
+            b.setAttribute('aria-hidden', 'true');
+            btn.append(b);
+          }
+          btn.addEventListener('click', () => openPluginWorkspace(p.id));
+          return btn;
+        }));
+      }
+
+      async function togglePluginPin(id, pinned) {
+        const res = await api('plugins/pin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id, pinned: Boolean(pinned) }),
+        });
+        state.plugins = state.plugins.map(p => p.id === id ? { ...p, pinned: Boolean(res.pinned) } : p);
+        renderRailPlugins();
+        toast(`${id} ${res.pinned ? 'pinned to rail' : 'unpinned'}`);
+        return res;
+      }
+
+      function openPluginWorkspace(pluginId) {
+        if (pluginId === 'graphify') {
+          state.memView = 'graph';
+          state.memGraphSource = 'wiki';
+          switchSpace('memory');
+          return;
+        }
+        switchSpace('plugin-openbot');
+      }
+
+      function obFormatSchedule(rt) {
+        const raw = rt?.schedule || rt?.triggers?.[0]?.scheduleJSON || '';
+        if (!raw) return rt?.triggers?.length ? `${rt.triggers.length} trigger${rt.triggers.length === 1 ? '' : 's'}` : 'Manual';
+        if (typeof raw === 'string') {
+          const trimmed = raw.trim();
+          if (trimmed.startsWith('{')) {
+            try {
+              const obj = JSON.parse(trimmed);
+              if (obj.cron) return `cron ${obj.cron}`;
+              if (obj.interval) return `every ${obj.interval}`;
+              if (obj.at) return `at ${obj.at}`;
+              if (obj.kind) return String(obj.kind);
+            } catch (_) {}
+          }
+          return trimmed.length > 48 ? trimmed.slice(0, 47) + '…' : trimmed;
+        }
+        return String(raw);
+      }
+
+      async function loadOpenBotWorkspace() {
+        const seq = ++state.obRenderSeq;
+        state.obLoading = true;
+        state.obError = null;
+        renderOpenBotWorkspace();
+        try {
+          const cRes = await api('connectors');
+          if (seq !== state.obRenderSeq) return;
+          const allConns = Array.isArray(cRes) ? cRes : (cRes?.connectors || []);
+          state.connectors = allConns;
+          const obList = allConns.filter(c => (c.kind || '').toLowerCase() === 'openbot' || String(c.id || '').toLowerCase().startsWith('openbot'));
+          state.obInstances = obList;
+          if (state.obSelectedInstance !== 'all' && !obList.some(c => c.id === state.obSelectedInstance)) {
+            state.obSelectedInstance = 'all';
+          }
+          const agentsOut = [];
+          const routinesOut = [];
+          await Promise.allSettled(obList.map(async inst => {
+            if (!inst.available) return;
+            const [aR, rR] = await Promise.allSettled([
+              api('connectors/' + encodeURIComponent(inst.id) + '/agents'),
+              api('connectors/' + encodeURIComponent(inst.id) + '/routines'),
+            ]);
+            if (aR.status === 'fulfilled') {
+              (aR.value?.agents || []).forEach(a => agentsOut.push({ ...a, _instanceId: inst.id, _instanceName: inst.displayName || inst.id, _mode: inst.mode }));
+            }
+            if (rR.status === 'fulfilled') {
+              (rR.value?.routines || []).forEach(r => routinesOut.push({ ...r, _instanceId: inst.id, _instanceName: inst.displayName || inst.id, _mode: inst.mode }));
+            }
+          }));
+          if (seq !== state.obRenderSeq) return;
+          state.obAgents = agentsOut;
+          state.obRoutines = routinesOut;
+          state.obLoading = false;
+          renderOpenBotWorkspace();
+        } catch (err) {
+          if (seq !== state.obRenderSeq) return;
+          state.obLoading = false;
+          state.obError = err;
+          renderOpenBotWorkspace();
+        }
+      }
+
+      function obAgentName(agentId, instanceId) {
+        const match = state.obAgents.find(a => a.id === agentId && (!instanceId || a._instanceId === instanceId));
+        return match?.name || agentId || 'Unassigned';
+      }
+
+      function obFilteredRoutines() {
+        const q = (state.obSearch || '').trim().toLowerCase();
+        return state.obRoutines.filter(r => {
+          if (state.obSelectedInstance !== 'all' && r._instanceId !== state.obSelectedInstance) return false;
+          if (state.obActiveOnly && !r.active) return false;
+          if (!q) return true;
+          const ag = obAgentName(r.agentID, r._instanceId);
+          return [r.name, r.id, r.instruction, ag, r.agentID, r._instanceName, obFormatSchedule(r), r.timezone]
+            .some(v => String(v || '').toLowerCase().includes(q));
+        });
+      }
+
+      function obFilteredAgents() {
+        const q = (state.obSearch || '').trim().toLowerCase();
+        return state.obAgents.filter(a => {
+          if (state.obSelectedInstance !== 'all' && a._instanceId !== state.obSelectedInstance) return false;
+          if (state.obActiveOnly) {
+            const hasActive = state.obRoutines.some(r => r._instanceId === a._instanceId && r.agentID === a.id && r.active);
+            if (!hasActive && String(a.status || '').toLowerCase() !== 'active') return false;
+          }
+          if (!q) return true;
+          return [a.name, a.id, a.model, a.provider, a.workspace, a.title, a.description, a._instanceName]
+            .some(v => String(v || '').toLowerCase().includes(q));
+        });
+      }
+
+      function renderOpenBotInstances() {
+        const host = byId('ob-instances');
+        if (!host) return;
+        const rows = [];
+        const allBtn = el('button', null, 'ob-inst-btn' + (state.obSelectedInstance === 'all' ? ' active' : ''));
+        allBtn.type = 'button';
+        const allTop = el('div', null, 'ob-inst-top');
+        allTop.append(el('span', 'All Instances'), el('span', String(state.obInstances.length), 'dim num'));
+        allBtn.append(allTop, el('span', `${state.obRoutines.length} routines · ${state.obAgents.length} agents`, 'dim mono'));
+        allBtn.addEventListener('click', () => { state.obSelectedInstance = 'all'; state.obSelectedId = null; if (isMobile() && sheetState?.kind === 'ob-inst') closeSheet(); renderOpenBotWorkspace(); });
+        rows.push(allBtn);
+
+        state.obInstances.forEach(inst => {
+          const btn = el('button', null, 'ob-inst-btn' + (state.obSelectedInstance === inst.id ? ' active' : ''));
+          btn.type = 'button';
+          const top = el('div', null, 'ob-inst-top');
+          const nameGrp = el('span'); nameGrp.style.display = 'inline-flex'; nameGrp.style.alignItems = 'center'; nameGrp.style.gap = '6px'; nameGrp.style.minWidth = '0';
+          nameGrp.append(el('span', null, 'ob-dot ' + (inst.available ? 'ok' : 'warn')), el('span', inst.displayName || inst.id));
+          top.append(nameGrp);
+          const meta = el('div'); meta.style.display = 'flex'; meta.style.alignItems = 'center'; meta.style.gap = '6px'; meta.style.flexWrap = 'wrap';
+          meta.append(el('span', inst.mode || 'unavailable', 'ob-mode-pill'));
+          const rCnt = state.obRoutines.filter(r => r._instanceId === inst.id).length;
+          if (inst.available) meta.append(el('span', `${rCnt} rt`, 'dim num'));
+          btn.append(top, meta);
+          btn.addEventListener('click', () => { state.obSelectedInstance = inst.id; state.obSelectedId = null; if (isMobile() && sheetState?.kind === 'ob-inst') closeSheet(); renderOpenBotWorkspace(); });
+          rows.push(btn);
+        });
+        host.replaceChildren(...rows);
+      }
+
+      function renderOpenBotReader() {
+        const host = byId('ob-reader');
+        if (!host) return;
+        if (state.obError) {
+          if (state.obError.status === 403) {
+            const box = el('div', null, 'empty-state');
+            const ub = el('button', 'Unlock Session', 'btn capsule prominent sm'); ub.type = 'button';
+            ub.addEventListener('click', () => openUnlockDrawer({ reason: 'Unlock this session to view OpenBot agents and routines.', onUnlocked: loadOpenBotWorkspace }));
+            box.append(el('h3', 'OpenBot locked'), el('p', 'Private access is required to read OpenBot connector data.'), ub);
+            host.replaceChildren(box);
+          } else {
+            emptyBox(host, 'Unavailable', state.obError.message || 'Could not load OpenBot data.');
+          }
+          return;
+        }
+        if (state.obView === 'overview') {
+          const insts = state.obSelectedInstance === 'all' ? state.obInstances : state.obInstances.filter(i => i.id === state.obSelectedInstance);
+          const wrap = el('div', null, 'ob-reader-inner');
+          wrap.append(el('h3', 'Read-Only Workspace', 'ob-reader-title'));
+          wrap.append(el('p', 'Arisoo inspects OpenBot strictly read-only (loopback automation API or WAL-aware SQLite fallback). Webhook secret ciphertexts and tokens are never read or exposed.', 'muted'));
+          insts.forEach(inst => {
+            const kv = el('div', null, 'ob-meta-grid');
+            [['Instance', inst.displayName || inst.id], ['Mode', inst.mode || '-'], ['Status', inst.available ? 'Available' : 'Unavailable'], ['Policy', inst.readOnly !== false ? 'Read-only' : 'Allowlisted']].forEach(([k, v]) => {
+              const cell = el('div', null, 'ob-meta-cell');
+              cell.append(el('span', k, 'ob-meta-k'), el('span', v, 'ob-meta-v'));
+              kv.append(cell);
+            });
+            wrap.append(kv);
+          });
+          host.replaceChildren(wrap);
+          return;
+        }
+        if (state.obView === 'agents') {
+          const list = obFilteredAgents();
+          const ag = list.find(a => `${a._instanceId}:${a.id}` === state.obSelectedId) || list[0];
+          if (!ag) { emptyBox(host, 'No agent selected', 'Pick an agent from the list to inspect model, workspace, and routines.'); return; }
+          state.obSelectedId = `${ag._instanceId}:${ag.id}`;
+          const wrap = el('div', null, 'ob-reader-inner');
+          const head = el('div', null, 'ob-reader-head');
+          const tCol = el('div'); tCol.append(el('h3', ag.name || ag.id, 'ob-reader-title'), el('div', ag.id, 'dim mono'));
+          const copyId = el('button', 'Copy ID', 'btn capsule sm'); copyId.type = 'button';
+          copyId.addEventListener('click', () => copyText(ag.id, 'Copied agent ID'));
+          head.append(tCol, copyId);
+          wrap.append(head);
+
+          const assigned = state.obRoutines.filter(r => r._instanceId === ag._instanceId && r.agentID === ag.id);
+          const kv = el('div', null, 'ob-meta-grid');
+          [
+            ['Model', ag.model || '-'],
+            ['Provider', ag.provider || '-'],
+            ['Workspace', ag.workspace || '-'],
+            ['MCP Servers', ag.mcpCount != null ? String(ag.mcpCount) : '-'],
+            ['Instance', ag._instanceName],
+            ['Routines', String(assigned.length)],
+            ['Updated', ag.updatedAt ? relTime(ag.updatedAt) : '-'],
+            ['Source', ag.source || ag._mode || '-'],
+          ].forEach(([k, v]) => {
+            const cell = el('div', null, 'ob-meta-cell');
+            cell.append(el('span', k, 'ob-meta-k'), el('span', v, 'ob-meta-v'));
+            kv.append(cell);
+          });
+          wrap.append(kv);
+          if (ag.title || ag.description) {
+            wrap.append(el('div', 'Description', 'ob-section-lbl'));
+            wrap.append(el('div', ag.description || ag.title, 'ob-prompt'));
+          }
+          wrap.append(el('div', `Assigned Routines (${assigned.length})`, 'ob-section-lbl'));
+          if (!assigned.length) {
+            wrap.append(el('div', 'No routines assigned to this agent.', 'dim'));
+          } else {
+            assigned.forEach(rt => {
+              const row = el('button', null, 'ob-row');
+              row.type = 'button';
+              const rh = el('div', null, 'ob-row-head');
+              rh.append(el('span', rt.name || rt.id, 'ob-row-title'), stInline(rt.active ? 'active' : 'paused', rt.active ? 'ok' : ''));
+              row.append(rh, el('div', obFormatSchedule(rt), 'ob-row-meta'));
+              row.addEventListener('click', () => {
+                state.obView = 'routines';
+                state.obSelectedId = `${rt._instanceId}:${rt.id}`;
+                renderOpenBotWorkspace();
+              });
+              wrap.append(row);
+            });
+          }
+          host.replaceChildren(wrap);
+          return;
+        }
+        // Routines reader
+        const list = obFilteredRoutines();
+        const rt = list.find(r => `${r._instanceId}:${r.id}` === state.obSelectedId) || list[0];
+        if (!rt) { emptyBox(host, 'No routine selected', 'Select a routine to read its full prompt, schedule, and trigger metadata.'); return; }
+        state.obSelectedId = `${rt._instanceId}:${rt.id}`;
+        const wrap = el('div', null, 'ob-reader-inner');
+        const head = el('div', null, 'ob-reader-head');
+        const tCol = el('div');
+        tCol.append(el('h3', rt.name || rt.id, 'ob-reader-title'), el('div', rt.id, 'dim mono'));
+        const copyBtn = el('button', 'Copy Prompt', 'btn capsule prominent sm'); copyBtn.type = 'button';
+        copyBtn.addEventListener('click', () => copyText(rt.instruction || '', 'Copied prompt'));
+        head.append(tCol, copyBtn);
+        wrap.append(head);
+
+        const kv = el('div', null, 'ob-meta-grid');
+        [
+          ['Agent', obAgentName(rt.agentID, rt._instanceId)],
+          ['Instance', rt._instanceName],
+          ['Schedule', obFormatSchedule(rt)],
+          ['Timezone', rt.timezone || 'UTC'],
+          ['Triggers', String(rt.triggerCount ?? rt.triggers?.length ?? 0)],
+          ['Status', rt.active ? 'Active' : 'Paused'],
+          ['Last Run', rt.lastRunAt ? relTime(rt.lastRunAt) : '-'],
+          ['Read-Only', 'Yes'],
+        ].forEach(([k, v]) => {
+          const cell = el('div', null, 'ob-meta-cell');
+          cell.append(el('span', k, 'ob-meta-k'), el('span', v, 'ob-meta-v'));
+          kv.append(cell);
+        });
+        wrap.append(kv);
+
+        wrap.append(el('div', 'Prompt / Instruction', 'ob-section-lbl'));
+        wrap.append(el('pre', rt.instruction || '(No prompt instruction recorded)', 'ob-prompt'));
+
+        if (rt.triggers?.length) {
+          wrap.append(el('div', `Triggers (${rt.triggers.length})`, 'ob-section-lbl'));
+          rt.triggers.forEach(tr => {
+            const c = el('div', null, 'conn-item');
+            c.append(
+              el('div', tr.triggerID || 'trigger', 'conn-item-head'),
+              el('div', `${tr.scheduleJSON || '-'}${tr.nextRunAt ? ' · next ' + relTime(tr.nextRunAt) : ''}`, 'conn-item-meta')
+            );
+            wrap.append(c);
+          });
+        }
+        if (rt.webhooks?.length) {
+          wrap.append(el('div', `Webhooks (Redacted · ${rt.webhooks.length})`, 'ob-section-lbl'));
+          rt.webhooks.forEach(wh => {
+            const c = el('div', null, 'conn-item');
+            c.append(
+              el('div', wh.eventType || wh.routeID || 'webhook', 'conn-item-head'),
+              el('div', wh.url || wh.routeID || '-', 'conn-item-meta')
+            );
+            wrap.append(c);
+          });
+        }
+        host.replaceChildren(wrap);
+      }
+
+      function renderOpenBotWorkspace() {
+        byId('ob-view-tabs')?.querySelectorAll('button[data-obview]').forEach(b => {
+          b.classList.toggle('active', b.dataset.obview === state.obView);
+        });
+        const aoBtn = byId('ob-active-only');
+        if (aoBtn) aoBtn.setAttribute('aria-checked', String(state.obActiveOnly));
+        const headEl = byId('ob-heading');
+        if (headEl) headEl.textContent = state.obView === 'agents' ? 'Agents' : (state.obView === 'overview' ? 'Overview' : 'Routines');
+        renderOpenBotInstances();
+
+        const listEl = byId('ob-list');
+        const countEl = byId('ob-count');
+        if (!listEl) return;
+        if (state.obLoading) {
+          emptyBox(listEl, 'Loading OpenBot…', 'Reading instances, agents, and routines.');
+          if (countEl) countEl.textContent = '';
+          return;
+        }
+        if (state.obError) {
+          if (state.obError.status === 403) {
+            const box = el('div', null, 'empty-state');
+            const ub = el('button', 'Unlock Session', 'btn capsule prominent sm'); ub.type = 'button';
+            ub.addEventListener('click', () => openUnlockDrawer({ reason: 'Unlock this session to view OpenBot workspace.', onUnlocked: loadOpenBotWorkspace }));
+            box.append(el('h3', 'OpenBot locked'), el('p', 'Private access is required to inspect OpenBot instances.'), ub);
+            listEl.replaceChildren(box);
+          } else {
+            emptyBox(listEl, 'OpenBot unavailable', state.obError.message || 'Error');
+          }
+          renderOpenBotReader();
+          return;
+        }
+        if (!state.obInstances.length) {
+          emptyBox(listEl, 'No OpenBot instances configured', 'Add [connectors.openbot] in arisoo.toml to connect an OpenBot instance.');
+          if (countEl) countEl.textContent = '0';
+          renderOpenBotReader();
+          return;
+        }
+
+        if (state.obView === 'overview') {
+          const insts = state.obSelectedInstance === 'all' ? state.obInstances : state.obInstances.filter(i => i.id === state.obSelectedInstance);
+          const instIDs = new Set(insts.map(i => i.id));
+          const rts = state.obRoutines.filter(r => instIDs.has(r._instanceId));
+          const ags = state.obAgents.filter(a => instIDs.has(a._instanceId));
+          const activeRts = rts.filter(r => r.active).length;
+          const trigCnt = rts.reduce((s, r) => s + (r.triggerCount ?? r.triggers?.length ?? 0), 0);
+          if (countEl) countEl.textContent = `${insts.length} instance${insts.length === 1 ? '' : 's'}`;
+          const stats = el('div', null, 'ob-overview-stats');
+          [
+            ['Instances', insts.length],
+            ['Agents', ags.length],
+            ['Routines', rts.length],
+            ['Active', activeRts],
+            ['Triggers', trigCnt],
+          ].forEach(([l, v]) => {
+            const c = el('div', null, 'ob-stat-card');
+            c.append(el('span', fmtNum(v), 'ob-stat-v'), el('span', l, 'ob-stat-l'));
+            stats.append(c);
+          });
+          const cards = insts.map(inst => {
+            const c = el('div', null, 'conn-card');
+            const h = el('div', null, 'conn-head');
+            h.append(el('span', inst.displayName || inst.id, 'kv-card-title'), stInline(inst.available ? 'available' : 'unavailable', inst.available ? 'ok' : 'warn'));
+            c.append(h, el('div', `mode: ${inst.mode || '-'} · ${inst.detail || ''}`, 'muted'));
+            return c;
+          });
+          listEl.replaceChildren(stats, ...cards);
+          renderOpenBotReader();
+          return;
+        }
+
+        if (state.obView === 'agents') {
+          const items = obFilteredAgents();
+          if (countEl) countEl.textContent = `${fmtNum(items.length)} agent${items.length === 1 ? '' : 's'}`;
+          if (!items.length) {
+            emptyBox(listEl, 'No matching agents', 'Adjust search or instance filters.');
+            renderOpenBotReader();
+            return;
+          }
+          if (!state.obSelectedId || !items.some(a => `${a._instanceId}:${a.id}` === state.obSelectedId)) {
+            state.obSelectedId = `${items[0]._instanceId}:${items[0].id}`;
+          }
+          listEl.replaceChildren(...items.map(a => {
+            const key = `${a._instanceId}:${a.id}`;
+            const row = el('button', null, 'ob-row' + (state.obSelectedId === key ? ' sel' : ''));
+            row.type = 'button';
+            const head = el('div', null, 'ob-row-head');
+            head.append(el('span', a.name || a.id, 'ob-row-title'), el('span', a.model || a.provider || '', 'dim mono'));
+            const rCnt = state.obRoutines.filter(r => r._instanceId === a._instanceId && r.agentID === a.id).length;
+            const meta = [a._instanceName, `${rCnt} routine${rCnt === 1 ? '' : 's'}`];
+            if (a.workspace) meta.push(a.workspace.split('/').pop());
+            row.append(head, el('div', meta.join(' · '), 'ob-row-meta'));
+            if (a.title || a.description) row.append(el('div', a.title || a.description, 'ob-row-snip'));
+            row.addEventListener('click', () => {
+              state.obSelectedId = key;
+              listEl.querySelectorAll('.ob-row').forEach(r => r.classList.toggle('sel', r === row));
+              renderOpenBotReader();
+              if (isCompact()) openSheet(a.name || a.id, byId('ob-reader'), { borrow: true, restoreFocus: row, kind: 'ob-reader' });
+            });
+            return row;
+          }));
+          renderOpenBotReader();
+          return;
+        }
+
+        // Routines list
+        const items = obFilteredRoutines();
+        if (countEl) countEl.textContent = `${fmtNum(items.length)} routine${items.length === 1 ? '' : 's'}`;
+        if (!items.length) {
+          emptyBox(listEl, 'No matching routines', 'Adjust search, Active Only, or instance filters.');
+          renderOpenBotReader();
+          return;
+        }
+        if (!state.obSelectedId || !items.some(r => `${r._instanceId}:${r.id}` === state.obSelectedId)) {
+          state.obSelectedId = `${items[0]._instanceId}:${items[0].id}`;
+        }
+        listEl.replaceChildren(...items.map(rt => {
+          const key = `${rt._instanceId}:${rt.id}`;
+          const row = el('button', null, 'ob-row' + (state.obSelectedId === key ? ' sel' : ''));
+          row.type = 'button';
+          const head = el('div', null, 'ob-row-head');
+          const left = el('span'); left.style.display = 'inline-flex'; left.style.alignItems = 'center'; left.style.gap = '7px'; left.style.minWidth = '0';
+          left.append(el('span', null, 'ob-dot ' + (rt.active ? 'ok' : '')), el('span', rt.name || rt.id, 'ob-row-title'));
+          head.append(left, el('span', rt.active ? 'active' : 'paused', 'dim mono'));
+          const meta = [obAgentName(rt.agentID, rt._instanceId), obFormatSchedule(rt)];
+          if (state.obSelectedInstance === 'all') meta.push(rt._instanceName);
+          row.append(head, el('div', meta.join(' · '), 'ob-row-meta'));
+          if (rt.instruction) row.append(el('div', rt.instruction, 'ob-row-snip'));
+          row.addEventListener('click', () => {
+            state.obSelectedId = key;
+            listEl.querySelectorAll('.ob-row').forEach(r => r.classList.toggle('sel', r === row));
+            renderOpenBotReader();
+            if (isCompact()) openSheet(rt.name || rt.id, byId('ob-reader'), { borrow: true, restoreFocus: row, kind: 'ob-reader' });
+          });
+          return row;
+        }));
+        renderOpenBotReader();
+      }
+
+      byId('ob-view-tabs')?.querySelectorAll('button[data-obview]').forEach(b => b.addEventListener('click', () => {
+        state.obView = b.dataset.obview;
+        state.obSelectedId = null;
+        renderOpenBotWorkspace();
+      }));
+      byId('ob-search')?.addEventListener('input', e => {
+        state.obSearch = e.target.value;
+        renderOpenBotWorkspace();
+      });
+      byId('ob-active-only')?.addEventListener('click', () => {
+        state.obActiveOnly = !state.obActiveOnly;
+        renderOpenBotWorkspace();
+      });
+      byId('ob-refresh-btn')?.addEventListener('click', loadOpenBotWorkspace);
+      byId('ob-instances-btn')?.addEventListener('click', () => {
+        const pane = byId('ob-sidebar');
+        if (pane) openSheet('OpenBot Instances', pane, { borrow: true, restoreFocus: byId('ob-instances-btn'), kind: 'ob-inst' });
+      });
+      byId('ob-reader-btn')?.addEventListener('click', () => {
+        const pane = byId('ob-reader');
+        if (pane) openSheet('OpenBot Details', pane, { borrow: true, restoreFocus: byId('ob-reader-btn'), kind: 'ob-reader' });
+      });
+
       // Command Palette
       function buildCmd(q) {
         const n = (q || '').toLowerCase().trim();
+        const pluginCmds = (state.plugins || []).map(p => [p.name, p.pinned ? 'Pinned Plugin' : 'Plugin', () => openPluginWorkspace(p.id)]);
         const all = [
           ['Home', 'Space', () => switchSpace('home')],
           ['Assets', 'Space', () => switchSpace('assets')],
@@ -7887,8 +8501,10 @@ enum EmbeddedUIScript {
           ['Pipelines', 'Space', () => switchSpace('pipelines')],
           ['Memory', 'Space', () => switchSpace('memory')],
           ['Settings', 'Space', () => switchSpace('settings')],
+          ['Plugins & Connectors', 'Settings', () => { state.setSec = 'connectors'; switchSpace('settings'); }],
           ['Appearance & App', 'Settings', () => { state.setSec = 'appearance'; switchSpace('settings'); }],
           ['Toggle Light / Dark', 'Action', () => byId('theme-toggle')?.click()],
+          ...pluginCmds,
           ...(state.graph.nodes || []).slice(0, 50).map(x => { const id = typeof x === 'string' ? x : x.id; return [id, 'Asset', () => { state.assetDomain = x.schema || (id.includes('.') ? id.split('.')[0] : 'all'); state.assetSelected = id; state.assetSub = 'graph'; switchSpace('assets'); }]; }),
           ...state.semantic.slice(0, 30).map(m => [m.id, 'Metric', () => { state.assetSub = 'semantic'; state.assetSelected = m.id; switchSpace('assets'); }]),
           ...state.jobs.slice(0, 40).map(j => [j.id, 'Pipeline', () => { state.pipeSelJobId = j.id; switchSpace('pipelines'); }]),
@@ -8048,6 +8664,7 @@ enum EmbeddedUIScript {
         },
         memory() { renderMemory(); },
         settings() { renderSettings(); },
+        'plugin-openbot'() { loadOpenBotWorkspace(); },
       };
 
       // ResizeObserver on graph canvases so SVG is never 0x0 on reveal/resize
@@ -8073,6 +8690,7 @@ enum EmbeddedUIScript {
       if (params.get('wbOut')) state.wbOut = params.get('wbOut');
       if (params.get('setSec')) state.setSec = params.get('setSec');
       const initial = params.get('tab') || 'home';
+      loadPlugins();
       switchSpace(initial);
     })();
     """#

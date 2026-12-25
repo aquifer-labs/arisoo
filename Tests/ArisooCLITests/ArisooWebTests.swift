@@ -156,6 +156,20 @@ struct ArisooWebTests {
     #expect(html.contains("sql-completions"))
     #expect(html.contains("memory/revise"))
     #expect(!html.contains("YQL"))
+    // v0.5.1 UI/layout/click fixes, perf guards, and Official Plugin System
+    #expect(html.contains("rail-plugins"))
+    #expect(html.contains("space-plugin-openbot"))
+    #expect(html.contains("Plugins &amp; Connectors"))
+    #expect(html.contains("mem-graph-footer"))
+    #expect(html.contains("button, a, input, select, textarea, [role=\"button\"], .mem-graph-topbar, .mem-graph-nav, .mg-insights-strip"))
+    #expect(html.contains("Math.min(2.0, window.devicePixelRatio || 1)"))
+    #expect(html.contains("state.memGraphZoom = 1;"))
+    #expect(html.contains("state.memPhysicsPaused = false;"))
+    #expect(html.contains("memFacetsCache"))
+    #expect(html.contains("api('plugins')"))
+    #expect(html.contains("api('plugins/pin'"))
+    #expect(!html.contains(".attn-row > div {"))
+    #expect(html.contains(".attn-row > :first-child"))
 
   }
 

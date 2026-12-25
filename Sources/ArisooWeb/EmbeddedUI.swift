@@ -60,6 +60,9 @@ enum EmbeddedUI {
           </button>
         </nav>
 
+        <div class="rail-sep" id="rail-plugins-sep" hidden aria-hidden="true"></div>
+        <div class="rail-plugins" id="rail-plugins" role="group" aria-label="Pinned plugins"></div>
+
         <div class="rail-util">
           <button type="button" class="rail-btn" id="cmd-open" title="Quick jump (Cmd+K)" data-tip="Search Cmd+K">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
@@ -383,15 +386,19 @@ enum EmbeddedUI {
                 <canvas id="mem-graph-canvas" tabindex="0" aria-label="Interactive knowledge and memory graph" role="img"></canvas>
               </div>
               <div id="mem-canvas-tip" class="mem-canvas-tip" hidden></div>
-              <div id="mg-insights-strip" class="mg-insights-strip" hidden></div>
-              <div class="mem-graph-legend" id="mem-graph-legend" aria-label="Graph legend"></div>
-              <span id="mem-graph-note" class="graph-note"></span>
-              <div class="graph-hud glass">
-                <button type="button" class="cap-btn" id="mg-physics-toggle" style="padding:0 10px;" aria-label="Pause physics">Pause</button>
-                <button type="button" class="cap-btn" id="mg-out" style="padding:0 10px;" aria-label="Zoom out">-</button>
-                <span id="mg-pct" class="num muted" style="min-width:40px;text-align:center;font-size:12.5px;">100%</span>
-                <button type="button" class="cap-btn" id="mg-in" style="padding:0 10px;" aria-label="Zoom in">+</button>
-                <button type="button" class="cap-btn" id="mg-fit" style="padding:0 10px;">Fit</button>
+              <div class="mem-graph-footer">
+                <div class="mem-graph-footer-left">
+                  <div id="mg-insights-strip" class="mg-insights-strip" hidden></div>
+                  <div class="mem-graph-legend" id="mem-graph-legend" aria-label="Graph legend"></div>
+                  <span id="mem-graph-note" class="graph-note"></span>
+                </div>
+                <div class="graph-hud glass">
+                  <button type="button" class="cap-btn" id="mg-physics-toggle" style="padding:0 10px;" aria-label="Pause physics">Pause</button>
+                  <button type="button" class="cap-btn" id="mg-out" style="padding:0 10px;" aria-label="Zoom out">-</button>
+                  <span id="mg-pct" class="num muted" style="min-width:40px;text-align:center;font-size:12.5px;">100%</span>
+                  <button type="button" class="cap-btn" id="mg-in" style="padding:0 10px;" aria-label="Zoom in">+</button>
+                  <button type="button" class="cap-btn" id="mg-fit" style="padding:0 10px;">Fit</button>
+                </div>
               </div>
             </div>
             <div id="wiki-view-wrap" class="mem-scroll-pane wiki-view-wrap" hidden>
@@ -415,7 +422,7 @@ enum EmbeddedUI {
               <button type="button" class="side-item active" data-sec="tenants">Tenants &amp; Sources</button>
               <button type="button" class="side-item" data-sec="access">Access &amp; MCP</button>
               <button type="button" class="side-item" data-sec="private-session">Private Session</button>
-              <button type="button" class="side-item" data-sec="connectors">Connectors</button>
+              <button type="button" class="side-item" data-sec="connectors">Plugins &amp; Connectors</button>
               <button type="button" class="side-item" data-sec="secrets">Secrets (Keychain)</button>
               <button type="button" class="side-item" data-sec="vars">Variables</button>
               <button type="button" class="side-item" data-sec="xcom">XCom Browser</button>
@@ -434,6 +441,52 @@ enum EmbeddedUI {
             </div>
             <div class="table-scroll hug" id="set-body"></div>
           </div>
+        </section>
+        <!-- 7. OPENBOT PLUGIN WORKSPACE (Full-Bleed 3-Pane Read-Only Workspace) -->
+        <section id="space-plugin-openbot" class="space ob-workspace" role="tabpanel" aria-label="OpenBot Plugin Workspace" hidden>
+          <aside class="side-sheet ob-sidebar" id="ob-sidebar" aria-label="OpenBot instances and views">
+            <div class="ob-brand-row">
+              <div class="ob-brand-title">
+                <span class="ob-bot-badge" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01M9.5 16h5M2 13h2M20 13h2"/></svg>
+                </span>
+                <h2 class="side-title" style="margin:0;">OpenBot</h2>
+              </div>
+              <span class="ob-ro-pill">Read-Only</span>
+            </div>
+            <div class="mem-facet-lbl">Instances</div>
+            <div class="side-list ob-instance-list" id="ob-instances"></div>
+            <div class="mem-facet-lbl">Workspace</div>
+            <div class="capsule-group seg ob-view-tabs" id="ob-view-tabs" role="group" aria-label="OpenBot view">
+              <button type="button" class="cap-btn active" data-obview="routines">Routines</button>
+              <button type="button" class="cap-btn" data-obview="agents">Agents</button>
+              <button type="button" class="cap-btn" data-obview="overview">Overview</button>
+            </div>
+            <div class="mem-search-wrap">
+              <input type="search" id="ob-search" class="side-search" placeholder="Search routines or agents..." aria-label="Search OpenBot">
+            </div>
+            <button type="button" class="ob-toggle-row" id="ob-active-only" role="switch" aria-checked="false">
+              <span>Active Only</span>
+              <span class="ui-switch" aria-hidden="true"><span class="ui-switch-thumb"></span></span>
+            </button>
+          </aside>
+
+          <div class="ob-center">
+            <div class="capsule-bar ob-topbar">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+                <button type="button" class="btn capsule sm mobile-toggle" id="ob-instances-btn" aria-controls="sheet-panel">Instances</button>
+                <span id="ob-heading" class="ob-heading">Routines</span>
+                <span id="ob-count" class="muted num" style="font-size:var(--text-sub);"></span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button type="button" class="btn capsule sm mobile-toggle" id="ob-reader-btn" aria-controls="sheet-panel">Details</button>
+                <button type="button" class="btn capsule sm" id="ob-refresh-btn">Refresh</button>
+              </div>
+            </div>
+            <div id="ob-list" class="ob-list"></div>
+          </div>
+
+          <aside id="ob-reader" class="inspector-sheet ob-reader" aria-label="OpenBot detail reader"></aside>
         </section>
       </main>
 

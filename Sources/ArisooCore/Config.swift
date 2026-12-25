@@ -2,7 +2,7 @@ import Foundation
 
 /// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
 public enum ArisooVersion {
-  public static let current = "0.5.0"
+  public static let current = "0.5.1"
 }
 
 /// Declarative rolling retention policy applied before DuckLake maintenance compaction.

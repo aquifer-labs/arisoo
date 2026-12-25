@@ -760,6 +760,7 @@ public protocol MemoryStoreProvider: Sendable {
   func retract(id: UUID, collection: String?, allowedCollections: [String]?) async throws -> MemoryEntry
   func graph(_ req: MemoryGraphRequest) async throws -> MemoryGraph
   func telemetry(collections: [String]?) async throws -> MemoryStoreTelemetry
+  func invalidateCaches() async
   func streamCollectionCounts(collections: [String]?) async throws -> [String: Int]
   func workItems(_ filter: WorkItemQuery) async throws -> WorkItemListResponse
   func workItemDetail(
@@ -784,6 +785,7 @@ public protocol MemoryStoreProvider: Sendable {
 public extension MemoryStoreProvider {
   var configuredCollections: [String] { [] }
   var supportsLinkAndRetract: Bool { true }
+  func invalidateCaches() async {}
   func retract(
     id: UUID, collection: String?, allowedCollections: [String]?
   ) async throws -> MemoryEntry {

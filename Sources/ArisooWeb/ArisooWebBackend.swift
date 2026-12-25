@@ -121,6 +121,107 @@ public protocol ArisooWebBackend: Sendable {
   func connectorAgents(id: String) async throws -> JSONValue
   func connectorRoutines(id: String, agentID: String?) async throws -> JSONValue
   func graphifySummary() async throws -> JSONValue
+
+  // v0.5.1 Official Arisoo Plugin System
+  func listPlugins(unlocked: Bool) async -> JSONValue
+  func setPluginPinned(id: String, pinned: Bool) async throws -> JSONValue
+}
+
+/// Shared constants and helpers for the official Arisoo plugin registry.
+public enum ArisooPluginRegistry {
+  public static let pinnedVariableKey = "__arisoo_pinned_plugins"
+  public static let knownPluginIDs: [String] = ["openbot", "graphify"]
+  public static let defaultPinnedIDs: Set<String> = ["openbot"]
+
+  public static func parsePinnedIDs(from raw: String?) -> Set<String> {
+    guard let raw, let data = raw.data(using: .utf8),
+      let list = try? JSONDecoder().decode([String].self, from: data)
+    else {
+      return defaultPinnedIDs
+    }
+    let valid = Set(knownPluginIDs)
+    return Set(list.map { $0.lowercased() }.filter { valid.contains($0) })
+  }
+
+  public static func encodePinnedIDs(_ ids: Set<String>) -> String {
+    let valid = Set(knownPluginIDs)
+    let sorted = ids.filter { valid.contains($0) }.sorted()
+    guard let data = try? JSONEncoder().encode(sorted),
+      let str = String(data: data, encoding: .utf8)
+    else { return #"["openbot"]"# }
+    return str
+  }
+
+  public static func buildCatalog(
+    pinnedIDs: Set<String>,
+    connectorsPayload: JSONValue,
+    graphifyPayload: JSONValue,
+    unlocked: Bool
+  ) -> JSONValue {
+    let rawConnectors = connectorsPayload.objectValue?["connectors"]?.arrayValue ?? []
+    let openbotInstances = rawConnectors.compactMap { item -> [String: JSONValue]? in
+      guard let obj = item.objectValue else { return nil }
+      let kind = (obj["kind"]?.stringValue ?? "").lowercased()
+      let id = (obj["id"]?.stringValue ?? "").lowercased()
+      guard kind == "openbot" || id.hasPrefix("openbot") else { return nil }
+      return obj
+    }
+    let obAvailableCount = openbotInstances.filter { $0["available"]?.boolValue == true }.count
+    let obMode: String = {
+      if !unlocked { return "locked" }
+      if openbotInstances.isEmpty { return "unconfigured" }
+      let modes = openbotInstances.compactMap { $0["mode"]?.stringValue }
+      if modes.contains("http_api") { return "http_api" }
+      if modes.contains("mcp_http") { return "mcp_http" }
+      if modes.contains("sqlite_readonly") { return "sqlite_readonly" }
+      return modes.first ?? "unavailable"
+    }()
+    let obAllReadOnly = openbotInstances.isEmpty || openbotInstances.allSatisfy {
+      $0["readOnly"]?.boolValue != false
+    }
+
+    let gObj = graphifyPayload.objectValue ?? [:]
+    let gAvailable = unlocked && (gObj["available"]?.boolValue == true)
+    let gNodes = gObj["nodeCount"]?.intValue ?? gObj["node_count"]?.intValue ?? 0
+
+    let openbot: JSONValue = .object([
+      "id": .string("openbot"),
+      "name": .string("OpenBot"),
+      "description": .string("Official read-only workspace for OpenBot agents, routines, schedules, and prompts."),
+      "category": .string("agents"),
+      "icon": .string("bot"),
+      "pinned": .bool(pinnedIDs.contains("openbot")),
+      "defaultPinned": .bool(true),
+      "available": .bool(unlocked && obAvailableCount > 0),
+      "readOnly": .bool(obAllReadOnly),
+      "mode": .string(obMode),
+      "badgeCount": .integer(Int64(unlocked ? openbotInstances.count : 0)),
+      "capabilities": .array([
+        .string("agents"), .string("routines"), .string("prompts"), .string("schedules"),
+      ]),
+      "instanceCount": .integer(Int64(unlocked ? openbotInstances.count : 0)),
+    ])
+
+    let graphify: JSONValue = .object([
+      "id": .string("graphify"),
+      "name": .string("Graphify"),
+      "description": .string("Read-only knowledge graph bridge powering WikiVault communities, hubs, and cross-cluster links."),
+      "category": .string("knowledge"),
+      "icon": .string("graph"),
+      "pinned": .bool(pinnedIDs.contains("graphify")),
+      "defaultPinned": .bool(false),
+      "available": .bool(gAvailable),
+      "readOnly": .bool(true),
+      "mode": .string(unlocked ? (gAvailable ? "read_only" : "unavailable") : "locked"),
+      "badgeCount": .integer(Int64(gAvailable ? gNodes : 0)),
+      "capabilities": .array([
+        .string("graph"), .string("communities"), .string("hubs"),
+      ]),
+      "instanceCount": .integer(Int64(gAvailable ? 1 : 0)),
+    ])
+
+    return .array([openbot, graphify])
+  }
 }
 
 public extension ArisooWebBackend {
@@ -447,5 +548,48 @@ public extension ArisooWebBackend {
 
   func graphifySummary() async throws -> JSONValue {
     .object(["available": .bool(false), "node_count": .integer(0), "edge_count": .integer(0), "communities": .array([])])
+  }
+
+  func listPlugins(unlocked: Bool) async -> JSONValue {
+    let vars = (try? await listVariables()) ?? []
+    let rawPinned = vars.first(where: { $0.key == ArisooPluginRegistry.pinnedVariableKey })?.value
+    let pinnedIDs = ArisooPluginRegistry.parsePinnedIDs(from: rawPinned)
+    let connectors = unlocked ? await listConnectors() : .object(["connectors": .array([])])
+    let graphify = unlocked
+      ? ((try? await graphifySummary()) ?? .object(["available": .bool(false)]))
+      : .object(["available": .bool(false)])
+    return ArisooPluginRegistry.buildCatalog(
+      pinnedIDs: pinnedIDs,
+      connectorsPayload: connectors,
+      graphifyPayload: graphify,
+      unlocked: unlocked
+    )
+  }
+
+  func setPluginPinned(id: String, pinned: Bool) async throws -> JSONValue {
+    let normalized = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard ArisooPluginRegistry.knownPluginIDs.contains(normalized) else {
+      throw ArisooError.invalidData("Unknown plugin id '\(id)'.")
+    }
+    let vars = (try? await listVariables()) ?? []
+    let rawPinned = vars.first(where: { $0.key == ArisooPluginRegistry.pinnedVariableKey })?.value
+    var pinnedIDs = ArisooPluginRegistry.parsePinnedIDs(from: rawPinned)
+    if pinned {
+      pinnedIDs.insert(normalized)
+    } else {
+      pinnedIDs.remove(normalized)
+    }
+    let encoded = ArisooPluginRegistry.encodePinnedIDs(pinnedIDs)
+    try await setVariable(
+      key: ArisooPluginRegistry.pinnedVariableKey,
+      value: encoded,
+      description: "Pinned Arisoo UI rail plugins"
+    )
+    return .object([
+      "ok": .bool(true),
+      "id": .string(normalized),
+      "pinned": .bool(pinned),
+      "pinnedIds": .array(pinnedIDs.sorted().map(JSONValue.string)),
+    ])
   }
 }

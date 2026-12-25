@@ -84,6 +84,9 @@ public struct ConnectorAgent: Sendable, Codable, Equatable {
   public var provider: String?
   public var title: String?
   public var description: String?
+  public var workspace: String?
+  public var mcpCount: Int?
+  public var status: String?
   public var threadID: String?
   public var updatedAt: String?
   public var source: ConnectorTransportMode
@@ -95,6 +98,9 @@ public struct ConnectorAgent: Sendable, Codable, Equatable {
     provider: String? = nil,
     title: String? = nil,
     description: String? = nil,
+    workspace: String? = nil,
+    mcpCount: Int? = nil,
+    status: String? = nil,
     threadID: String? = nil,
     updatedAt: String? = nil,
     source: ConnectorTransportMode = .httpAPI
@@ -105,6 +111,9 @@ public struct ConnectorAgent: Sendable, Codable, Equatable {
     self.provider = provider
     self.title = title
     self.description = description
+    self.workspace = workspace
+    self.mcpCount = mcpCount
+    self.status = status
     self.threadID = threadID
     self.updatedAt = updatedAt
     self.source = source
@@ -144,6 +153,10 @@ public struct ConnectorRoutine: Sendable, Codable, Equatable {
   public var name: String
   public var instruction: String
   public var active: Bool
+  public var enabled: Bool?
+  public var schedule: String?
+  public var triggerCount: Int?
+  public var lastRunAt: String?
   public var timezone: String?
   public var limitPolicy: String?
   public var missedPolicy: String?
@@ -159,6 +172,10 @@ public struct ConnectorRoutine: Sendable, Codable, Equatable {
     name: String,
     instruction: String,
     active: Bool,
+    enabled: Bool? = nil,
+    schedule: String? = nil,
+    triggerCount: Int? = nil,
+    lastRunAt: String? = nil,
     timezone: String? = nil,
     limitPolicy: String? = nil,
     missedPolicy: String? = nil,
@@ -173,6 +190,10 @@ public struct ConnectorRoutine: Sendable, Codable, Equatable {
     self.name = name
     self.instruction = instruction
     self.active = active
+    self.enabled = enabled ?? active
+    self.schedule = schedule ?? triggers.first?.scheduleJSON
+    self.triggerCount = triggerCount ?? triggers.count
+    self.lastRunAt = lastRunAt
     self.timezone = timezone
     self.limitPolicy = limitPolicy
     self.missedPolicy = missedPolicy

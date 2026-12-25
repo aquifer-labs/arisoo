@@ -124,7 +124,7 @@ private func webRoundTrip(
 @Suite("Arisoo v0.4.4 Security & Connectors")
 struct ArisooConnectorsV044Tests {
   @Test func versionIs044AndConfigParsesWikiConnectorsGraphify() throws {
-    #expect(ArisooVersion.current == "0.5.0")
+    #expect(ArisooVersion.current == "0.5.1")
 
     let toml = """
       project_name = "v044-test"
@@ -1009,5 +1009,176 @@ struct ArisooConnectorsV044Tests {
     #expect(liveLocked[0].audit == "shared_audit")
     #expect(liveLocked[0].passed == true)
     #expect(liveLocked.allSatisfy { !$0.audit.contains("[alice]") })
+  }
+
+  @Test func pluginsEndpointsPersistPinnedIDsAndRejectInvalidPlugin() async throws {
+    actor VarStore {
+      var map: [String: VariableRecord] = [:]
+      func list() -> [VariableRecord] { Array(map.values) }
+      func set(key: String, value: String, description: String?) {
+        map[key] = VariableRecord(key: key, value: value, description: description)
+      }
+      func delete(key: String) { map.removeValue(forKey: key) }
+    }
+    struct PluginMockBackend: ArisooWebBackend {
+      let projectName = "Plugin Test"
+      let executor: any QueryExecutor = V044NoopExecutor()
+      let vars = VarStore()
+      func health() async -> JSONValue { .object(["status": .string("ok")]) }
+      func listJobs() async -> [JobSpec] { [] }
+      func recentRuns(limit: Int) async throws -> [JobRunRecord] { [] }
+      func triggerJob(id: String) async throws -> JobRunRecord { throw ArisooError.notFound(id) }
+      func listModels() async -> [ModelSpec] { [] }
+      func lineageGraph() async -> JSONValue { .object(["nodes": .array([]), "edges": .array([])]) }
+      func freshness() async throws -> [FreshnessStatus] { [] }
+      func listTenants() async -> [String] { [] }
+      func runReadOnlySQL(_ sql: String, maxRows: Int) async throws -> QueryTable {
+        QueryTable(columns: [], rows: [], truncated: false, elapsedMs: 0)
+      }
+      func listVariables() async throws -> [VariableRecord] { await vars.list() }
+      func setVariable(key: String, value: String, description: String?) async throws {
+        await vars.set(key: key, value: value, description: description)
+      }
+      func deleteVariable(key: String) async throws { await vars.delete(key: key) }
+      func listConnectors() async -> JSONValue {
+        .object([
+          "connectors": .array([
+            .object([
+              "id": .string("openbot"),
+              "kind": .string("openbot"),
+              "available": .bool(true),
+              "readOnly": .bool(true),
+              "mode": .string("sqlite_readonly"),
+            ]),
+            .object([
+              "id": .string("openbot-happyfox"),
+              "kind": .string("openbot"),
+              "available": .bool(true),
+              "readOnly": .bool(true),
+              "mode": .string("sqlite_readonly"),
+            ]),
+          ]),
+        ])
+      }
+      func graphifySummary() async throws -> JSONValue {
+        .object(["available": .bool(true), "node_count": .integer(12), "edge_count": .integer(18)])
+      }
+    }
+
+    let backend = PluginMockBackend()
+
+    // Initial GET /api/plugins: returns array with openbot pinned by default, graphify unpinned
+    let initial = try webRoundTrip("GET /api/plugins HTTP/1.1\r\nHost: localhost\r\n\r\n", backend: backend)
+    #expect(initial.status == 200)
+    let plugins = try #require(try initial.json().arrayValue)
+    #expect(plugins.count == 2)
+    let ob = try #require(plugins.first { $0.objectValue?["id"]?.stringValue == "openbot" }?.objectValue)
+    #expect(ob["pinned"] == .bool(true))
+    #expect(ob["defaultPinned"] == .bool(true))
+    #expect(ob["available"] == .bool(true))
+    #expect(ob["readOnly"] == .bool(true))
+    #expect(ob["instanceCount"] == .integer(2))
+    #expect(ob["mode"] == .string("sqlite_readonly"))
+    let gf = try #require(plugins.first { $0.objectValue?["id"]?.stringValue == "graphify" }?.objectValue)
+    #expect(gf["pinned"] == .bool(false))
+    #expect(gf["badgeCount"] == .integer(12))
+
+    // Locked GET redacts live connector details; locked POST is 403
+    let lockedGet = try webRoundTrip(
+      "GET /api/plugins HTTP/1.1\r\nHost: arisoo.local.example\r\n\r\n",
+      backend: backend,
+      allowedHosts: ["arisoo.local.example"]
+    )
+    #expect(lockedGet.status == 200)
+    let lockedOB = try #require(try lockedGet.json().arrayValue?.first?.objectValue)
+    #expect(lockedOB["mode"] == .string("locked"))
+    #expect(lockedOB["available"] == .bool(false))
+    #expect(lockedOB["instanceCount"] == .integer(0))
+
+    let pinBodyLocked = #"{"id":"graphify","pinned":true}"#
+    let lockedPin = try webRoundTrip(
+      "POST /api/plugins/pin HTTP/1.1\r\nHost: arisoo.local.example\r\nContent-Type: application/json\r\nContent-Length: \(pinBodyLocked.utf8.count)\r\n\r\n\(pinBodyLocked)",
+      backend: backend,
+      allowedHosts: ["arisoo.local.example"]
+    )
+    #expect(lockedPin.status == 403)
+
+    // Invalid plugin ID rejected with 400
+    let badBody = #"{"id":"nonexistent-plugin","pinned":true}"#
+    let badPin = try webRoundTrip(
+      "POST /api/plugins/pin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: \(badBody.utf8.count)\r\n\r\n\(badBody)",
+      backend: backend
+    )
+    #expect(badPin.status == 400)
+
+    // Valid pin persists in SQLite variables table under __arisoo_pinned_plugins
+    let pinRes = try webRoundTrip(
+      "POST /api/plugins/pin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: \(pinBodyLocked.utf8.count)\r\n\r\n\(pinBodyLocked)",
+      backend: backend
+    )
+    #expect(pinRes.status == 200)
+    let storedVars = try await backend.listVariables()
+    let pinnedVar = try #require(storedVars.first { $0.key == "__arisoo_pinned_plugins" })
+    #expect(pinnedVar.value.contains("openbot"))
+    #expect(pinnedVar.value.contains("graphify"))
+
+    // Subsequent GET reflects persisted pin state
+    let after = try webRoundTrip("GET /api/plugins HTTP/1.1\r\nHost: localhost\r\n\r\n", backend: backend)
+    let afterGF = try #require(try after.json().arrayValue?.first { $0.objectValue?["id"]?.stringValue == "graphify" }?.objectValue)
+    #expect(afterGF["pinned"] == .bool(true))
+
+    // Unpin openbot persists too
+    let unpinBody = #"{"id":"openbot","pinned":false}"#
+    let unpinRes = try webRoundTrip(
+      "POST /api/plugins/pin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: \(unpinBody.utf8.count)\r\n\r\n\(unpinBody)",
+      backend: backend
+    )
+    #expect(unpinRes.status == 200)
+    let afterUnpin = try webRoundTrip("GET /api/plugins HTTP/1.1\r\nHost: localhost\r\n\r\n", backend: backend)
+    let afterOB = try #require(try afterUnpin.json().arrayValue?.first { $0.objectValue?["id"]?.stringValue == "openbot" }?.objectValue)
+    #expect(afterOB["pinned"] == .bool(false))
+  }
+
+  @Test func openBotSQLiteConnectorGracefullyHandlesOlderSchemasAndEnrichesFields() async throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("arisoo-openbot-schema-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let dbURL = dir.appendingPathComponent("openbot.db")
+    var db: OpaquePointer?
+    #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+    // Intentionally minimal schema missing sort_order, limit_policy, missed_policy, run_in, last_run_at
+    let sql = """
+      CREATE TABLE projection_agents (agent_id TEXT, model TEXT, agent_json TEXT);
+      CREATE TABLE projection_agent_routines (routine_id TEXT, agent_id TEXT, name TEXT, instruction TEXT, active INTEGER, timezone TEXT);
+      CREATE TABLE projection_routine_triggers (trigger_id TEXT, routine_id TEXT, schedule_json TEXT, next_run_at TEXT);
+      INSERT INTO projection_agents VALUES ('ag1', 'gpt-5', '{"name":"Ops","provider":"openai","workspace":"/work/ops","mcpCount":4,"status":"active"}');
+      INSERT INTO projection_agent_routines VALUES ('rt1', 'ag1', 'Daily Check', 'Summarize status', 1, 'America/New_York');
+      INSERT INTO projection_routine_triggers VALUES ('t1', 'rt1', '{"cron":"0 8 * * *"}', '2026-12-26T08:00:00Z');
+      """
+    #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(db)
+
+    let connector = OpenBotConnector(config: ConnectorConfig(
+      id: "openbot-legacy",
+      kind: "openbot",
+      automationDir: dir.appendingPathComponent("missing").path,
+      mcpPort: 59998,
+      dbPath: dbURL.path,
+      allowSQLiteFallback: true
+    ))
+    let agents = try await connector.listAgents()
+    #expect(agents.count == 1)
+    #expect(agents[0].workspace == "/work/ops")
+    #expect(agents[0].mcpCount == 4)
+    #expect(agents[0].status == "active")
+
+    let routines = try await connector.listRoutines(agentID: nil)
+    #expect(routines.count == 1)
+    #expect(routines[0].enabled == true)
+    #expect(routines[0].triggerCount == 1)
+    #expect(routines[0].schedule == #"{"cron":"0 8 * * *"}"#)
+    #expect(routines[0].timezone == "America/New_York")
   }
 }

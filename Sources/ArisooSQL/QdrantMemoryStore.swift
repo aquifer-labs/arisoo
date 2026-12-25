@@ -1,6 +1,7 @@
 import ArisooCore
 import CryptoKit
 import Foundation
+import os
 
 /// Reads, searches, facets, and builds graphs over memory entries in Qdrant over REST
 /// (strictly read-only against Qdrant). Mutations route through the configured Artesian CLI;
@@ -30,9 +31,35 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let tiers: [String: Int]
   }
 
+  private struct CachedTelemetry: Sendable {
+    let fetchedAt: Date
+    let value: MemoryStoreTelemetry
+  }
+
+  private struct WorkItemsCacheKey: Hashable, Sendable {
+    let collections: [String]
+    let project: String?
+    let provider: String?
+    let status: String?
+    let query: String
+    let cursor: String?
+    let limit: Int
+    let maxScanPages: Int
+  }
+
+  private struct CachedWorkItems: Sendable {
+    let fetchedAt: Date
+    let value: WorkItemListResponse
+  }
+
+  public static let defaultCacheTTL: TimeInterval = 15
+
   private let session: URLSession
   private var cache: [CacheKey: PointRef] = [:]
   private var tierSampleCache: [String: TierSampleCache] = [:]
+  private let cacheTTL: TimeInterval
+  private let telemetryCacheLock = OSAllocatedUnfairLock<[String: CachedTelemetry]>(initialState: [:])
+  private let workItemsCacheLock = OSAllocatedUnfairLock<[WorkItemsCacheKey: CachedWorkItems]>(initialState: [:])
 
   public nonisolated var configuredCollections: [String] { collections }
   public nonisolated var supportsLinkAndRetract: Bool { false }
@@ -46,6 +73,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     allowedOrigins: [String] = [],
     allowLoopbackHTTP: Bool = false,
     timeoutSeconds: TimeInterval = 5,
+    cacheTTL: TimeInterval = QdrantMemoryStore.defaultCacheTTL,
     session: URLSession? = nil
   ) {
     self.baseURL = baseURL
@@ -53,6 +81,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     self.apiKeyEnv = apiKeyEnv
     self.apiKeyFile = apiKeyFile
     self.cliCommand = cliCommand
+    self.cacheTTL = cacheTTL
     self.urlPolicy = WorkItemURLValidator.Policy(
       allowedOrigins: allowedOrigins,
       allowLoopbackHTTP: allowLoopbackHTTP
@@ -308,6 +337,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     cache[CacheKey(collection: collection, id: entry.id)] = PointRef(
       collection: collection, pointID: .string(idSource), entry: entry
     )
+    invalidateTTLCaches()
+    tierSampleCache.removeValue(forKey: collection)
     return entry
   }
 
@@ -382,6 +413,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     cache[CacheKey(collection: ref.collection, id: updated.id)] = PointRef(
       collection: ref.collection, pointID: ref.pointID, entry: updated
     )
+    invalidateTTLCaches()
+    tierSampleCache.removeValue(forKey: ref.collection)
     return updated
   }
 
@@ -423,12 +456,121 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     )
   }
 
+  public nonisolated func invalidateTTLCaches() {
+    telemetryCacheLock.withLock { $0.removeAll() }
+    workItemsCacheLock.withLock { $0.removeAll() }
+  }
+
+  public func invalidateCaches() async {
+    invalidateTTLCaches()
+    tierSampleCache.removeAll()
+  }
+
+  private struct CollectionTelemetrySnapshot: Sendable {
+    let collection: String
+    let count: Int
+    let stateHits: [(String, Int)]
+    let recordKindHits: [(String, Int)]
+    let entityKindHits: [(String, Int)]
+    let scopeHits: [(String, Int)]
+    let sample: TierSampleCache
+  }
+
+  private enum TelemetryTaskResult: Sendable {
+    case count(Int)
+    case facet(String, [(String, Int)])
+    case sample(TierSampleCache)
+  }
+
   public func telemetry(collections requested: [String]?) async throws -> MemoryStoreTelemetry {
-    let apiKey = resolveAPIKey()
     let targetCols = resolvedCollections(requested).sorted()
+    let cacheKey = targetCols.joined(separator: "\u{1F}")
+    let now = Date()
+    if let cached = telemetryCacheLock.withLock({ $0[cacheKey] }),
+      now.timeIntervalSince(cached.fetchedAt) < cacheTTL
+    {
+      return cached.value
+    }
+
+    let apiKey = resolveAPIKey()
     let baseFilter = Self.buildQdrantFilter(
       namespace: nil, tag: nil, recordKind: nil, state: "all", textQuery: nil
     )
+
+    // Parallelize per-collection and per-facet Qdrant HTTP requests via structured TaskGroups.
+    let snapshots: [CollectionTelemetrySnapshot] = try await withThrowingTaskGroup(
+      of: CollectionTelemetrySnapshot.self
+    ) { group in
+      for col in targetCols {
+        let cachedSample = tierSampleCache[col]
+        group.addTask { [self] in
+          var count = 0
+          var stateHits: [(String, Int)] = []
+          var recordKindHits: [(String, Int)] = []
+          var entityKindHits: [(String, Int)] = []
+          var scopeHits: [(String, Int)] = []
+          var sample = cachedSample ?? TierSampleCache(
+            fetchedAt: now, dreamCount: 0, sampleSize: 0, tiers: [:]
+          )
+
+          try await withThrowingTaskGroup(of: TelemetryTaskResult.self) { inner in
+            inner.addTask {
+              .count(try await self.countMemoryPoints(collection: col, filter: baseFilter, apiKey: apiKey))
+            }
+            for key in ["state", "record_kind", "entity_kind", "scope"] {
+              let limit = key == "record_kind" || key == "scope" ? 24 : 16
+              inner.addTask {
+                .facet(
+                  key,
+                  try await self.facet(col, key: key, limit: limit, filter: baseFilter, apiKey: apiKey)
+                )
+              }
+            }
+            let needSample = cachedSample.map { now.timeIntervalSince($0.fetchedAt) >= 30 } ?? true
+            if needSample {
+              inner.addTask {
+                .sample(await self.fetchTierAndDreamSample(collection: col, apiKey: apiKey, now: now))
+              }
+            }
+            for try await res in inner {
+              switch res {
+              case .count(let c):
+                count = c
+              case .facet("state", let hits):
+                stateHits = hits
+              case .facet("record_kind", let hits):
+                recordKindHits = hits
+              case .facet("entity_kind", let hits):
+                entityKindHits = hits
+              case .facet("scope", let hits):
+                scopeHits = hits
+              case .facet:
+                break
+              case .sample(let s):
+                sample = s
+              }
+            }
+          }
+
+          return CollectionTelemetrySnapshot(
+            collection: col,
+            count: count,
+            stateHits: stateHits,
+            recordKindHits: recordKindHits,
+            entityKindHits: entityKindHits,
+            scopeHits: scopeHits,
+            sample: sample
+          )
+        }
+      }
+
+      var out: [CollectionTelemetrySnapshot] = []
+      for try await snap in group {
+        out.append(snap)
+      }
+      return out
+    }
+
     var colCounts: [String: Int] = [:]
     var totalPoints = 0
     var stateMap: [String: Int] = [:]
@@ -439,31 +581,17 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     var sampleSize = 0
     var tiersSampled: [String: Int] = [:]
 
-    // Only call /facet on indexed payload fields (never `tier`).
-    for col in targetCols {
-      let count = try await countMemoryPoints(collection: col, filter: baseFilter, apiKey: apiKey)
-      colCounts[col] = count
-      totalPoints += count
-
-      for (v, n) in try await facet(col, key: "state", limit: 16, filter: baseFilter, apiKey: apiKey) {
-        stateMap[v.lowercased(), default: 0] += n
-      }
-      for (v, n) in try await facet(col, key: "record_kind", limit: 24, filter: baseFilter, apiKey: apiKey) {
-        recordKindMap[v, default: 0] += n
-      }
-      for (v, n) in try await facet(col, key: "entity_kind", limit: 16, filter: baseFilter, apiKey: apiKey) {
-        entityKindMap[v, default: 0] += n
-      }
-      for (v, n) in try await facet(col, key: "scope", limit: 24, filter: baseFilter, apiKey: apiKey) {
-        scopeMap[v, default: 0] += n
-      }
-
-      let sample = await sampleTierAndDream(collection: col, apiKey: apiKey)
-      dreamSampled += sample.dreamCount
-      sampleSize += sample.sampleSize
-      for (tier, n) in sample.tiers {
-        tiersSampled[tier, default: 0] += n
-      }
+    for snap in snapshots {
+      tierSampleCache[snap.collection] = snap.sample
+      colCounts[snap.collection] = snap.count
+      totalPoints += snap.count
+      for (v, n) in snap.stateHits { stateMap[v.lowercased(), default: 0] += n }
+      for (v, n) in snap.recordKindHits { recordKindMap[v, default: 0] += n }
+      for (v, n) in snap.entityKindHits { entityKindMap[v, default: 0] += n }
+      for (v, n) in snap.scopeHits { scopeMap[v, default: 0] += n }
+      dreamSampled += snap.sample.dreamCount
+      sampleSize += snap.sample.sampleSize
+      for (tier, n) in snap.sample.tiers { tiersSampled[tier, default: 0] += n }
     }
 
     func toBuckets(_ map: [String: Int]) -> [MemoryFacetBucket] {
@@ -471,7 +599,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         .sorted { $0.count != $1.count ? $0.count > $1.count : $0.value < $1.value }
     }
 
-    return MemoryStoreTelemetry(
+    let result = MemoryStoreTelemetry(
       collections: targetCols,
       collectionCounts: colCounts,
       totalPoints: totalPoints,
@@ -490,6 +618,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         tiersSampled: tiersSampled
       )
     )
+    telemetryCacheLock.withLock { $0[cacheKey] = CachedTelemetry(fetchedAt: Date(), value: result) }
+    return result
   }
 
   public func streamCollectionCounts(collections requested: [String]?) async throws -> [String: Int] {
@@ -507,7 +637,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
 
   // MARK: - TASK-04 Read-Only Work-Item Queries (ZERO Qdrant writes!)
 
-  private static func buildWorkItemScanFilter(project: String?) -> JSONValue {
+  static func buildWorkItemScanFilter(project: String?) -> JSONValue {
     var must: [JSONValue] = [
       .object([
         "should": .array([
@@ -516,6 +646,21 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
             "match": .object(["any": .array([.string("memory"), .string("okf_concept"), .string("work_item")])]),
           ]),
           .object(["is_empty": .object(["key": .string("entity_kind")])]),
+        ]),
+      ]),
+      // Indexed pre-filter: avoid scanning plain memories with no work-item metadata or task refs.
+      .object([
+        "should": .array([
+          .object([
+            "key": .string("entity_kind"),
+            "match": .object(["value": .string("work_item")]),
+          ]),
+          .object([
+            "must_not": .array([.object(["is_empty": .object(["key": .string("task_id")])])]),
+          ]),
+          .object([
+            "must_not": .array([.object(["is_empty": .object(["key": .string("task_refs")])])]),
+          ]),
         ]),
       ]),
     ]
@@ -688,22 +833,41 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   }
 
   public func workItems(_ filter: WorkItemQuery) async throws -> WorkItemListResponse {
-    let targetCols = resolvedCollections(filter.collections)
+    let targetCols = resolvedCollections(filter.collections).sorted()
+    let cacheKey = WorkItemsCacheKey(
+      collections: targetCols,
+      project: filter.project,
+      provider: filter.provider,
+      status: filter.status,
+      query: filter.query,
+      cursor: filter.cursor,
+      limit: filter.limit,
+      maxScanPages: filter.maxScanPages
+    )
+    let now = Date()
+    if let cached = workItemsCacheLock.withLock({ $0[cacheKey] }),
+      now.timeIntervalSince(cached.fetchedAt) < cacheTTL
+    {
+      return cached.value
+    }
+
     let scan = try await scanWorkItemRecords(
       collections: targetCols,
       project: filter.project,
       cursor: filter.cursor,
       maxPages: filter.maxScanPages
     )
-    return WorkItemAggregator.buildList(
+    let result = WorkItemAggregator.buildList(
       records: scan.records,
       query: filter,
-      collections: targetCols.sorted(),
+      collections: targetCols,
       nextCursor: scan.nextCursor,
       incomplete: scan.incomplete,
       urlPolicy: urlPolicy,
       scanWindowStart: scan.windowStart
     )
+    workItemsCacheLock.withLock { $0[cacheKey] = CachedWorkItems(fetchedAt: Date(), value: result) }
+    return result
   }
 
   public func workItemDetail(
@@ -774,11 +938,11 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     )
   }
 
-  private func sampleTierAndDream(collection: String, apiKey: String?) async -> TierSampleCache {
-    let now = Date()
-    if let cached = tierSampleCache[collection], now.timeIntervalSince(cached.fetchedAt) < 30 {
-      return cached
-    }
+  private func fetchTierAndDreamSample(
+    collection: String,
+    apiKey: String?,
+    now: Date
+  ) async -> TierSampleCache {
     let body = JSONValue.object([
       "limit": .integer(200),
       "with_payload": .array([
@@ -821,9 +985,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         if isDream { dreams += 1 }
       }
     }
-    let entry = TierSampleCache(fetchedAt: now, dreamCount: dreams, sampleSize: sampled, tiers: tiers)
-    tierSampleCache[collection] = entry
-    return entry
+    return TierSampleCache(fetchedAt: now, dreamCount: dreams, sampleSize: sampled, tiers: tiers)
   }
 
   // MARK: - Helpers

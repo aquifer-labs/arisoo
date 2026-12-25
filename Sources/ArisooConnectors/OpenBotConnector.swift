@@ -502,6 +502,15 @@ public struct OpenBotConnector: AgentRuntimeConnector {
         provider: obj["provider"]?.stringValue,
         title: obj["title"]?.stringValue,
         description: obj["description"]?.stringValue,
+        workspace: obj["workspace"]?.stringValue
+          ?? obj["workspace_path"]?.stringValue
+          ?? obj["workspacePath"]?.stringValue
+          ?? obj["cwd"]?.stringValue,
+        mcpCount: obj["mcp_count"]?.intValue
+          ?? obj["mcpCount"]?.intValue
+          ?? obj["mcp_servers"]?.arrayValue?.count
+          ?? obj["mcpServers"]?.arrayValue?.count,
+        status: obj["status"]?.stringValue,
         threadID: obj["thread_id"]?.stringValue ?? obj["threadId"]?.stringValue,
         updatedAt: obj["updated_at"]?.stringValue ?? obj["updatedAt"]?.stringValue,
         source: .httpAPI
@@ -565,12 +574,23 @@ public struct OpenBotConnector: AgentRuntimeConnector {
         url: redactURL(wo["url"]?.stringValue)
       )
     }
+    let rawSchedule = obj["schedule"]?.stringValue
+      ?? triggers.first?.scheduleJSON
+    let rawTriggerCount = obj["trigger_count"]?.intValue
+      ?? obj["triggerCount"]?.intValue
+      ?? triggers.count
+    let rawLastRunAt = obj["last_run_at"]?.stringValue
+      ?? obj["lastRunAt"]?.stringValue
     return ConnectorRoutine(
       id: id,
       agentID: agentID,
       name: obj["name"]?.stringValue ?? id,
       instruction: obj["instruction"]?.stringValue ?? "",
       active: active,
+      enabled: obj["enabled"]?.boolValue ?? active,
+      schedule: rawSchedule,
+      triggerCount: rawTriggerCount,
+      lastRunAt: rawLastRunAt,
       timezone: obj["timezone"]?.stringValue,
       limitPolicy: obj["limit_policy"]?.stringValue ?? obj["limitPolicy"]?.stringValue,
       missedPolicy: obj["missed_policy"]?.stringValue ?? obj["missedPolicy"]?.stringValue,
@@ -606,12 +626,34 @@ public struct OpenBotConnector: AgentRuntimeConnector {
     return try body(db)
   }
 
+  private static func tableColumns(db: OpaquePointer, table: String) -> Set<String> {
+    var cols = Set<String>()
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table))", -1, &stmt, nil) == SQLITE_OK,
+      let stmt
+    else { return cols }
+    defer { sqlite3_finalize(stmt) }
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      if let name = columnText(stmt, 1) {
+        cols.insert(name.lowercased())
+      }
+    }
+    return cols
+  }
+
   private func readAgentsFromSQLite(path: String) throws -> [ConnectorAgent] {
     try withReadOnlySQLite(path: path) { db in
+      let cols = Self.tableColumns(db: db, table: "projection_agents")
+      func colOrNull(_ name: String) -> String {
+        cols.contains(name.lowercased()) ? name : "NULL"
+      }
+      let orderBy = cols.contains("sort_order") ? "sort_order ASC, agent_id ASC" : "agent_id ASC"
       let sql = """
-        SELECT agent_id, thread_id, model, updated_at, agent_json
+        SELECT agent_id, \(colOrNull("thread_id")), \(colOrNull("model")), \(colOrNull("updated_at")),
+               \(colOrNull("agent_json")), \(colOrNull("provider")), \(colOrNull("workspace")),
+               \(colOrNull("status"))
         FROM projection_agents
-        ORDER BY sort_order ASC, agent_id ASC
+        ORDER BY \(orderBy)
         """
       var stmt: OpaquePointer?
       guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -627,15 +669,30 @@ public struct OpenBotConnector: AgentRuntimeConnector {
         let model = Self.columnText(stmt, 2)
         let updatedAt = Self.columnText(stmt, 3)
         let rawJSON = Self.columnText(stmt, 4)
+        let colProvider = Self.columnText(stmt, 5)
+        let colWorkspace = Self.columnText(stmt, 6)
+        let colStatus = Self.columnText(stmt, 7)
         let parsed = rawJSON.flatMap { (try? JSONValue.parse(data: Data($0.utf8)))?.objectValue }
+        let mcpCount = parsed?["mcpCount"]?.intValue
+          ?? parsed?["mcp_count"]?.intValue
+          ?? parsed?["mcpServers"]?.arrayValue?.count
+          ?? parsed?["mcp_servers"]?.arrayValue?.count
+        let workspace = colWorkspace
+          ?? parsed?["workspace"]?.stringValue
+          ?? parsed?["workspacePath"]?.stringValue
+          ?? parsed?["workspace_path"]?.stringValue
+          ?? parsed?["cwd"]?.stringValue
         agents.append(
           ConnectorAgent(
             id: agentID,
             name: parsed?["name"]?.stringValue ?? agentID,
             model: model ?? parsed?["model"]?.stringValue,
-            provider: parsed?["provider"]?.stringValue,
+            provider: colProvider ?? parsed?["provider"]?.stringValue,
             title: parsed?["title"]?.stringValue,
             description: parsed?["description"]?.stringValue,
+            workspace: workspace,
+            mcpCount: mcpCount,
+            status: colStatus ?? parsed?["status"]?.stringValue,
             threadID: threadID ?? parsed?["threadId"]?.stringValue,
             updatedAt: updatedAt ?? parsed?["updatedAt"]?.stringValue,
             source: .sqliteReadOnly
@@ -652,61 +709,70 @@ public struct OpenBotConnector: AgentRuntimeConnector {
   ) throws -> [ConnectorRoutine] {
     try withReadOnlySQLite(path: path) { db in
       var triggersByRoutine: [String: [ConnectorTriggerSummary]] = [:]
-      let trigSQL = "SELECT trigger_id, routine_id, schedule_json, next_run_at FROM projection_routine_triggers"
-      var trigStmt: OpaquePointer?
-      if sqlite3_prepare_v2(db, trigSQL, -1, &trigStmt, nil) == SQLITE_OK, let trigStmt {
-        defer { sqlite3_finalize(trigStmt) }
-        while sqlite3_step(trigStmt) == SQLITE_ROW {
-          guard let tid = Self.columnText(trigStmt, 0),
-            let rid = Self.columnText(trigStmt, 1)
-          else { continue }
-          triggersByRoutine[rid, default: []].append(
-            ConnectorTriggerSummary(
-              triggerID: tid,
-              scheduleJSON: Self.columnText(trigStmt, 2),
-              nextRunAt: Self.columnText(trigStmt, 3)
+      let trigCols = Self.tableColumns(db: db, table: "projection_routine_triggers")
+      if trigCols.contains("trigger_id"), trigCols.contains("routine_id") {
+        let schedExpr = trigCols.contains("schedule_json") ? "schedule_json" : "NULL"
+        let nextExpr = trigCols.contains("next_run_at") ? "next_run_at" : "NULL"
+        let trigSQL = "SELECT trigger_id, routine_id, \(schedExpr), \(nextExpr) FROM projection_routine_triggers"
+        var trigStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, trigSQL, -1, &trigStmt, nil) == SQLITE_OK, let trigStmt {
+          defer { sqlite3_finalize(trigStmt) }
+          while sqlite3_step(trigStmt) == SQLITE_ROW {
+            guard let tid = Self.columnText(trigStmt, 0),
+              let rid = Self.columnText(trigStmt, 1)
+            else { continue }
+            triggersByRoutine[rid, default: []].append(
+              ConnectorTriggerSummary(
+                triggerID: tid,
+                scheduleJSON: Self.columnText(trigStmt, 2),
+                nextRunAt: Self.columnText(trigStmt, 3)
+              )
             )
-          )
+          }
         }
       }
 
       // Intentionally NEVER selects secret_ciphertext from projection_routine_webhooks!
       var webhooksByRoutine: [String: [ConnectorWebhookSummary]] = [:]
-      let hookSQL = "SELECT routine_id, route_id, event_type, url FROM projection_routine_webhooks"
-      var hookStmt: OpaquePointer?
-      if sqlite3_prepare_v2(db, hookSQL, -1, &hookStmt, nil) == SQLITE_OK, let hookStmt {
-        defer { sqlite3_finalize(hookStmt) }
-        while sqlite3_step(hookStmt) == SQLITE_ROW {
-          guard let rid = Self.columnText(hookStmt, 0),
-            let routeID = Self.columnText(hookStmt, 1)
-          else { continue }
-          webhooksByRoutine[rid, default: []].append(
-            ConnectorWebhookSummary(
-              routeID: routeID,
-              eventType: Self.columnText(hookStmt, 2),
-              url: Self.redactURL(Self.columnText(hookStmt, 3))
+      let hookCols = Self.tableColumns(db: db, table: "projection_routine_webhooks")
+      if hookCols.contains("routine_id"), hookCols.contains("route_id") {
+        let evExpr = hookCols.contains("event_type") ? "event_type" : "NULL"
+        let urlExpr = hookCols.contains("url") ? "url" : "NULL"
+        let hookSQL = "SELECT routine_id, route_id, \(evExpr), \(urlExpr) FROM projection_routine_webhooks"
+        var hookStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, hookSQL, -1, &hookStmt, nil) == SQLITE_OK, let hookStmt {
+          defer { sqlite3_finalize(hookStmt) }
+          while sqlite3_step(hookStmt) == SQLITE_ROW {
+            guard let rid = Self.columnText(hookStmt, 0),
+              let routeID = Self.columnText(hookStmt, 1)
+            else { continue }
+            webhooksByRoutine[rid, default: []].append(
+              ConnectorWebhookSummary(
+                routeID: routeID,
+                eventType: Self.columnText(hookStmt, 2),
+                url: Self.redactURL(Self.columnText(hookStmt, 3))
+              )
             )
-          )
+          }
         }
       }
 
-      let sql: String
-      if filterAgentID != nil {
-        sql = """
-          SELECT routine_id, agent_id, name, instruction, active, timezone,
-                 limit_policy, missed_policy, run_in, updated_at
-          FROM projection_agent_routines
-          WHERE agent_id = ?1
-          ORDER BY routine_id ASC
-          """
-      } else {
-        sql = """
-          SELECT routine_id, agent_id, name, instruction, active, timezone,
-                 limit_policy, missed_policy, run_in, updated_at
-          FROM projection_agent_routines
-          ORDER BY agent_id ASC, routine_id ASC
-          """
+      let rCols = Self.tableColumns(db: db, table: "projection_agent_routines")
+      func rColOrNull(_ name: String) -> String {
+        rCols.contains(name.lowercased()) ? name : "NULL"
       }
+      let whereClause = filterAgentID != nil ? "WHERE agent_id = ?1" : ""
+      let orderClause = filterAgentID != nil ? "ORDER BY routine_id ASC" : "ORDER BY agent_id ASC, routine_id ASC"
+      let sql = """
+        SELECT routine_id, agent_id, \(rColOrNull("name")), \(rColOrNull("instruction")),
+               \(rColOrNull("active")), \(rColOrNull("timezone")),
+               \(rColOrNull("limit_policy")), \(rColOrNull("missed_policy")),
+               \(rColOrNull("run_in")), \(rColOrNull("updated_at")),
+               \(rColOrNull("last_run_at"))
+        FROM projection_agent_routines
+        \(whereClause)
+        \(orderClause)
+        """
       var stmt: OpaquePointer?
       guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
         throw ArisooError.executionFailed(
@@ -723,19 +789,26 @@ public struct OpenBotConnector: AgentRuntimeConnector {
         guard let rid = Self.columnText(stmt, 0),
           let aid = Self.columnText(stmt, 1)
         else { continue }
+        let isActive = sqlite3_column_type(stmt, 4) != SQLITE_NULL && sqlite3_column_int(stmt, 4) != 0
+        let triggers = triggersByRoutine[rid] ?? []
+        let webhooks = webhooksByRoutine[rid] ?? []
         routines.append(
           ConnectorRoutine(
             id: rid,
             agentID: aid,
             name: Self.columnText(stmt, 2) ?? rid,
             instruction: Self.columnText(stmt, 3) ?? "",
-            active: sqlite3_column_int(stmt, 4) != 0,
+            active: isActive,
+            enabled: isActive,
+            schedule: triggers.first?.scheduleJSON,
+            triggerCount: triggers.count,
+            lastRunAt: Self.columnText(stmt, 10),
             timezone: Self.columnText(stmt, 5),
             limitPolicy: Self.columnText(stmt, 6),
             missedPolicy: Self.columnText(stmt, 7),
             runIn: Self.columnText(stmt, 8),
-            triggers: triggersByRoutine[rid] ?? [],
-            webhooks: webhooksByRoutine[rid] ?? [],
+            triggers: triggers,
+            webhooks: webhooks,
             updatedAt: Self.columnText(stmt, 9),
             source: .sqliteReadOnly
           )
