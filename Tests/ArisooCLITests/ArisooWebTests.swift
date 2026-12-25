@@ -18,18 +18,58 @@ struct ArisooWebTests {
     let reply = try await request("/")
     try #require(reply.status == 200)
     #expect(reply.headers["content-type"] == "text/html; charset=utf-8")
-    #expect(reply.headers["content-security-policy"]?.contains("frame-ancestors 'none'") == true)
+    let csp = try #require(reply.headers["content-security-policy"])
+    #expect(csp.contains("frame-ancestors 'none'"))
+    #expect(csp.contains("script-src 'self' 'unsafe-inline'"))
+    #expect(csp.contains("manifest-src 'self'"))
+    #expect(csp.contains("worker-src 'self'"))
+    #expect(!csp.contains("http://"))
+    #expect(!csp.contains("https://"))
     let html = String(decoding: reply.body, as: UTF8.self)
     #expect(html.hasPrefix("<!doctype html>"))
     #expect(html.contains("<h1 class=\"home-title\">Arisoo &lt;local&gt; &amp; ops</h1>"))
     for tab in ["tab-home", "tab-assets", "tab-workbench", "tab-pipelines", "tab-memory", "tab-settings"] {
       #expect(html.contains(tab))
     }
+    for id in [
+      "mobile-topbar", "mobile-page-title", "mobile-cmd-btn", "bottom-tab-bar",
+      "btab-home", "btab-assets", "btab-workbench", "btab-pipelines", "btab-more",
+      "sheet-bg", "sheet-panel", "sheet-handle", "sheet-title", "sheet-close", "sheet-body",
+      "more-sheet", "offline-banner", "sw-update-banner", "sw-update-btn", "sw-dismiss-btn",
+      "asset-domains-btn", "asset-inspector-btn", "wb-schemas-btn", "pipe-inspector-btn",
+      "mem-filters-btn", "mem-reader-btn", "set-nav-btn", "data-sec=\"appearance\"",
+    ] {
+      #expect(html.contains(id))
+    }
+    #expect(html.contains("viewport-fit=cover"))
+    #expect(html.contains("apple-mobile-web-app-capable"))
     #expect(html.contains("prefers-color-scheme"))
     #expect(html.contains("prefers-reduced-motion"))
     #expect(html.contains("<script>"))
     #expect(!html.contains("<script "))
-    #expect(!html.contains("<link "))
+    let linkRegex = try NSRegularExpression(pattern: #"<link\b[^>]*>"#)
+    let linkMatches = linkRegex.matches(
+      in: html, range: NSRange(html.startIndex..., in: html)
+    )
+    #expect(!linkMatches.isEmpty)
+    let hrefRegex = try NSRegularExpression(pattern: #"href="([^"]*)""#)
+    var linkHrefs: [String] = []
+    for match in linkMatches {
+      let tagRange = try #require(Range(match.range, in: html))
+      let tag = String(html[tagRange])
+      let hrefMatch = try #require(hrefRegex.firstMatch(
+        in: tag, range: NSRange(tag.startIndex..., in: tag)
+      ))
+      let hrefRange = try #require(Range(hrefMatch.range(at: 1), in: tag))
+      let href = String(tag[hrefRange])
+      #expect(href.hasPrefix("/"))
+      #expect(!href.hasPrefix("//"))
+      #expect(!href.contains("://"))
+      linkHrefs.append(href)
+    }
+    #expect(linkHrefs.contains("/manifest.webmanifest"))
+    #expect(linkHrefs.contains("/apple-touch-icon.png"))
+    #expect(linkHrefs.contains("/icon-192.png"))
     #expect(!html.contains("<select"))
     #expect(!html.contains("window.confirm"))
     #expect(!html.contains("innerHTML"))
@@ -58,6 +98,75 @@ struct ArisooWebTests {
     #expect(html.contains("memory/revise"))
     #expect(!html.contains("YQL"))
 
+  }
+
+  @Test
+  func pwaEndpointsAndServiceWorkerPrivacy() async throws {
+    let manifestReply = try await request("/manifest.webmanifest")
+    #expect(manifestReply.status == 200)
+    #expect(manifestReply.headers["content-type"] == "application/manifest+json; charset=utf-8")
+    #expect(manifestReply.headers["cache-control"] == "no-cache")
+    #expect(manifestReply.headers["x-content-type-options"] == "nosniff")
+    let manifest = try JSONValue.parse(data: manifestReply.body).objectValue
+    #expect(manifest?["short_name"] == .string("Arisoo"))
+    #expect(manifest?["name"] == .string("Arisoo · Arisoo <local> & ops"))
+    #expect(manifest?["start_url"] == .string("/"))
+    #expect(manifest?["scope"] == .string("/"))
+    #expect(manifest?["display"] == .string("standalone"))
+    let icons = try #require(manifest?["icons"]?.arrayValue)
+    #expect(icons.contains { $0.objectValue?["src"] == .string("/icon-192.png") && $0.objectValue?["sizes"] == .string("192x192") })
+    #expect(icons.contains { $0.objectValue?["src"] == .string("/icon-512.png") && $0.objectValue?["sizes"] == .string("512x512") })
+
+    let headManifest = try await request("/manifest.webmanifest", method: "HEAD")
+    #expect(headManifest.status == 200)
+    #expect(headManifest.body.isEmpty)
+    let postManifest = try await request("/manifest.webmanifest", method: "POST")
+    #expect(postManifest.status == 405)
+    #expect(postManifest.headers["allow"] == "GET, HEAD")
+
+    let swReply = try await request("/sw.js")
+    #expect(swReply.status == 200)
+    #expect(swReply.headers["content-type"] == "application/javascript; charset=utf-8")
+    #expect(swReply.headers["cache-control"] == "no-cache")
+    #expect(swReply.headers["service-worker-allowed"] == "/")
+    #expect(swReply.headers["x-content-type-options"] == "nosniff")
+    let sw = String(decoding: swReply.body, as: UTF8.self)
+    for required in [
+      "arisoo-shell-v1", "arisoo-api-v1", "SKIP_WAITING", "PURGE_RUNTIME",
+      "req.method !== 'GET'", "url.origin !== self.location.origin",
+      "NEVER_CACHE_PREFIXES", "READ_API_ALLOWLIST",
+      "/api/memory", "/api/secrets", "/api/variables", "/api/xcom", "/api/sql", "/api/ops",
+    ] {
+      #expect(sw.contains(required))
+    }
+    let headSW = try await request("/sw.js", method: "HEAD")
+    #expect(headSW.status == 200)
+    #expect(headSW.body.isEmpty)
+    let postSW = try await request("/sw.js", method: "POST")
+    #expect(postSW.status == 405)
+    #expect(postSW.headers["allow"] == "GET, HEAD")
+
+    let pngMagic = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    for (path, expectedSize) in [
+      ("/apple-touch-icon.png", UInt32(180)),
+      ("/icon-192.png", UInt32(192)),
+      ("/icon-512.png", UInt32(512)),
+    ] {
+      let icon = try await request(path)
+      #expect(icon.status == 200)
+      #expect(icon.headers["content-type"] == "image/png")
+      #expect(icon.headers["cache-control"] == "public, max-age=86400")
+      #expect(icon.headers["x-content-type-options"] == "nosniff")
+      #expect(icon.body.prefix(8) == pngMagic)
+      let bytes = [UInt8](icon.body)
+      let width = UInt32(bytes[16]) << 24 | UInt32(bytes[17]) << 16 | UInt32(bytes[18]) << 8 | UInt32(bytes[19])
+      let height = UInt32(bytes[20]) << 24 | UInt32(bytes[21]) << 16 | UInt32(bytes[22]) << 8 | UInt32(bytes[23])
+      #expect(width == expectedSize)
+      #expect(height == expectedSize)
+      let headIcon = try await request(path, method: "HEAD")
+      #expect(headIcon.status == 200)
+      #expect(headIcon.body.isEmpty)
+    }
   }
 
   @Test

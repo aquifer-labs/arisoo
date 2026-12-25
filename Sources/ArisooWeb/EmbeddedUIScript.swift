@@ -68,6 +68,7 @@ enum EmbeddedUIScript {
       };
       const toast = (msg, isErr = false) => {
         const t = byId('toast');
+        if (!t) return;
         t.textContent = msg;
         t.className = 'toast glass-strong' + (isErr ? ' err' : '');
         t.hidden = false;
@@ -78,6 +79,22 @@ enum EmbeddedUIScript {
         const box = el('div', null, 'empty-state');
         box.append(el('h3', title), el('p', text));
         target.replaceChildren(box);
+      };
+
+      const desktopMQ = window.matchMedia ? window.matchMedia('(min-width: 1024px)') : { matches: true };
+      const tabletPlusMQ = window.matchMedia ? window.matchMedia('(min-width: 768px)') : { matches: true };
+      const isCompact = () => !desktopMQ.matches;
+      const isMobile = () => !tabletPlusMQ.matches;
+      const isStandalone = () => Boolean((window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone);
+      const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+      const SPACE_TITLES = {
+        home: 'Home',
+        assets: 'Assets',
+        workbench: 'Workbench',
+        pipelines: 'Pipelines',
+        memory: 'Memory',
+        settings: 'Settings',
       };
 
       async function api(path, options) {
@@ -159,10 +176,122 @@ enum EmbeddedUIScript {
         return { getValue: () => cur };
       }
 
+      // Shared touch pinch-zoom & single-pointer pan helper
+      function attachPinchPan(wrap, getState, apply, limits, opts = {}) {
+        if (!wrap) return;
+        const pointers = new Map();
+        let dragStart = null;
+        let pinchStart = null;
+        let lastTap = { t: 0, x: 0, y: 0 };
+        const isIgnoredTarget = t => Boolean(
+          t.closest?.('.river-node') ||
+          t.closest?.('.mem-node') ||
+          t.closest?.('.graph-hud') ||
+          t.closest?.('.mem-edge-filters')
+        );
+        const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+        const midpoint = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+        const clampZoom = z => Math.min(limits.max, Math.max(limits.min, z));
+
+        wrap.addEventListener('pointerdown', e => {
+          if (isIgnoredTarget(e.target)) return;
+          if (e.pointerType === 'mouse' && e.button !== 0) return;
+          try { wrap.setPointerCapture(e.pointerId); } catch (_) {}
+          pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+          if (pointers.size === 1) {
+            const s = getState();
+            dragStart = { x: e.clientX - s.pan.x, y: e.clientY - s.pan.y };
+            pinchStart = null;
+            wrap.classList.add('panning');
+          } else if (pointers.size === 2) {
+            const [p1, p2] = [...pointers.values()];
+            const rect = wrap.getBoundingClientRect();
+            const mid = midpoint(p1, p2);
+            const s = getState();
+            pinchStart = {
+              dist: Math.max(10, distance(p1, p2)),
+              zoom: s.zoom,
+              worldX: (mid.x - rect.left - s.pan.x) / s.zoom,
+              worldY: (mid.y - rect.top - s.pan.y) / s.zoom,
+            };
+            dragStart = null;
+          }
+        });
+
+        wrap.addEventListener('pointermove', e => {
+          if (!pointers.has(e.pointerId)) return;
+          pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          if (pointers.size === 2 && pinchStart) {
+            const [p1, p2] = [...pointers.values()];
+            const rect = wrap.getBoundingClientRect();
+            const mid = midpoint(p1, p2);
+            const nextZoom = clampZoom(pinchStart.zoom * (distance(p1, p2) / pinchStart.dist));
+            apply(nextZoom, {
+              x: (mid.x - rect.left) - pinchStart.worldX * nextZoom,
+              y: (mid.y - rect.top) - pinchStart.worldY * nextZoom,
+            });
+          } else if (pointers.size === 1 && dragStart) {
+            const s = getState();
+            apply(s.zoom, { x: e.clientX - dragStart.x, y: e.clientY - dragStart.y });
+          }
+        });
+
+        const endPointer = e => {
+          if (!pointers.has(e.pointerId)) return;
+          pointers.delete(e.pointerId);
+          if (e.pointerType === 'touch' && pointers.size === 0 && dragStart && opts.onFit) {
+            const now = Date.now();
+            if (now - lastTap.t < 300 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 24) {
+              opts.onFit();
+              lastTap = { t: 0, x: 0, y: 0 };
+            } else {
+              lastTap = { t: now, x: e.clientX, y: e.clientY };
+            }
+          }
+          if (pointers.size === 1) {
+            const [rem] = [...pointers.values()];
+            const s = getState();
+            dragStart = { x: rem.x - s.pan.x, y: rem.y - s.pan.y };
+            pinchStart = null;
+          } else if (pointers.size === 0) {
+            dragStart = null;
+            pinchStart = null;
+            wrap.classList.remove('panning');
+          }
+        };
+        wrap.addEventListener('pointerup', endPointer);
+        wrap.addEventListener('pointercancel', endPointer);
+
+        wrap.addEventListener('dblclick', e => {
+          if (isIgnoredTarget(e.target) || !opts.onFit) return;
+          opts.onFit();
+        });
+
+        wrap.addEventListener('wheel', e => {
+          if (!(e.metaKey || e.ctrlKey)) return;
+          e.preventDefault();
+          const rect = wrap.getBoundingClientRect();
+          const s = getState();
+          const factor = e.deltaY < 0 ? 1.12 : 0.89;
+          const nextZoom = clampZoom(s.zoom * factor);
+          const worldX = (e.clientX - rect.left - s.pan.x) / s.zoom;
+          const worldY = (e.clientY - rect.top - s.pan.y) / s.zoom;
+          apply(nextZoom, {
+            x: (e.clientX - rect.left) - worldX * nextZoom,
+            y: (e.clientY - rect.top) - worldY * nextZoom,
+          });
+        }, { passive: false });
+      }
+
       // App State
       const state = {
         space: 'home',
         themeMode: localStorage.getItem('arisoo-theme') || 'auto',
+        swReg: null,
+        swStatus: ('serviceWorker' in navigator) ? 'Installing' : 'Unavailable',
+        swWaiting: null,
+        installPrompt: null,
         health: null,
         system: null,
         jobs: [],
@@ -219,6 +348,7 @@ enum EmbeddedUIScript {
         memTotal: 0,
         memHasMore: false,
         memUnlocked: true,
+        memUnlockedViaToken: false,
         memLockedCols: [],
         memFacets: null,
         memItems: [],
@@ -242,46 +372,225 @@ enum EmbeddedUIScript {
         cmdIdx: 0,
       };
 
-      // Theme sync (single dark CSS block + prefers-color-scheme)
+      // Theme sync (System / Light / Dark + theme-color meta tags)
       const darkMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+      function syncThemeColorMeta(isDark) {
+        const lightHex = '#F6F6F8';
+        const darkHex = '#0F1014';
+        const metas = Array.from(document.querySelectorAll('meta[name="theme-color"]'));
+        if (state.themeMode === 'auto') {
+          let foundLight = false, foundDark = false;
+          metas.forEach(m => {
+            if (m.id === 'theme-color-override') { m.remove(); return; }
+            const media = m.getAttribute('media') || '';
+            if (media.includes('light')) { m.setAttribute('content', lightHex); foundLight = true; }
+            if (media.includes('dark')) { m.setAttribute('content', darkHex); foundDark = true; }
+          });
+          if (!foundLight && !foundDark && metas[0]) metas[0].setAttribute('content', isDark ? darkHex : lightHex);
+        } else {
+          const hex = isDark ? darkHex : lightHex;
+          let override = byId('theme-color-override');
+          if (!override) {
+            override = document.createElement('meta');
+            override.id = 'theme-color-override';
+            override.setAttribute('name', 'theme-color');
+            document.head.append(override);
+          }
+          override.setAttribute('content', hex);
+          metas.forEach(m => { if (m.id !== 'theme-color-override') m.setAttribute('content', hex); });
+        }
+      }
       function applyTheme() {
         const isDark = state.themeMode === 'dark' || (state.themeMode === 'auto' && darkMedia?.matches);
-        if (isDark) document.documentElement.setAttribute('data-theme', 'dark');
+        if (state.themeMode === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        else if (state.themeMode === 'light') document.documentElement.setAttribute('data-theme', 'light');
+        else if (darkMedia?.matches) document.documentElement.setAttribute('data-theme', 'dark');
         else document.documentElement.removeAttribute('data-theme');
-        byId('theme-toggle').setAttribute('data-tip', isDark ? 'Light theme' : 'Dark theme');
+        byId('theme-toggle')?.setAttribute('data-tip', isDark ? 'Light theme' : 'Dark theme');
+        syncThemeColorMeta(Boolean(isDark));
         localStorage.setItem('arisoo-theme', state.themeMode);
+      }
+      function setThemeMode(mode) {
+        state.themeMode = ['auto', 'light', 'dark'].includes(mode) ? mode : 'auto';
+        applyTheme();
+        if (state.space === 'settings' && state.setSec === 'appearance') renderSettings();
       }
       if (darkMedia && darkMedia.addEventListener) {
         darkMedia.addEventListener('change', () => { if (state.themeMode === 'auto') applyTheme(); });
       }
-      byId('theme-toggle').addEventListener('click', () => {
+      byId('theme-toggle')?.addEventListener('click', () => {
         const isDarkNow = document.documentElement.getAttribute('data-theme') === 'dark';
-        state.themeMode = isDarkNow ? 'light' : 'dark';
-        applyTheme();
+        setThemeMode(isDarkNow ? 'light' : 'dark');
       });
 
-      // Drawer
+      // Reusable Slide-Up Sheet Controller (drag-to-dismiss, focus trap, Escape, live DOM slot borrowing)
+      let sheetState = null;
+      const focusableSelector = 'button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+      function closeSheet(immediate = false) {
+        const bg = byId('sheet-bg');
+        const panel = byId('sheet-panel');
+        if (!bg || !panel || !sheetState) return;
+        const cur = sheetState;
+        sheetState = null;
+        bg.classList.remove('open');
+        panel.classList.remove('dragging');
+        panel.style.transform = '';
+        if (cur.ariaExpandedEl) cur.ariaExpandedEl.setAttribute('aria-expanded', 'false');
+
+        const finish = () => {
+          bg.hidden = true;
+          if (cur.borrowedNode && cur.returnMarker && cur.returnMarker.parentNode) {
+            cur.borrowedNode.classList.remove('in-sheet');
+            if (cur.wasHidden) cur.borrowedNode.hidden = true;
+            cur.returnMarker.parentNode.insertBefore(cur.borrowedNode, cur.returnMarker);
+            cur.returnMarker.remove();
+          }
+          byId('sheet-body')?.replaceChildren();
+          if (cur.onClose) cur.onClose();
+          if (cur.restoreFocus && typeof cur.restoreFocus.focus === 'function') {
+            try { cur.restoreFocus.focus(); } catch (_) {}
+          }
+        };
+        if (immediate) finish();
+        else {
+          clearTimeout(closeSheet._t);
+          closeSheet._t = setTimeout(finish, 220);
+        }
+      }
+
+      function openSheet(title, contentNode, opts = {}) {
+        const bg = byId('sheet-bg');
+        const panel = byId('sheet-panel');
+        const body = byId('sheet-body');
+        if (!bg || !panel || !body) return;
+        clearTimeout(closeSheet._t);
+        if (sheetState) closeSheet(true);
+
+        let returnMarker = null;
+        let borrowedNode = null;
+        let wasHidden = false;
+        if (opts.borrow && contentNode && contentNode.parentNode) {
+          borrowedNode = contentNode;
+          wasHidden = contentNode.hidden;
+          returnMarker = document.createComment('sheet-slot');
+          contentNode.parentNode.insertBefore(returnMarker, contentNode);
+          contentNode.classList.add('in-sheet');
+          contentNode.hidden = false;
+        }
+        sheetState = {
+          borrowedNode,
+          returnMarker,
+          wasHidden,
+          onClose: opts.onClose || null,
+          restoreFocus: opts.restoreFocus || document.activeElement,
+          ariaExpandedEl: opts.ariaExpandedEl || null,
+          kind: opts.kind || 'generic',
+        };
+        if (opts.ariaExpandedEl) opts.ariaExpandedEl.setAttribute('aria-expanded', 'true');
+        byId('sheet-title').textContent = title || 'Details';
+        body.replaceChildren(contentNode);
+        bg.hidden = false;
+        panel.style.transform = '';
+        requestAnimationFrame(() => {
+          bg.classList.add('open');
+          const closeBtn = byId('sheet-close');
+          const firstFocus = body.querySelector('input:not([disabled]), textarea:not([disabled])');
+          if (opts.focusInput && firstFocus) firstFocus.focus();
+          else if (closeBtn) closeBtn.focus();
+        });
+      }
+
+      byId('sheet-close')?.addEventListener('click', () => closeSheet());
+      byId('sheet-bg')?.addEventListener('click', e => {
+        if (e.target === byId('sheet-bg')) closeSheet();
+      });
+
+      // Drag-to-dismiss gesture on #sheet-handle
+      (() => {
+        const handle = byId('sheet-handle');
+        const panel = byId('sheet-panel');
+        if (!handle || !panel) return;
+        let drag = null;
+        handle.addEventListener('pointerdown', e => {
+          if (!sheetState) return;
+          try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+          drag = { startY: e.clientY, startT: performance.now(), dy: 0 };
+          panel.classList.add('dragging');
+        });
+        handle.addEventListener('pointermove', e => {
+          if (!drag) return;
+          drag.dy = Math.max(0, e.clientY - drag.startY);
+          panel.style.transform = `translateY(${drag.dy}px)`;
+        });
+        const finishDrag = () => {
+          if (!drag) return;
+          const elapsed = Math.max(1, performance.now() - drag.startT);
+          const velocity = drag.dy / elapsed;
+          const shouldClose = drag.dy > 110 || velocity > 0.5;
+          drag = null;
+          panel.classList.remove('dragging');
+          if (shouldClose) closeSheet();
+          else panel.style.transform = '';
+        };
+        handle.addEventListener('pointerup', finishDrag);
+        handle.addEventListener('pointercancel', finishDrag);
+      })();
+
+      // Focus trap inside #sheet-panel
+      document.addEventListener('keydown', e => {
+        if (e.key !== 'Tab' || !sheetState) return;
+        const panel = byId('sheet-panel');
+        if (!panel) return;
+        const focusables = [...panel.querySelectorAll(focusableSelector)].filter(n => n.offsetParent !== null);
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      });
+
+      // Keep sheets resilient across breakpoint transitions
+      if (desktopMQ.addEventListener) {
+        desktopMQ.addEventListener('change', () => {
+          if (desktopMQ.matches && sheetState) closeSheet(true);
+        });
+      }
+      if (tabletPlusMQ.addEventListener) {
+        tabletPlusMQ.addEventListener('change', () => {
+          if (tabletPlusMQ.matches && sheetState?.kind === 'more') closeSheet(true);
+          if (tabletPlusMQ.matches && sheetState?.kind === 'set-nav') closeSheet(true);
+          // Re-render table/card views when crossing 768px
+          if (state.space === 'home') renderHome();
+          else if (state.space === 'pipelines') renderPipelines();
+          else if (state.space === 'settings') renderSettings();
+        });
+      }
+
+      // Drawer (secondary forms & receipts)
       function openDrawer(title, bodyNode) {
         byId('drawer-title').textContent = title;
         byId('drawer-body').replaceChildren(bodyNode);
         byId('drawer-bg').hidden = false;
       }
       function closeDrawer() { byId('drawer-bg').hidden = true; }
-      byId('drawer-close').addEventListener('click', closeDrawer);
-      byId('drawer-bg').addEventListener('click', e => { if (e.target === byId('drawer-bg')) closeDrawer(); });
+      byId('drawer-close')?.addEventListener('click', closeDrawer);
+      byId('drawer-bg')?.addEventListener('click', e => { if (e.target === byId('drawer-bg')) closeDrawer(); });
 
       // Tooltip
       const tip = byId('tooltip');
       const showTip = (e, txt) => {
+        if (!tip || isMobile()) return;
         tip.textContent = txt;
         tip.hidden = false;
         tip.style.left = Math.min(window.innerWidth - 300, e.clientX + 12) + 'px';
         tip.style.top = Math.min(window.innerHeight - 44, e.clientY + 14) + 'px';
       };
-      const hideTip = () => { tip.hidden = true; };
+      const hideTip = () => { if (tip) tip.hidden = true; };
 
-      // Navigation
+      // Navigation & Bottom Tab Bar Sync
       const tabEls = Array.from(document.querySelectorAll('[role="tab"]'));
+      const bottomBtns = Array.from(document.querySelectorAll('.btab-btn'));
       function activeConfiguredRuns() {
         const jobIDs = new Set(state.jobs.map(j => j.id));
         return jobIDs.size ? state.runs.filter(r => jobIDs.has(r.jobID)) : state.runs;
@@ -303,13 +612,37 @@ enum EmbeddedUIScript {
         const latest = latestRunsByJob(activeConfiguredRuns());
         const failed = [...latest.values()].filter(r => r.status === 'failed' || r.status === 'timed_out').length;
         const assetsTab = byId('tab-assets');
-        if (stale > 0) assetsTab.setAttribute('data-dot', 'warn'); else assetsTab.removeAttribute('data-dot');
+        if (stale > 0) assetsTab?.setAttribute('data-dot', 'warn'); else assetsTab?.removeAttribute('data-dot');
         const pipeTab = byId('tab-pipelines');
-        if (failed > 0) pipeTab.setAttribute('data-dot', 'err'); else pipeTab.removeAttribute('data-dot');
+        if (failed > 0) pipeTab?.setAttribute('data-dot', 'err'); else pipeTab?.removeAttribute('data-dot');
+
+        const bAssetsDot = byId('btab-assets-dot');
+        if (bAssetsDot) {
+          bAssetsDot.hidden = stale <= 0;
+          bAssetsDot.className = stale > 0 ? 'btab-dot warn' : 'btab-dot';
+        }
+        const bPipeDot = byId('btab-pipe-dot');
+        if (bPipeDot) {
+          bPipeDot.hidden = failed <= 0;
+          bPipeDot.className = failed > 0 ? 'btab-dot err' : 'btab-dot';
+        }
+      }
+
+      function syncMobileNav(id) {
+        const titleEl = byId('mobile-page-title');
+        if (titleEl) titleEl.textContent = SPACE_TITLES[id] || 'Arisoo';
+        bottomBtns.forEach(b => {
+          const sp = b.dataset.space;
+          const on = sp === id || (sp === 'more' && (id === 'memory' || id === 'settings'));
+          b.classList.toggle('active', on);
+          if (on) b.setAttribute('aria-current', 'page');
+          else b.removeAttribute('aria-current');
+        });
       }
 
       function switchSpace(id, load = true) {
         if (!byId('space-' + id)) return;
+        if (sheetState) closeSheet(true);
         state.space = id;
         tabEls.forEach(t => {
           const target = t.getAttribute('aria-controls').replace('space-', '');
@@ -318,9 +651,104 @@ enum EmbeddedUIScript {
           t.tabIndex = on ? 0 : -1;
           byId('space-' + target).hidden = !on;
         });
+        syncMobileNav(id);
         if (load) loaders[id]?.();
       }
       tabEls.forEach(t => t.addEventListener('click', () => switchSpace(t.getAttribute('aria-controls').replace('space-', ''))));
+
+      function openMoreSheet() {
+        const container = byId('more-sheet') || el('div', null, 'more-sheet');
+        const list = el('div', null, 'more-menu-list');
+        const items = [
+          ['Memory', state.memUnlocked ? 'Browse & search' : 'Locked private store', state.space === 'memory', () => switchSpace('memory'), 'memory'],
+          ['Settings', 'Tenants, secrets & app', state.space === 'settings', () => switchSpace('settings'), 'settings'],
+          ['Appearance & App', 'Theme & PWA status', state.space === 'settings' && state.setSec === 'appearance', () => { state.setSec = 'appearance'; switchSpace('settings'); }, 'appearance'],
+          ['Quick Jump', 'Search assets & jobs', false, () => { closeSheet(true); openCmd(); }, null],
+          ['Switch Theme', document.documentElement.getAttribute('data-theme') === 'dark' ? 'Use Light' : 'Use Dark', false, () => { byId('theme-toggle')?.click(); closeSheet(); }, null],
+        ];
+        if (state.installPrompt && !isStandalone()) {
+          items.push(['Install App', 'Add to home screen', false, async () => {
+            closeSheet();
+            await triggerInstallPrompt();
+          }, null]);
+        }
+        list.replaceChildren(...items.map(([title, sub, active, go, spaceKey]) => {
+          const b = el('button', null, 'more-menu-item' + (active ? ' active' : ''));
+          b.type = 'button';
+          b.setAttribute('role', 'menuitem');
+          if (spaceKey) b.dataset.space = spaceKey;
+          const left = el('div');
+          left.append(el('div', title));
+          b.append(left, el('span', sub, 'muted'));
+          b.addEventListener('click', go);
+          return b;
+        }));
+        container.replaceChildren(list);
+        openSheet('More', container, {
+          borrow: Boolean(byId('more-sheet')),
+          ariaExpandedEl: byId('btab-more'),
+          kind: 'more',
+          restoreFocus: byId('btab-more'),
+        });
+      }
+
+      bottomBtns.forEach(b => b.addEventListener('click', () => {
+        const sp = b.dataset.space;
+        if (sp === 'more') openMoreSheet();
+        else switchSpace(sp);
+      }));
+      byId('mobile-cmd-btn')?.addEventListener('click', openCmd);
+
+      // Contextual sheet toggle buttons
+      byId('asset-domains-btn')?.addEventListener('click', () => {
+        const pane = document.querySelector('#space-assets > .side-sheet');
+        if (pane) openSheet('Domains', pane, { borrow: true, restoreFocus: byId('asset-domains-btn'), kind: 'asset-dom' });
+      });
+      byId('asset-inspector-btn')?.addEventListener('click', () => {
+        const pane = byId('asset-inspector');
+        if (pane) openSheet('Asset Inspector', pane, { borrow: true, restoreFocus: byId('asset-inspector-btn'), kind: 'asset-insp' });
+      });
+      byId('wb-schemas-btn')?.addEventListener('click', () => {
+        const pane = byId('wb-schema-sheet');
+        if (pane) openSheet('Schemas', pane, { borrow: true, restoreFocus: byId('wb-schemas-btn'), kind: 'wb-schemas' });
+      });
+      byId('pipe-inspector-btn')?.addEventListener('click', () => {
+        const pane = byId('pipe-inspector');
+        if (pane) openSheet('Run Inspector', pane, { borrow: true, restoreFocus: byId('pipe-inspector-btn'), kind: 'pipe-insp' });
+      });
+      byId('mem-filters-btn')?.addEventListener('click', () => {
+        const pane = document.querySelector('#space-memory > .side-sheet');
+        if (pane) openSheet('Memory Filters', pane, { borrow: true, restoreFocus: byId('mem-filters-btn'), kind: 'mem-filters' });
+      });
+      byId('mem-reader-btn')?.addEventListener('click', () => {
+        const pane = byId('mem-inspector');
+        if (pane) openSheet('Memory Reader', pane, { borrow: true, restoreFocus: byId('mem-reader-btn'), kind: 'mem-reader' });
+      });
+      byId('set-nav-btn')?.addEventListener('click', () => {
+        const pane = document.querySelector('#space-settings > .side-sheet');
+        if (pane) openSheet('Settings Sections', pane, { borrow: true, restoreFocus: byId('set-nav-btn'), kind: 'set-nav' });
+      });
+
+      // Helper for compact mobile run strips
+      const codeForRun = st => st === 'succeeded' ? 'ok' : (st === 'failed' || st === 'timed_out') ? 'err' : st === 'running' ? 'run' : 'skip';
+      function buildCompactStrip(hist, mode = 'cells', slots = 10) {
+        const slice = hist.slice(-slots);
+        const pad = Array(Math.max(0, slots - slice.length)).fill(null).concat(slice);
+        const strip = el('div', null, 'pipe-strip' + (mode === 'bars' ? ' bars' : ''));
+        strip.setAttribute('aria-hidden', 'true');
+        const maxD = Math.max(100, ...slice.map(r => Number(r.durationMs || 0)));
+        pad.forEach(r => {
+          const st = r ? codeForRun(r.status) : 'skip';
+          if (mode === 'bars') {
+            const bar = el('span', null, 'pipe-strip-bar ' + st);
+            bar.style.height = r ? Math.max(4, Math.round(4 + (Math.sqrt(Math.max(0, Number(r.durationMs || 0))) / Math.sqrt(maxD)) * 14)) + 'px' : '3px';
+            strip.append(bar);
+          } else {
+            strip.append(el('span', null, 'pipe-strip-dot ' + st));
+          }
+        });
+        return strip;
+      }
 
       // 1. HOME
       function renderHome() {
@@ -409,36 +837,61 @@ enum EmbeddedUIScript {
         const topJobs = [...state.jobs]
           .sort((a, b) => (byJob.get(b.id)?.length || 0) - (byJob.get(a.id)?.length || 0))
           .slice(0, 5);
+        const miniHost = byId('home-mini-grid');
+        if (!topJobs.length) {
+          miniHost.classList.remove('card-mode');
+          miniHost.replaceChildren(el('div', 'No jobs configured.', 'empty-state'));
+          return;
+        }
+        if (isMobile()) {
+          miniHost.classList.add('card-mode');
+          const list = el('div', null, 'pipe-cards');
+          topJobs.forEach(j => {
+            const hist = (byJob.get(j.id) || []).slice(0, 10).reverse();
+            const card = el('button', null, 'pipe-card click'); card.type = 'button';
+            const top = el('div', null, 'pipe-card-top');
+            const latestR = hist[hist.length - 1];
+            top.append(el('span', j.id, 'pipe-card-title'), latestR ? stInline(latestR.status) : el('span', 'idle', 'dim'));
+            const meta = el('div', null, 'pipe-card-meta');
+            meta.append(el('span', j.pool || 'default'), buildCompactStrip(hist, 'cells', 10));
+            card.append(top, meta);
+            card.addEventListener('click', () => { state.pipeSelJobId = j.id; state.pipeSelRun = latestR || null; switchSpace('pipelines'); });
+            list.append(card);
+          });
+          miniHost.replaceChildren(list);
+          return;
+        }
+        miniHost.classList.remove('card-mode');
         const tbl = el('table', null, 'dt');
         const hr = tbl.createTHead().insertRow();
         ['Pipeline', 'Pool', 'Recent runs'].forEach(h => hr.append(el('th', h)));
         const tb = tbl.createTBody();
-        const codeFor = st => st === 'succeeded' ? 'ok' : (st === 'failed' || st === 'timed_out') ? 'err' : st === 'running' ? 'run' : 'skip';
         topJobs.forEach(j => {
           const hist = (byJob.get(j.id) || []).slice(0, 14).reverse();
           const tr = tb.insertRow(); tr.className = 'click';
           const strip = el('div'); strip.style.display = 'flex'; strip.style.gap = '4px';
           const pad = Array(Math.max(0, 14 - hist.length)).fill(null).concat(hist);
           pad.forEach(r => {
-            const d = el('button', null, 'm-dot ' + (r ? codeFor(r.status) : 'skip'));
+            const d = el('button', null, 'm-dot ' + (r ? codeForRun(r.status) : 'skip'));
             d.type = 'button';
             if (r) {
+              d.setAttribute('aria-label', `${j.id} ${r.status}`);
               d.addEventListener('mouseenter', e => showTip(e, `${j.id} | ${shortClock(r.startedAt)} | ${r.status} | ${fmtDur(r.durationMs)}`));
               d.addEventListener('mouseleave', hideTip);
               d.addEventListener('click', e => { e.stopPropagation(); state.pipeSelJobId = j.id; state.pipeSelRun = r; switchSpace('pipelines'); });
-            } else { d.disabled = true; }
+            } else { d.disabled = true; d.setAttribute('aria-label', 'No run'); }
             strip.append(d);
           });
           const tdS = tr.insertCell(); tdS.append(strip);
           tr.replaceChildren(el('td', j.id, 'mono'), el('td', j.pool || '-', 'muted'), tdS);
           tr.addEventListener('click', () => { state.pipeSelJobId = j.id; state.pipeSelRun = hist[hist.length - 1] || null; switchSpace('pipelines'); });
         });
-        byId('home-mini-grid').replaceChildren(topJobs.length ? tbl : el('div', 'No jobs configured.', 'empty-state'));
+        miniHost.replaceChildren(tbl);
       }
-      byId('home-open-pipelines').addEventListener('click', () => switchSpace('pipelines'));
-      byId('home-open-assets').addEventListener('click', () => switchSpace('assets'));
+      byId('home-open-pipelines')?.addEventListener('click', () => switchSpace('pipelines'));
+      byId('home-open-assets')?.addEventListener('click', () => switchSpace('assets'));
 
-      // 2. ASSETS (Domains + River Graph + List + Semantic + Audits + Floating Glass Inspector)
+      // 2. ASSETS (Domains + River Graph + List + Semantic + Audits + Inspector)
       function buildGraphModel() {
         const freshMap = new Map(state.freshness.map(f => [String(f.model || '').toLowerCase(), f]));
         const nodes = new Map();
@@ -483,7 +936,6 @@ enum EmbeddedUIScript {
         nodes.forEach(n => domCounts.set(n.schema, (domCounts.get(n.schema) || 0) + 1));
         const sortedDoms = [...domCounts.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 
-        // Default to first rich domain (5-20 nodes) instead of 101-node wall!
         if (!state.assetDomain) {
           const preferred = sortedDoms.find(([s, c]) => s === 'fin' && c > 0)
             || sortedDoms.find(([s, c]) => s === 'marts' && c > 0)
@@ -497,10 +949,14 @@ enum EmbeddedUIScript {
         byId('asset-dom-list').replaceChildren(...domItems.filter(([, l]) => !q || l.toLowerCase().includes(q)).map(([key, label, cnt]) => {
           const b = el('button', null, 'side-item' + (state.assetDomain === key ? ' active' : ''));
           b.type = 'button';
-          const ic = svgEl('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+          const ic = svgEl('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
           ic.append(svgEl('rect', { x: 4, y: 5, width: 16, height: 14, rx: 3 }), svgEl('path', { d: 'M8 10h8M8 14h5' }));
           b.append(ic, el('span', label, key === 'all' ? '' : 'mono'), el('span', String(cnt), 'side-count'));
-          b.addEventListener('click', () => { state.assetDomain = key; renderAssets(); });
+          b.addEventListener('click', () => {
+            state.assetDomain = key;
+            if (isCompact() && sheetState?.kind === 'asset-dom') closeSheet();
+            renderAssets();
+          });
           return b;
         }));
 
@@ -511,10 +967,9 @@ enum EmbeddedUIScript {
         matBtn.hidden = !showMat;
         if (showMat) {
           const shortSel = state.assetSelected && state.assetSelected.includes('.') ? state.assetSelected.split('.').slice(1).join('.') : state.assetSelected;
-          matBtn.textContent = shortSel ? 'Materialize ' + (shortSel.length > 18 ? shortSel.slice(0, 17) + '...' : shortSel) : (state.assetDomain && state.assetDomain !== 'all' ? 'Materialize ' + state.assetDomain : 'Materialize All');
+          matBtn.textContent = shortSel ? 'Materialize ' + (shortSel.length > 16 ? shortSel.slice(0, 15) + '…' : shortSel) : (state.assetDomain && state.assetDomain !== 'all' ? 'Materialize ' + state.assetDomain : 'Materialize All');
         }
 
-        // Scope nodes cleanly to active domain (plus 1-hop neighbors in River Graph!)
         let list = [...nodes.values()];
         if (state.assetDomain !== 'all') {
           const inDom = new Set(list.filter(n => n.schema === state.assetDomain).map(n => n.id));
@@ -560,6 +1015,7 @@ enum EmbeddedUIScript {
                 state.assetSelected = m.id;
                 tb.querySelectorAll('tr').forEach(row => row.classList.toggle('sel', row === tr));
                 renderSemanticInspector(m);
+                if (isCompact()) openSheet('Metric Inspector', byId('asset-inspector'), { borrow: true, restoreFocus: tr, kind: 'asset-insp' });
               });
             });
             tWrap.replaceChildren(shown.length ? tbl : el('div', 'No semantic entries loaded.', 'empty-state'));
@@ -591,7 +1047,11 @@ enum EmbeddedUIScript {
             const tr = tb.insertRow(); tr.className = 'click' + (a.id === state.assetSelected ? ' sel' : '');
             const tdS = tr.insertCell(); tdS.append(a.freshness ? stInline(a.freshness) : el('span', '-', 'dim'));
             tr.replaceChildren(el('td', a.id, 'mono'), el('td', a.kind, 'muted'), el('td', a.rowCount != null ? fmtCompact(a.rowCount) : '-', 'num'), el('td', a.sizeMB != null && a.sizeMB > 0 ? a.sizeMB.toFixed(1) + ' MB' : '-', 'num muted'), tdS);
-            tr.addEventListener('click', () => { state.assetSelected = a.id; renderAssets(); });
+            tr.addEventListener('click', () => {
+              state.assetSelected = a.id;
+              renderAssets();
+              if (isCompact()) openSheet('Asset Inspector', byId('asset-inspector'), { borrow: true, restoreFocus: tr, kind: 'asset-insp' });
+            });
           });
           tWrap.replaceChildren(list.length ? tbl : el('div', 'No assets in this domain.', 'empty-state'));
         }
@@ -610,8 +1070,13 @@ enum EmbeddedUIScript {
         if (!svg) return;
         const vw = wrap.clientWidth || 760, vh = wrap.clientHeight || 620;
         const sw = Number(svg.getAttribute('width')) || 720, sh = Number(svg.getAttribute('height')) || 360;
-        state.dagZoom = Math.min(1.08, Math.max(0.26, Math.min((vw * 0.94) / sw, (vh * 0.90) / sh)));
-        state.dagPan = { x: Math.max(12, (vw - sw * state.dagZoom) / 2), y: Math.max(16, (vh - sh * state.dagZoom) / 2 - 4) };
+        state.dagZoom = Math.min(1.08, Math.max(0.16, Math.min((vw * 0.94) / sw, (vh * 0.88) / sh)));
+        const scaledW = sw * state.dagZoom;
+        const scaledH = sh * state.dagZoom;
+        state.dagPan = {
+          x: scaledW >= vw ? Math.max(0, (vw - scaledW) / 2) : (vw - scaledW) / 2,
+          y: Math.max(8, (vh - scaledH) / 2 - 4),
+        };
         applyGraphTransform();
       }
 
@@ -692,21 +1157,26 @@ enum EmbeddedUIScript {
           const isSel = n.id === state.assetSelected;
           const isDim = sel && !pathSet.has(n.id);
           const g = svgEl('g', { class: 'river-node' + (isSel ? ' selected' : '') + (isDim ? ' dim' : ''), transform: `translate(${x} ${y})`, tabindex: 0, role: 'button' });
-          g.append(svgEl('rect', { class: 'r-box', width: colW, height: rowH, rx: 12 }));
+          g.append(svgEl('rect', { class: 'r-box', width: colW, height: rowH, rx: 10 }));
           const short = n.label.includes('.') ? n.label.split('.').slice(1).join('.') : n.label;
           const t = svgEl('text', { class: 'r-title r-halo', x: 10, y: 22 });
-          t.textContent = short.length > 16 ? short.slice(0, 15) + '...' : short;
+          t.textContent = short.length > 16 ? short.slice(0, 15) + '…' : short;
           const dotColor = n.freshness === 'stale' ? 'var(--warn-dot)' : (isSel ? 'var(--ok-dot)' : 'var(--ink-3)');
           g.append(svgEl('circle', { cx: colW - 12, cy: 38, r: 3.5, fill: dotColor }));
           const sub = n.rowCount != null ? (n.kind === 'seed' ? 'seed · ' + fmtCompact(n.rowCount) : fmtCompact(n.rowCount) + ' rows') : n.kind;
           const m = svgEl('text', { class: 'r-meta r-halo', x: 10, y: 40 }); m.textContent = sub;
           g.append(t, m);
-          g.addEventListener('click', () => { state.assetSelected = n.id; renderAssets(); });
-          g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); state.assetSelected = n.id; renderAssets(); } });
+          const selectNode = () => {
+            state.assetSelected = n.id;
+            renderAssets();
+            if (isCompact()) openSheet('Asset Inspector', byId('asset-inspector'), { borrow: true, restoreFocus: g, kind: 'asset-insp' });
+          };
+          g.addEventListener('click', selectNode);
+          g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNode(); } });
           svg.append(g);
         });
         mount.replaceChildren(svg);
-        byId('asset-graph-note').textContent = `${state.assetDomain}: ${list.length} assets. Click any node to trace flow.`;
+        byId('asset-graph-note').textContent = `${state.assetDomain}: ${list.length} assets. Tap any node to trace flow.`;
         fitGraph();
       }
 
@@ -732,12 +1202,12 @@ enum EmbeddedUIScript {
         const a = state.assetSelected ? nodes.get(state.assetSelected) : null;
         if (!a) { emptyBox(insp, 'Asset Inspector', 'Select any node or table to inspect freshness, storage stats, SQL, and lineage.'); return; }
         const top = el('div', null, 'insp-top');
-        const left = el('div'); left.style.display = 'flex'; left.style.gap = '10px'; left.style.alignItems = 'center';
+        const left = el('div'); left.style.display = 'flex'; left.style.gap = '10px'; left.style.alignItems = 'center'; left.style.minWidth = '0';
         const ic = el('div', null, 'insp-icon');
-        const isvg = svgEl('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6' });
+        const isvg = svgEl('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'aria-hidden': 'true' });
         isvg.append(svgEl('rect', { x: 4, y: 4, width: 16, height: 16, rx: 3 }), svgEl('path', { d: 'M4 10h16M10 4v16' }));
         ic.append(isvg);
-        const meta = el('div');
+        const meta = el('div'); meta.style.minWidth = '0';
         meta.append(el('div', a.id, 'insp-name'), a.freshness ? stInline(a.freshness) : el('span', a.kind, 'muted'));
         left.append(ic, meta);
         top.append(left);
@@ -814,28 +1284,17 @@ enum EmbeddedUIScript {
         try { state.auditResults = await api('audits/run', { method: 'POST' }); renderAssets(); toast('Evaluated ' + state.auditResults.length + ' audits'); }
         catch (e) { toast(e.message, true); }
       });
-      byId('g-in').addEventListener('click', () => { state.dagZoom = Math.min(2.2, state.dagZoom * 1.16); applyGraphTransform(); });
-      byId('g-out').addEventListener('click', () => { state.dagZoom = Math.max(0.24, state.dagZoom / 1.16); applyGraphTransform(); });
+      byId('g-in').addEventListener('click', () => { state.dagZoom = Math.min(2.4, state.dagZoom * 1.16); applyGraphTransform(); });
+      byId('g-out').addEventListener('click', () => { state.dagZoom = Math.max(0.16, state.dagZoom / 1.16); applyGraphTransform(); });
       byId('g-fit').addEventListener('click', fitGraph);
 
-      let panStart = null;
-      byId('asset-graph-wrap').addEventListener('pointerdown', e => {
-        if (e.target.closest('.river-node') || e.target.closest('.graph-hud')) return;
-        panStart = { x: e.clientX - state.dagPan.x, y: e.clientY - state.dagPan.y };
-        byId('asset-graph-wrap').classList.add('panning');
-      });
-      window.addEventListener('pointermove', e => {
-        if (!panStart) return;
-        state.dagPan.x = e.clientX - panStart.x; state.dagPan.y = e.clientY - panStart.y;
-        applyGraphTransform();
-      });
-      window.addEventListener('pointerup', () => { panStart = null; byId('asset-graph-wrap').classList.remove('panning'); });
-      byId('asset-graph-wrap').addEventListener('wheel', e => {
-        if (!(e.metaKey || e.ctrlKey)) return;
-        e.preventDefault();
-        state.dagZoom = Math.min(2.2, Math.max(0.24, state.dagZoom * (e.deltaY < 0 ? 1.12 : 0.89)));
-        applyGraphTransform();
-      }, { passive: false });
+      attachPinchPan(
+        byId('asset-graph-wrap'),
+        () => ({ zoom: state.dagZoom, pan: state.dagPan }),
+        (z, p) => { state.dagZoom = z; state.dagPan = p; applyGraphTransform(); },
+        { min: 0.16, max: 2.4 },
+        { onFit: fitGraph }
+      );
 
       // 3. WORKBENCH (DOM-safe syntax highlighting, zero template injection)
       const SQL_KW = new Set(['SELECT','FROM','JOIN','LEFT','RIGHT','INNER','OUTER','CROSS','ON','WHERE','AND','OR','NOT','IN','IS','NULL','GROUP','BY','ORDER','DESC','ASC','AS','OVER','PARTITION','LIMIT','OFFSET','WITH','UNION','ALL','DISTINCT','CASE','WHEN','THEN','ELSE','END','HAVING','DECLARE','WITHOUT','CAST','TRUE','FALSE']);
@@ -928,6 +1387,7 @@ enum EmbeddedUIScript {
                 byId('wb-textarea').value = `SELECT * FROM ${quoteIdent(s.name)}.${quoteIdent(t.name)} LIMIT 50;`;
                 state.wbTabs[state.wbTabIdx].sql = byId('wb-textarea').value;
                 saveWbTabs(); syncHighlight();
+                if (isCompact() && sheetState?.kind === 'wb-schemas') closeSheet();
               });
               row.append(el('span', isV ? 'V' : 'T', 'cat-badge' + (isV ? ' v' : '')), b);
               sub.append(row);
@@ -940,7 +1400,9 @@ enum EmbeddedUIScript {
                     const cb = el('button', `${c.name}: ${c.type}`, 'cat-col'); cb.type = 'button';
                     cb.addEventListener('click', () => {
                       const ta = byId('wb-textarea'); ta.setRangeText(quoteIdent(c.name), ta.selectionStart, ta.selectionEnd, 'end');
-                      state.wbTabs[state.wbTabIdx].sql = ta.value; saveWbTabs(); syncHighlight(); ta.focus();
+                      state.wbTabs[state.wbTabIdx].sql = ta.value; saveWbTabs(); syncHighlight();
+                      if (isCompact() && sheetState?.kind === 'wb-schemas') closeSheet();
+                      else ta.focus();
                     });
                     colsWrap.append(cb);
                   });
@@ -960,7 +1422,8 @@ enum EmbeddedUIScript {
             const b = el('button', null, 'wb-tab' + (i === state.wbTabIdx ? ' active' : '')); b.type = 'button';
             b.append(el('span', t.title));
             if (state.wbTabs.length > 1) {
-              const x = el('span', 'x', 'wb-tab-x');
+              const x = el('span', '×', 'wb-tab-x');
+              x.setAttribute('aria-label', 'Close ' + t.title);
               x.addEventListener('click', ev => { ev.stopPropagation(); state.wbTabs.splice(i, 1); state.wbTabIdx = Math.min(state.wbTabIdx, state.wbTabs.length - 1); saveWbTabs(); renderWbTabs(); });
               b.append(x);
             }
@@ -968,7 +1431,7 @@ enum EmbeddedUIScript {
             return b;
           }),
           (() => {
-            const add = el('button', '+', 'wb-tab'); add.type = 'button';
+            const add = el('button', '+', 'wb-tab'); add.type = 'button'; add.setAttribute('aria-label', 'New query tab');
             add.addEventListener('click', () => { state.wbTabs[state.wbTabIdx].sql = byId('wb-textarea').value; state.wbTabs.push({ title: `query_${state.wbTabs.length + 1}.sql`, sql: '' }); state.wbTabIdx = state.wbTabs.length - 1; saveWbTabs(); renderWbTabs(); byId('wb-textarea').focus(); });
             return add;
           })()
@@ -977,7 +1440,7 @@ enum EmbeddedUIScript {
         syncHighlight();
       }
 
-      // DuckDB 2.0 + 1.x EXPLAIN parser helpers
+      // EXPLAIN parser helpers
       const opName = n => String(n?.operator_name || n?.type || n?.name || 'OPERATOR');
       const opTime = n => { const v = Number(n?.operator_timing ?? n?.timing ?? 0); return Number.isFinite(v) && v > 0 ? v : 0; };
       const opRows = n => {
@@ -1010,6 +1473,17 @@ enum EmbeddedUIScript {
         };
         roots.forEach(r => walk(r, 0, -1));
         return out;
+      }
+      function buildOperatorCard(op, sumT) {
+        const card = el('div'); card.style.display = 'flex'; card.style.flexDirection = 'column'; card.style.gap = '10px';
+        const t = opTime(op.node);
+        const rowsN = opRows(op.node);
+        const kv = el('div', null, 'kv-rows');
+        [['Time', t > 0 ? (t * 1000).toFixed(2) + ' ms' : '-'], ['Share', t > 0 ? ((t / sumT) * 100).toFixed(1) + '%' : 'plan only'], ['Rows', rowsN != null ? fmtNum(rowsN) : '-'], ['Depth', String(op.depth)]].forEach(([k, v]) => {
+          const r = el('div', null, 'kv-row'); r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono')); kv.append(r);
+        });
+        card.append(el('div', 'Operator: ' + opName(op.node), 'insp-name'), kv, el('pre', JSON.stringify(op.node.extra_info || {}, null, 2), 'sql-preview'));
+        return card;
       }
 
       function renderWbLower() {
@@ -1102,33 +1576,37 @@ enum EmbeddedUIScript {
         const peakRows = Math.max(1, ...flat.map(r => opRows(r.node) || 0));
 
         const main = el('div', null, 'wb-lower-main');
-        const opCard = el('aside', null, 'op-insp glass');
-        const op = flat[state.wbOpIdx];
-        const t = opTime(op.node);
-        const rowsN = opRows(op.node);
-        const kv = el('div', null, 'kv-rows');
-        [['Time', t > 0 ? (t * 1000).toFixed(2) + ' ms' : '-'], ['Share', t > 0 ? ((t / sumT) * 100).toFixed(1) + '%' : 'plan only'], ['Rows', rowsN != null ? fmtNum(rowsN) : '-'], ['Depth', String(op.depth)]].forEach(([k, v]) => {
-          const r = el('div', null, 'kv-row'); r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono')); kv.append(r);
-        });
-        opCard.replaceChildren(el('div', 'Operator: ' + opName(op.node), 'insp-name'), kv, el('pre', JSON.stringify(op.node.extra_info || {}, null, 2), 'sql-preview'));
+        const opCard = el('aside', null, 'op-insp');
+        opCard.replaceChildren(buildOperatorCard(flat[state.wbOpIdx], sumT));
 
         if (state.wbOut === 'tree') {
+          const compact = isMobile();
           flat.forEach((item, idx) => {
             const nm = opName(item.node), up = nm.toUpperCase();
             const cls = (up.includes('SCAN') || up.includes('DUCKDB_')) ? 'scan' : up.includes('JOIN') ? 'join' : (up.includes('GROUP') || up.includes('AGG')) ? 'agg' : up.includes('FILTER') ? 'filter' : '';
             const b = el('button', null, 'exp-row' + (idx === state.wbOpIdx ? ' sel' : '')); b.type = 'button';
             const left = el('div', null, 'exp-tree-cell');
-            const ind = el('span'); ind.style.paddingLeft = (item.depth * 18) + 'px'; ind.style.display = 'inline-flex';
+            const ind = el('span'); ind.style.paddingLeft = (item.depth * (compact ? 10 : 18)) + 'px'; ind.style.display = 'inline-flex';
             if (item.depth > 0) ind.append(el('span', null, 'exp-elbow'));
             left.append(ind, el('span', nm, 'exp-op ' + cls), el('span', opNote(item.node), 'exp-note'));
             const rn = opRows(item.node), tm = opTime(item.node);
-            const rCol = el('div', rn != null ? fmtCompact(rn) + ' rows' : '-', 'muted num'); rCol.style.textAlign = 'right'; rCol.style.fontSize = 'var(--text-sub)';
+            const rCol = el('div', rn != null ? fmtCompact(rn) + ' rows' : '-', 'muted num'); rCol.style.textAlign = compact ? 'left' : 'right'; rCol.style.fontSize = 'var(--text-sub)';
             const tc = el('div'); tc.style.display = 'flex'; tc.style.alignItems = 'center'; tc.style.gap = '8px'; tc.style.justifyContent = 'flex-end';
             const bar = el('div', null, 'exp-bar'); const fill = el('div', null, 'exp-fill' + (tm > 0 && tm === maxT ? ' hot' : ''));
             fill.style.width = (tm > 0 ? Math.max(5, Math.round((tm / maxT) * 100)) : 3) + '%'; bar.append(fill);
             tc.append(bar, el('span', tm > 0 ? (tm * 1000).toFixed(2) + ' ms' : '-', 'num'));
-            b.append(left, rCol, tc);
-            b.addEventListener('click', () => { state.wbOpIdx = idx; renderWbLower(); });
+            if (compact) {
+              const metrics = el('div', null, 'exp-metrics');
+              metrics.append(rCol, tc);
+              b.append(left, metrics);
+            } else {
+              b.append(left, rCol, tc);
+            }
+            b.addEventListener('click', () => {
+              state.wbOpIdx = idx;
+              renderWbLower();
+              if (isCompact()) openSheet('Operator Details', buildOperatorCard(item, sumT), { restoreFocus: b, kind: 'wb-op' });
+            });
             main.append(b);
           });
         } else {
@@ -1156,7 +1634,11 @@ enum EmbeddedUIScript {
             const tt = svgEl('text', { class: 'r-title', x: 10, y: 19 }); tt.textContent = opName(r.node);
             const mm = svgEl('text', { class: 'r-meta', x: 10, y: 34 }); mm.textContent = `${tm > 0 ? (tm * 1000).toFixed(2) + ' ms · ' : ''}${rn != null ? fmtCompact(rn) + ' rows' : ''}`;
             g.append(tt, mm);
-            g.addEventListener('click', () => { state.wbOpIdx = i; renderWbLower(); });
+            g.addEventListener('click', () => {
+              state.wbOpIdx = i;
+              renderWbLower();
+              if (isCompact()) openSheet('Operator Details', buildOperatorCard(r, sumT), { restoreFocus: g, kind: 'wb-op' });
+            });
             svg.append(g);
           });
           main.append(svg);
@@ -1173,7 +1655,7 @@ enum EmbeddedUIScript {
 
       async function runWbSQL() {
         const sql = byId('wb-textarea').value;
-        byId('wb-receipt').textContent = 'Running...';
+        byId('wb-receipt').textContent = 'Running…';
         byId('sql-completions').hidden = true;
         try {
           const res = await api('sql', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sql, max_rows: Number(state.wbLimit) || 100 }) });
@@ -1197,7 +1679,7 @@ enum EmbeddedUIScript {
       }
       async function runWbExplain(analyze, outMode = 'tree') {
         const sql = byId('wb-textarea').value.trim() || 'SELECT table_schema, count(*) AS cnt FROM information_schema.tables GROUP BY 1';
-        byId('wb-receipt').textContent = analyze ? 'Analyzing...' : 'Planning...';
+        byId('wb-receipt').textContent = analyze ? 'Analyzing…' : 'Planning…';
         try {
           const res = await api('sql/explain', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sql, analyze: Boolean(analyze) }) });
           state.wbExplainResult = res; state.wbOpIdx = 0; state.wbOut = outMode;
@@ -1292,68 +1774,10 @@ enum EmbeddedUIScript {
       });
 
       // 4. PIPELINES
-      function renderPipelines() {
-        const pools = [...new Set(state.jobs.map(j => j.pool).filter(Boolean))].sort();
-        mountListbox(byId('pipe-pool-lb'), [{ value: '', label: 'All' }, ...pools.map(p => ({ value: p, label: p }))], state.pipePool, v => { state.pipePool = v; renderPipelines(); }, 'Pool');
-        const q = (state.pipeSearch || '').toLowerCase();
-        const byJob = new Map();
-        activeConfiguredRuns().forEach(r => { if (!byJob.has(r.jobID)) byJob.set(r.jobID, []); byJob.get(r.jobID).push(r); });
-        const list = state.jobs.filter(j => (!state.pipePool || j.pool === state.pipePool) && (!q || j.id.toLowerCase().includes(q)));
-        const codeFor = st => st === 'succeeded' ? 'ok' : (st === 'failed' || st === 'timed_out') ? 'err' : st === 'running' ? 'run' : 'skip';
-
-        if (!state.pipeSelJobId && list[0]) {
-          state.pipeSelJobId = list[0].id;
-          state.pipeSelRun = (byJob.get(list[0].id) || [])[0] || null;
-        }
-        const tbl = el('table', null, 'dt');
-        const hr = tbl.createTHead().insertRow();
-        ['Pipeline', 'Pool', 'Schedule', state.pipeMode === 'cells' ? 'Recent runs' : 'Duration trend', 'State', 'Action'].forEach(h => hr.append(el('th', h)));
-        const tb = tbl.createTBody();
-        const SLOTS = 14;
-        list.forEach(j => {
-          const hist = (byJob.get(j.id) || []).slice(0, SLOTS).reverse();
-          const pad = Array(Math.max(0, SLOTS - hist.length)).fill(null).concat(hist);
-          const tr = tb.insertRow(); tr.className = 'click' + (state.pipeSelJobId === j.id ? ' sel' : '');
-          const strip = el('div'); strip.style.display = 'flex'; strip.style.gap = '4px'; strip.style.alignItems = state.pipeMode === 'bars' ? 'flex-end' : 'center'; strip.style.height = '18px';
-          const maxD = Math.max(100, ...hist.map(r => Number(r.durationMs || 0)));
-          pad.forEach(r => {
-            const st = r ? codeFor(r.status) : 'skip';
-            const btn = el('button', null, (state.pipeMode === 'cells' ? 'm-dot ' : 'm-bar ') + st); btn.type = 'button';
-            if (state.pipeMode === 'bars') btn.style.height = r ? Math.max(4, Math.round(4 + (Math.sqrt(Math.max(0, Number(r.durationMs || 0))) / Math.sqrt(maxD)) * 14)) + 'px' : '3px';
-            if (r) {
-              btn.addEventListener('mouseenter', e => showTip(e, `${j.id} | ${shortClock(r.startedAt)} | ${r.status} | ${fmtDur(r.durationMs)}`));
-              btn.addEventListener('mouseleave', hideTip);
-              btn.addEventListener('click', e => { e.stopPropagation(); state.pipeSelJobId = j.id; state.pipeSelRun = r; renderPipelines(); });
-            } else btn.disabled = true;
-            strip.append(btn);
-          });
-          const tdS = tr.insertCell(); tdS.append(strip);
-          const sw = el('button', null, 'sw' + (j.enabled !== false ? ' on' : '')); sw.type = 'button';
-          sw.append(el('span', null, 'sw-track'), el('span', j.enabled !== false ? 'On' : 'Off'));
-          sw.addEventListener('click', async e => {
-            e.stopPropagation(); sw.disabled = true;
-            try { const up = await api('jobs/' + encodeURIComponent(j.id) + '/toggle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: j.enabled === false }) }); j.enabled = up.enabled; renderPipelines(); toast(j.id + (up.enabled ? ' enabled' : ' paused')); }
-            catch (err) { toast(err.message, true); } finally { sw.disabled = false; }
-          });
-          const tdSw = tr.insertCell(); tdSw.append(sw);
-          const trig = el('button', 'Trigger', 'btn capsule sm'); trig.type = 'button'; trig.disabled = j.enabled === false;
-          trig.addEventListener('click', async e => {
-            e.stopPropagation(); trig.disabled = true;
-            try {
-              const run = await api('jobs/' + encodeURIComponent(j.id) + '/trigger', { method: 'POST' });
-              state.pipeSelJobId = j.id; state.pipeSelRun = run;
-              toast(j.id + ': ' + run.status); loaders.pipelines();
-            } catch (err) { toast(err.message, true); } finally { trig.disabled = j.enabled === false; }
-          });
-          const tdA = tr.insertCell(); tdA.append(trig);
-          tr.replaceChildren(el('td', j.id, 'mono'), el('td', j.pool || '-', 'muted'), el('td', j.schedule || 'manual', 'mono dim'), tdS, tdSw, tdA);
-          tr.addEventListener('click', () => { state.pipeSelJobId = j.id; state.pipeSelRun = hist.length ? hist[hist.length - 1] : null; renderPipelines(); });
-        });
-        byId('pipe-matrix').replaceChildren(list.length ? tbl : el('div', 'No pipelines match.', 'empty-state'));
-
+      function renderPipeInspector(byJob) {
         const insp = byId('pipe-inspector');
         const job = state.jobs.find(j => j.id === state.pipeSelJobId);
-        if (!job) { emptyBox(insp, 'Run Inspector', 'Click any pipeline row or matrix cell to inspect logs.'); return; }
+        if (!job) { emptyBox(insp, 'Run Inspector', 'Click any pipeline row or card to inspect logs.'); return; }
         const run = (state.pipeSelRun && state.pipeSelRun.jobID === job.id) ? state.pipeSelRun : ((byJob.get(job.id) || [])[0] || null);
         const parts = [el('div', job.id, 'insp-name')];
         if (run) parts.push(stInline(run.status));
@@ -1400,17 +1824,131 @@ enum EmbeddedUIScript {
         }
         const foot = el('div', null, 'insp-foot');
         const trigNow = el('button', run?.status === 'failed' ? 'Retry Run' : 'Trigger Now', 'btn prominent sm'); trigNow.type = 'button';
+        trigNow.disabled = job.enabled === false;
         trigNow.addEventListener('click', async () => {
           trigNow.disabled = true;
           try {
             const r = await api('jobs/' + encodeURIComponent(job.id) + '/trigger', { method: 'POST' });
             state.pipeSelJobId = job.id; state.pipeSelRun = r;
             toast(job.id + ': ' + r.status); loaders.pipelines();
-          } catch (e) { toast(e.message, true); } finally { trigNow.disabled = false; }
+          } catch (e) { toast(e.message, true); } finally { trigNow.disabled = job.enabled === false; }
         });
         foot.append(trigNow); parts.push(foot);
         insp.replaceChildren(...parts);
       }
+
+      function renderPipelines() {
+        const pools = [...new Set(state.jobs.map(j => j.pool).filter(Boolean))].sort();
+        mountListbox(byId('pipe-pool-lb'), [{ value: '', label: 'All' }, ...pools.map(p => ({ value: p, label: p }))], state.pipePool, v => { state.pipePool = v; renderPipelines(); }, 'Pool');
+        const q = (state.pipeSearch || '').toLowerCase();
+        const byJob = new Map();
+        activeConfiguredRuns().forEach(r => { if (!byJob.has(r.jobID)) byJob.set(r.jobID, []); byJob.get(r.jobID).push(r); });
+        const list = state.jobs.filter(j => (!state.pipePool || j.pool === state.pipePool) && (!q || j.id.toLowerCase().includes(q)));
+
+        if (!state.pipeSelJobId && list[0]) {
+          state.pipeSelJobId = list[0].id;
+          state.pipeSelRun = (byJob.get(list[0].id) || [])[0] || null;
+        }
+        const host = byId('pipe-matrix');
+        if (!list.length) {
+          host.classList.remove('card-mode');
+          host.replaceChildren(el('div', 'No pipelines match.', 'empty-state'));
+          renderPipeInspector(byJob);
+          return;
+        }
+
+        const makeToggle = j => {
+          const sw = el('button', null, 'sw' + (j.enabled !== false ? ' on' : '')); sw.type = 'button';
+          sw.setAttribute('aria-label', (j.enabled !== false ? 'Pause ' : 'Enable ') + j.id);
+          sw.append(el('span', null, 'sw-track'), el('span', j.enabled !== false ? 'On' : 'Off'));
+          sw.addEventListener('click', async e => {
+            e.stopPropagation(); sw.disabled = true;
+            try {
+              const up = await api('jobs/' + encodeURIComponent(j.id) + '/toggle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: j.enabled === false }) });
+              j.enabled = up.enabled; renderPipelines(); toast(j.id + (up.enabled ? ' enabled' : ' paused'));
+            } catch (err) { toast(err.message, true); } finally { sw.disabled = false; }
+          });
+          return sw;
+        };
+
+        if (isMobile()) {
+          host.classList.add('card-mode');
+          const cards = el('div', null, 'pipe-cards');
+          list.forEach(j => {
+            const hist = (byJob.get(j.id) || []).slice(0, 10).reverse();
+            const card = el('div', null, 'pipe-card click' + (state.pipeSelJobId === j.id ? ' sel' : ''));
+            card.setAttribute('role', 'button');
+            card.tabIndex = 0;
+            const top = el('div', null, 'pipe-card-top');
+            top.append(el('span', j.id, 'pipe-card-title'), makeToggle(j));
+            const meta = el('div', null, 'pipe-card-meta');
+            const info = el('span', `${j.pool || 'default'} · ${j.schedule || 'manual'}`, 'mono');
+            meta.append(info, buildCompactStrip(hist, state.pipeMode, 10));
+            card.append(top, meta);
+            const openRow = () => {
+              state.pipeSelJobId = j.id;
+              state.pipeSelRun = hist.length ? hist[hist.length - 1] : null;
+              renderPipelines();
+              openSheet('Run Inspector', byId('pipe-inspector'), { borrow: true, restoreFocus: card, kind: 'pipe-insp' });
+            };
+            card.addEventListener('click', openRow);
+            card.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openRow(); } });
+            cards.append(card);
+          });
+          host.replaceChildren(cards);
+          renderPipeInspector(byJob);
+          return;
+        }
+
+        host.classList.remove('card-mode');
+        const tbl = el('table', null, 'dt');
+        const hr = tbl.createTHead().insertRow();
+        ['Pipeline', 'Pool', 'Schedule', state.pipeMode === 'cells' ? 'Recent runs' : 'Duration trend', 'State', 'Action'].forEach(h => hr.append(el('th', h)));
+        const tb = tbl.createTBody();
+        const SLOTS = 14;
+        list.forEach(j => {
+          const hist = (byJob.get(j.id) || []).slice(0, SLOTS).reverse();
+          const pad = Array(Math.max(0, SLOTS - hist.length)).fill(null).concat(hist);
+          const tr = tb.insertRow(); tr.className = 'click' + (state.pipeSelJobId === j.id ? ' sel' : '');
+          const strip = el('div'); strip.style.display = 'flex'; strip.style.gap = '4px'; strip.style.alignItems = state.pipeMode === 'bars' ? 'flex-end' : 'center'; strip.style.height = '18px';
+          const maxD = Math.max(100, ...hist.map(r => Number(r.durationMs || 0)));
+          pad.forEach(r => {
+            const st = r ? codeForRun(r.status) : 'skip';
+            const btn = el('button', null, (state.pipeMode === 'cells' ? 'm-dot ' : 'm-bar ') + st); btn.type = 'button';
+            if (state.pipeMode === 'bars') btn.style.height = r ? Math.max(4, Math.round(4 + (Math.sqrt(Math.max(0, Number(r.durationMs || 0))) / Math.sqrt(maxD)) * 14)) + 'px' : '3px';
+            if (r) {
+              btn.setAttribute('aria-label', `${j.id} ${r.status}`);
+              btn.addEventListener('mouseenter', e => showTip(e, `${j.id} | ${shortClock(r.startedAt)} | ${r.status} | ${fmtDur(r.durationMs)}`));
+              btn.addEventListener('mouseleave', hideTip);
+              btn.addEventListener('click', e => {
+                e.stopPropagation(); state.pipeSelJobId = j.id; state.pipeSelRun = r; renderPipelines();
+                if (isCompact()) openSheet('Run Inspector', byId('pipe-inspector'), { borrow: true, restoreFocus: btn, kind: 'pipe-insp' });
+              });
+            } else { btn.disabled = true; btn.setAttribute('aria-label', 'No run'); }
+            strip.append(btn);
+          });
+          const tdS = tr.insertCell(); tdS.append(strip);
+          const tdSw = tr.insertCell(); tdSw.append(makeToggle(j));
+          const trig = el('button', 'Trigger', 'btn capsule sm'); trig.type = 'button'; trig.disabled = j.enabled === false;
+          trig.addEventListener('click', async e => {
+            e.stopPropagation(); trig.disabled = true;
+            try {
+              const run = await api('jobs/' + encodeURIComponent(j.id) + '/trigger', { method: 'POST' });
+              state.pipeSelJobId = j.id; state.pipeSelRun = run;
+              toast(j.id + ': ' + run.status); loaders.pipelines();
+            } catch (err) { toast(err.message, true); } finally { trig.disabled = j.enabled === false; }
+          });
+          const tdA = tr.insertCell(); tdA.append(trig);
+          tr.replaceChildren(el('td', j.id, 'mono'), el('td', j.pool || '-', 'muted'), el('td', j.schedule || 'manual', 'mono dim'), tdS, tdSw, tdA);
+          tr.addEventListener('click', () => {
+            state.pipeSelJobId = j.id; state.pipeSelRun = hist.length ? hist[hist.length - 1] : null; renderPipelines();
+            if (isCompact()) openSheet('Run Inspector', byId('pipe-inspector'), { borrow: true, restoreFocus: tr, kind: 'pipe-insp' });
+          });
+        });
+        host.replaceChildren(tbl);
+        renderPipeInspector(byJob);
+      }
+
       byId('pipe-mode').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { state.pipeMode = b.dataset.mode; byId('pipe-mode').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b)); renderPipelines(); }));
       byId('pipe-search').addEventListener('input', e => { state.pipeSearch = e.target.value; renderPipelines(); });
       byId('pipe-run-all').addEventListener('click', () => {
@@ -1428,12 +1966,12 @@ enum EmbeddedUIScript {
         openDrawer('Run All Pipelines', box);
       });
 
-      // 5. MEMORY (Faceted Qdrant/File Store + Interactive Relationship Graph + DOM-Safe Markdown Reader)
+      // 5. MEMORY (Faceted Store + Interactive Relationship Graph + Safe Markdown Reader)
       let memTimer;
       const memNsLabel = ns => {
         const parts = String(ns).split('/').filter(Boolean);
         if (parts.length <= 2 || ns.length <= 24) return ns;
-        return '.../' + parts.slice(-2).join('/');
+        return '…/' + parts.slice(-2).join('/');
       };
 
       function appendInlineMd(parent, text) {
@@ -1471,12 +2009,8 @@ enum EmbeddedUIScript {
             continue;
           }
           const hm = line.match(/^(#{1,4})\s+(.*)$/);
-          if (hm) {
-            const h = el('h' + hm[1].length); appendInlineMd(h, hm[2]); root.append(h); i++; continue;
-          }
-          if (/^>\s?/.test(line)) {
-            const bq = el('blockquote'); appendInlineMd(bq, line.replace(/^>\s?/, '')); root.append(bq); i++; continue;
-          }
+          if (hm) { const h = el('h' + hm[1].length); appendInlineMd(h, hm[2]); root.append(h); i++; continue; }
+          if (/^>\s?/.test(line)) { const bq = el('blockquote'); appendInlineMd(bq, line.replace(/^>\s?/, '')); root.append(bq); i++; continue; }
           if (/^[-*]\s+/.test(line)) {
             const ul = el('ul');
             while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
@@ -1509,7 +2043,7 @@ enum EmbeddedUIScript {
         if (!svg) return;
         const vw = wrap.clientWidth || 720, vh = wrap.clientHeight || 560;
         const sw = Number(svg.getAttribute('width')) || 720, sh = Number(svg.getAttribute('height')) || 520;
-        state.memGraphZoom = Math.min(1.15, Math.max(0.28, Math.min((vw * 0.95) / sw, (vh * 0.91) / sh)));
+        state.memGraphZoom = Math.min(1.15, Math.max(0.24, Math.min((vw * 0.94) / sw, (vh * 0.88) / sh)));
         state.memGraphPan = { x: (vw - sw * state.memGraphZoom) / 2, y: (vh - sh * state.memGraphZoom) / 2 + 12 };
         applyMemGraphTransform();
       }
@@ -1523,7 +2057,6 @@ enum EmbeddedUIScript {
           byId('mem-graph-note').textContent = '';
           return;
         }
-        // Space concentric elliptical rings with explicit radial separation so boxes never overlap.
         const allMems = g.nodes.filter(n => n.kind === 'memory');
         const mems = state.memGraphFocus ? allMems : allMems.slice(0, 24);
         const keptIds = new Set(mems.map(m => m.id));
@@ -1605,8 +2138,12 @@ enum EmbeddedUIScript {
           grp.addEventListener('mouseenter', ev => showTip(ev, `${n.kind}: ${n.label}${n.namespace ? ' · ' + n.namespace : ''}`));
           grp.addEventListener('mouseleave', hideTip);
           grp.addEventListener('click', () => {
-            if (n.kind === 'memory') { state.memSelectedId = n.id; loadMemoryDetail(n.id, n.collection); renderMemoryGraph(); }
-            else if (n.kind === 'evidence') {
+            if (n.kind === 'memory') {
+              state.memSelectedId = n.id;
+              loadMemoryDetail(n.id, n.collection);
+              renderMemoryGraph();
+              if (isCompact()) openSheet('Memory Reader', byId('mem-inspector'), { borrow: true, restoreFocus: grp, kind: 'mem-reader' });
+            } else if (n.kind === 'evidence') {
               const id = String(n.label).replace(/^doc:/, '').replaceAll("'", "''");
               openInWorkbench(`SELECT document_id, digest, kind FROM raw.docs__evidence WHERE document_id = '${id}';`, 'evidence.sql');
             }
@@ -1614,8 +2151,14 @@ enum EmbeddedUIScript {
           svg.append(grp);
         });
         mount.replaceChildren(svg);
-        byId('mem-graph-note').textContent = `${pos.size} nodes · ${visEdges.length} edges${allMems.length > mems.length ? ` (top ${mems.length} of ${allMems.length})` : ''}. Click a node to inspect.`;
+        byId('mem-graph-note').textContent = `${pos.size} nodes · ${visEdges.length} edges${allMems.length > mems.length ? ` (top ${mems.length} of ${allMems.length})` : ''}. Tap a node to inspect.`;
         fitMemGraph();
+      }
+
+      function syncMemFilterBadge() {
+        const count = [state.memCol, state.memNs, state.memTag, state.memKind, state.memSearch].filter(Boolean).length;
+        const btn = byId('mem-filters-btn');
+        if (btn) btn.textContent = count > 0 ? `Filters (${count})` : 'Filters';
       }
 
       function renderMemoryFacets() {
@@ -1623,6 +2166,7 @@ enum EmbeddedUIScript {
         const hasFilter = Boolean(state.memCol || state.memNs || state.memTag || state.memKind || state.memSearch);
         byId('mem-clear-filters').hidden = !hasFilter;
         byId('mem-search-clear').hidden = !state.memSearch;
+        syncMemFilterBadge();
 
         const colWrap = byId('mem-col-pills');
         const cols = f?.collections || [];
@@ -1639,8 +2183,6 @@ enum EmbeddedUIScript {
           const ub = el('button', `Unlock (${state.memLockedCols.length})`, 'mem-pill lock'); ub.type = 'button';
           ub.addEventListener('click', openUnlockDrawer);
           colButtons.push(ub);
-        } else if (state.memLockedCols.length === 0 && state.memUnlocked) {
-          // Loopback or unlocked session
         }
         colWrap.replaceChildren(...colButtons);
 
@@ -1745,11 +2287,14 @@ enum EmbeddedUIScript {
           parts.push(nh, nlist);
         }
 
-        const foot = el('div', null, 'insp-foot'); foot.style.flexWrap = 'wrap';
+        const foot = el('div', null, 'insp-foot');
         const editBtn = el('button', 'Edit', 'btn sm'); editBtn.type = 'button'; editBtn.addEventListener('click', () => openMemoryEditDrawer(m));
         const linkBtn = el('button', 'Link', 'btn sm'); linkBtn.type = 'button'; linkBtn.addEventListener('click', () => openMemoryLinkDrawer(m));
         const graphBtn = el('button', 'Show in Graph', 'btn sm'); graphBtn.type = 'button';
-        graphBtn.addEventListener('click', () => { state.memView = 'graph'; state.memGraphFocus = m.id; state.memSelectedId = m.id; renderMemory(); });
+        graphBtn.addEventListener('click', () => {
+          if (sheetState?.kind === 'mem-reader') closeSheet(true);
+          state.memView = 'graph'; state.memGraphFocus = m.id; state.memSelectedId = m.id; renderMemory();
+        });
         const archBtn = el('button', m.archived ? 'Restore' : 'Archive', m.archived ? 'btn prominent sm' : 'btn danger sm'); archBtn.type = 'button';
         archBtn.addEventListener('click', () => { state.memConfirmId = m.id; renderMemoryInspector(detail); });
         foot.append(editBtn, linkBtn, graphBtn, archBtn);
@@ -1782,7 +2327,7 @@ enum EmbeddedUIScript {
         const cL = el('label', 'Content (Markdown)', 'field'); const cnt = el('textarea', null, 'input mono'); cnt.rows = 6; cnt.required = true; cL.append(cnt);
         const tgL = el('label', 'Tags (comma-separated)', 'field'); const tg = el('input', null, 'input'); tg.placeholder = 'ops, architecture'; tgL.append(tg);
         const rkL = el('div', null, 'field'); rkL.append(el('span', 'Kind')); const rkH = el('div'); const rkLB = mountListbox(rkH, ['record', 'state', 'history'].map(k => ({ value: k, label: k })), 'record', () => {}); rkL.append(rkH);
-        const evL = el('label', 'Evidence Ref (optional)', 'field'); const ev = el('input', null, 'input mono'); ev.placeholder = 'doc:...'; evL.append(ev);
+        const evL = el('label', 'Evidence Ref (optional)', 'field'); const ev = el('input', null, 'input mono'); ev.placeholder = 'doc:…'; evL.append(ev);
         const sub = el('button', 'Create Memory', 'btn prominent sm'); sub.type = 'submit';
         f.append(colL, nsL, tiL, cL, tgL, rkL, evL, sub);
         f.addEventListener('submit', async e => {
@@ -1855,18 +2400,45 @@ enum EmbeddedUIScript {
         openDrawer('Link Memory', f);
       }
 
+      function purgeRuntimeCache() {
+        try {
+          navigator.serviceWorker?.controller?.postMessage({ type: 'PURGE_RUNTIME' });
+        } catch (_) {}
+      }
+
+      async function lockMemory() {
+        try {
+          await api('memory/lock', { method: 'POST' });
+          state.memUnlockedViaToken = false;
+          purgeRuntimeCache();
+          toast('Private collections locked');
+          renderMemory();
+        } catch (err) { toast(err.message, true); }
+      }
+
       function openUnlockDrawer() {
         const f = el('form'); f.style.display = 'flex'; f.style.flexDirection = 'column'; f.style.gap = '12px';
         f.append(el('p', 'Enter your unlock token to view private memory collections in this browser session.', 'muted'));
-        const tL = el('label', 'Unlock token', 'field'); const tok = el('input', null, 'input'); tok.type = 'password'; tok.required = true; tL.append(tok);
+        const tL = el('label', 'Unlock token', 'field');
+        const tok = el('input', null, 'input');
+        tok.type = 'password';
+        tok.required = true;
+        tok.setAttribute('autocomplete', 'current-password');
+        tL.append(tok);
+        const errBox = el('div', '', 'err-text'); errBox.style.fontSize = 'var(--text-sub)'; errBox.hidden = true;
         const sub = el('button', 'Unlock Private Memory', 'btn prominent sm'); sub.type = 'submit';
-        f.append(tL, sub);
+        f.append(tL, errBox, sub);
         f.addEventListener('submit', async e => {
-          e.preventDefault(); sub.disabled = true;
+          e.preventDefault(); sub.disabled = true; errBox.hidden = true;
           try {
             await api('memory/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: tok.value }) });
+            state.memUnlockedViaToken = true;
             closeDrawer(); toast('Private collections unlocked'); renderMemory();
-          } catch (err) { toast(err.message, true); } finally { sub.disabled = false; }
+          } catch (err) {
+            errBox.textContent = err.message || 'Invalid token';
+            errBox.hidden = false;
+            tok.focus();
+          } finally { sub.disabled = false; }
         });
         openDrawer('Unlock Private Memory', f);
       }
@@ -1885,7 +2457,7 @@ enum EmbeddedUIScript {
         byId('mem-graph-wrap').hidden = state.memView !== 'graph';
 
         const list = byId('mem-list');
-        if (state.memView === 'list') emptyBox(list, 'Loading memory...', 'Fetching context entries.');
+        if (state.memView === 'list') emptyBox(list, 'Loading memory…', 'Fetching context entries.');
 
         const fQs = new URLSearchParams();
         if (state.memCol) fQs.set('collection', state.memCol);
@@ -1922,7 +2494,13 @@ enum EmbeddedUIScript {
             const ub = el('button', 'Unlock', 'btn capsule prominent sm'); ub.type = 'button'; ub.addEventListener('click', openUnlockDrawer);
             lockBar.replaceChildren(el('span', `Locked private collections: ${state.memLockedCols.join(', ')}`), ub);
             lockBar.hidden = false;
-          } else lockBar.hidden = true;
+          } else if (state.memUnlocked && state.memUnlockedViaToken) {
+            const lb = el('button', 'Lock', 'btn capsule sm'); lb.type = 'button'; lb.addEventListener('click', lockMemory);
+            lockBar.replaceChildren(el('span', 'Private collections unlocked for this session.'), lb);
+            lockBar.hidden = false;
+          } else {
+            lockBar.hidden = true;
+          }
 
           byId('mem-count').textContent = `${fmtNum(state.memTotal)} entr${state.memTotal === 1 ? 'y' : 'ies'}`;
 
@@ -1956,6 +2534,7 @@ enum EmbeddedUIScript {
               state.memSelectedId = m.id;
               list.querySelectorAll('.mem-card').forEach(c => c.classList.toggle('sel', c === card));
               loadMemoryDetail(m.id, m.collection);
+              if (isCompact()) openSheet('Memory Reader', byId('mem-inspector'), { borrow: true, restoreFocus: card, kind: 'mem-reader' });
             });
             return card;
           }));
@@ -1983,6 +2562,7 @@ enum EmbeddedUIScript {
       byId('mem-search').addEventListener('input', e => {
         state.memSearch = e.target.value; state.memOffset = 0;
         byId('mem-search-clear').hidden = !state.memSearch;
+        syncMemFilterBadge();
         clearTimeout(memTimer); memTimer = setTimeout(renderMemory, 180);
       });
       byId('mem-search-clear').addEventListener('click', () => { state.memSearch = ''; byId('mem-search').value = ''; state.memOffset = 0; renderMemory(); });
@@ -2002,34 +2582,82 @@ enum EmbeddedUIScript {
         if (k === 'shared_tag') renderMemory(); else renderMemoryGraph();
       }));
       byId('mg-in').addEventListener('click', () => { state.memGraphZoom = Math.min(2.4, state.memGraphZoom * 1.18); applyMemGraphTransform(); });
-      byId('mg-out').addEventListener('click', () => { state.memGraphZoom = Math.max(0.25, state.memGraphZoom / 1.18); applyMemGraphTransform(); });
+      byId('mg-out').addEventListener('click', () => { state.memGraphZoom = Math.max(0.24, state.memGraphZoom / 1.18); applyMemGraphTransform(); });
       byId('mg-fit').addEventListener('click', fitMemGraph);
-      let memPan = null;
-      byId('mem-graph-wrap').addEventListener('pointerdown', e => {
-        if (e.target.closest('.mem-node') || e.target.closest('.graph-hud') || e.target.closest('.mem-edge-filters')) return;
-        memPan = { x: e.clientX - state.memGraphPan.x, y: e.clientY - state.memGraphPan.y };
-        byId('mem-graph-wrap').classList.add('panning');
-      });
-      window.addEventListener('pointermove', e => {
-        if (!memPan) return;
-        state.memGraphPan.x = e.clientX - memPan.x; state.memGraphPan.y = e.clientY - memPan.y;
-        applyMemGraphTransform();
-      });
-      window.addEventListener('pointerup', () => { memPan = null; byId('mem-graph-wrap').classList.remove('panning'); });
-      byId('mem-graph-wrap').addEventListener('wheel', e => {
-        if (!(e.metaKey || e.ctrlKey)) return;
-        e.preventDefault();
-        state.memGraphZoom = Math.min(2.4, Math.max(0.25, state.memGraphZoom * (e.deltaY < 0 ? 1.12 : 0.89)));
-        applyMemGraphTransform();
-      }, { passive: false });
 
-      // 6. SETTINGS (monotonic opsRenderSeq guard + Promise.allSettled)
+      attachPinchPan(
+        byId('mem-graph-wrap'),
+        () => ({ zoom: state.memGraphZoom, pan: state.memGraphPan }),
+        (z, p) => { state.memGraphZoom = z; state.memGraphPan = p; applyMemGraphTransform(); },
+        { min: 0.24, max: 2.4 },
+        { onFit: fitMemGraph }
+      );
+
+      // 6. SETTINGS (monotonic opsRenderSeq guard + Promise.allSettled + mobile cards + Appearance & App)
       async function renderSettings() {
         const seq = ++state.opsRenderSeq;
         byId('set-nav').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.sec === state.setSec));
         const body = byId('set-body'), acts = byId('set-actions');
         acts.replaceChildren();
-        emptyBox(body, 'Loading...', 'Fetching live configuration.');
+        body.classList.remove('card-mode');
+
+        if (state.setSec === 'appearance') {
+          byId('set-heading').textContent = 'Appearance & App';
+          const stack = el('div', null, 'pwa-stack');
+
+          const themeCard = el('section', null, 'pwa-card');
+          themeCard.append(el('h3', 'Theme'), el('p', 'Choose how Arisoo adapts to your device appearance.', 'muted'));
+          const seg = el('div', null, 'seg-theme');
+          seg.setAttribute('role', 'group');
+          seg.setAttribute('aria-label', 'Color theme');
+          [['auto', 'System'], ['light', 'Light'], ['dark', 'Dark']].forEach(([m, lbl]) => {
+            const b = el('button', lbl, 'cap-btn' + (state.themeMode === m ? ' active' : ''));
+            b.type = 'button';
+            b.setAttribute('aria-pressed', String(state.themeMode === m));
+            b.addEventListener('click', () => setThemeMode(m));
+            seg.append(b);
+          });
+          themeCard.append(seg);
+
+          const pwaCard = el('section', null, 'pwa-card');
+          pwaCard.append(el('h3', 'App & Offline Cache'));
+          const rows = el('div');
+          const modeLabel = isStandalone() ? 'Standalone App' : 'Browser Tab';
+          [['Display mode', modeLabel], ['Service Worker', state.swStatus], ['Connection', navigator.onLine ? 'Online' : 'Offline']].forEach(([k, v]) => {
+            const r = el('div', null, 'pwa-row');
+            r.append(el('span', k, 'muted'), el('span', v, 'mono'));
+            rows.append(r);
+          });
+          pwaCard.append(rows);
+
+          const pwaActions = el('div', null, 'pwa-actions');
+          if (state.installPrompt && !isStandalone()) {
+            const inst = el('button', 'Install App', 'btn capsule prominent sm'); inst.type = 'button';
+            inst.addEventListener('click', triggerInstallPrompt);
+            pwaActions.append(inst);
+          } else if (!isStandalone() && isIOS()) {
+            pwaCard.append(el('p', 'On iOS Safari, tap Share then Add to Home Screen.', 'muted'));
+          }
+          const chk = el('button', 'Check for Updates', 'btn capsule sm'); chk.type = 'button';
+          chk.addEventListener('click', async () => {
+            if (!state.swReg) { toast('Service Worker unavailable', true); return; }
+            chk.disabled = true;
+            try { await state.swReg.update(); toast('Checked for updates'); }
+            catch (e) { toast(e.message, true); }
+            finally { chk.disabled = false; }
+          });
+          const clr = el('button', 'Clear Offline Cache', 'btn capsule sm'); clr.type = 'button';
+          clr.addEventListener('click', () => { purgeRuntimeCache(); toast('Offline API cache cleared'); });
+          pwaActions.append(chk, clr);
+          pwaCard.append(pwaActions);
+
+          stack.append(themeCard, pwaCard);
+          body.classList.add('card-mode');
+          body.replaceChildren(stack);
+          return;
+        }
+
+        emptyBox(body, 'Loading…', 'Fetching live configuration.');
 
         if (state.setSec === 'tenants') {
           byId('set-heading').textContent = 'Tenants & Sources';
@@ -2037,6 +2665,28 @@ enum EmbeddedUIScript {
           if (seq !== state.opsRenderSeq) return;
           const t = tR.status === 'fulfilled' ? tR.value : [];
           const s = sR.status === 'fulfilled' ? sR.value : [];
+          if (isMobile()) {
+            body.classList.add('card-mode');
+            const cards = el('div', null, 'kv-cards');
+            t.forEach(id => {
+              const c = el('div', null, 'kv-card');
+              const h = el('div', null, 'kv-card-head');
+              h.append(el('span', id, 'kv-card-title'), stInline(id === 'shared' ? 'ok' : 'active'));
+              const m = el('div', null, 'kv-card-meta');
+              m.append(el('span', id === 'shared' ? 'ducklake / lake' : 'ducklake / lake_' + id, 'mono'), el('span', id === 'shared' ? 'Read-only shared' : 'Isolated R/W'));
+              c.append(h, m); cards.append(c);
+            });
+            s.forEach(src => {
+              const c = el('div', null, 'kv-card');
+              const h = el('div', null, 'kv-card-head');
+              h.append(el('span', src.name, 'kv-card-title'), stInline('ok'));
+              const m = el('div', null, 'kv-card-meta');
+              m.append(el('span', src.kind, 'mono'), el('span', src.readOnly ? 'Read-only federated' : 'Read/write'));
+              c.append(h, m); cards.append(c);
+            });
+            body.replaceChildren(cards.childNodes.length ? cards : el('div', 'No tenants or sources configured.', 'empty-state'));
+            return;
+          }
           const tbl = el('table', null, 'dt');
           const hr = tbl.createTHead().insertRow(); ['Scope / Source', 'Catalog / Kind', 'Access', 'Status'].forEach(h => hr.append(el('th', h)));
           const tb = tbl.createTBody();
@@ -2058,13 +2708,8 @@ enum EmbeddedUIScript {
           if (nsR.status === 'fulfilled' && Array.isArray(nsR.value) && nsR.value.length) state.secretNamespaces = nsR.value;
           if (secR.status === 'rejected') { emptyBox(body, 'Secrets unavailable', secR.reason?.message || 'Unable to read Keychain metadata.'); return; }
           state.secrets = secR.value || [];
-          const tbl = el('table', null, 'dt');
-          const hr = tbl.createTHead().insertRow(); ['Name', 'Namespace', 'Store', 'Action'].forEach(h => hr.append(el('th', h)));
-          const tb = tbl.createTBody();
-          state.secrets.forEach(s => {
+          const buildSecActions = s => {
             const sk = s.namespace + ':' + s.name;
-            const tr = tb.insertRow();
-            const tdA = tr.insertCell();
             const wrap = el('div', null, 'toolbar');
             const rot = el('button', 'Rotate', 'btn capsule sm'); rot.type = 'button'; rot.addEventListener('click', () => openSecretDrawer(s.name, s.namespace)); wrap.append(rot);
             if (state.secConfirmKey === sk) {
@@ -2075,7 +2720,28 @@ enum EmbeddedUIScript {
             } else {
               const del = el('button', 'Delete', 'btn danger sm'); del.type = 'button'; del.addEventListener('click', () => { state.secConfirmKey = sk; renderSettings(); }); wrap.append(del);
             }
-            tdA.append(wrap);
+            return wrap;
+          };
+          if (isMobile()) {
+            body.classList.add('card-mode');
+            const cards = el('div', null, 'kv-cards');
+            state.secrets.forEach(s => {
+              const c = el('div', null, 'kv-card');
+              c.append(el('div', s.name, 'kv-card-title'));
+              const m = el('div', null, 'kv-card-meta');
+              m.append(el('span', `${s.namespace} · ${s.source || 'Keychain'}`));
+              const ac = buildSecActions(s); ac.className = 'kv-card-actions';
+              c.append(m, ac); cards.append(c);
+            });
+            body.replaceChildren(state.secrets.length ? cards : el('div', 'No secrets found.', 'empty-state'));
+            return;
+          }
+          const tbl = el('table', null, 'dt');
+          const hr = tbl.createTHead().insertRow(); ['Name', 'Namespace', 'Store', 'Action'].forEach(h => hr.append(el('th', h)));
+          const tb = tbl.createTBody();
+          state.secrets.forEach(s => {
+            const tr = tb.insertRow();
+            const tdA = tr.insertCell(); tdA.append(buildSecActions(s));
             tr.replaceChildren(el('td', s.name, 'mono'), el('td', s.namespace, 'muted'), el('td', s.source || 'Keychain', 'muted'), tdA);
           });
           body.replaceChildren(state.secrets.length ? tbl : el('div', 'No secrets found.', 'empty-state'));
@@ -2086,11 +2752,8 @@ enum EmbeddedUIScript {
             const vars = await api('variables');
             if (seq !== state.opsRenderSeq) return;
             state.variables = vars;
-            const tbl = el('table', null, 'dt');
-            const hr = tbl.createTHead().insertRow(); ['Key', 'Value', 'Description', 'Action'].forEach(h => hr.append(el('th', h)));
-            const tb = tbl.createTBody();
-            vars.forEach(v => {
-              const tr = tb.insertRow(); const tdA = tr.insertCell(); const wrap = el('div', null, 'toolbar');
+            const buildVarActions = v => {
+              const wrap = el('div', null, 'toolbar');
               const ed = el('button', 'Edit', 'btn capsule sm'); ed.type = 'button'; ed.addEventListener('click', () => openVarDrawer(v)); wrap.append(ed);
               if (state.varConfirmKey === v.key) {
                 const yes = el('button', 'Confirm', 'btn danger sm'); yes.type = 'button';
@@ -2100,7 +2763,28 @@ enum EmbeddedUIScript {
               } else {
                 const del = el('button', 'Delete', 'btn danger sm'); del.type = 'button'; del.addEventListener('click', () => { state.varConfirmKey = v.key; renderSettings(); }); wrap.append(del);
               }
-              tdA.append(wrap);
+              return wrap;
+            };
+            if (isMobile()) {
+              body.classList.add('card-mode');
+              const cards = el('div', null, 'kv-cards');
+              vars.forEach(v => {
+                const c = el('div', null, 'kv-card');
+                c.append(el('div', v.key, 'kv-card-title'));
+                const m = el('div', null, 'kv-card-meta');
+                m.append(el('span', v.value, 'mono'));
+                if (v.description) m.append(el('span', v.description));
+                const ac = buildVarActions(v); ac.className = 'kv-card-actions';
+                c.append(m, ac); cards.append(c);
+              });
+              body.replaceChildren(vars.length ? cards : el('div', 'No variables stored.', 'empty-state'));
+              return;
+            }
+            const tbl = el('table', null, 'dt');
+            const hr = tbl.createTHead().insertRow(); ['Key', 'Value', 'Description', 'Action'].forEach(h => hr.append(el('th', h)));
+            const tb = tbl.createTBody();
+            vars.forEach(v => {
+              const tr = tb.insertRow(); const tdA = tr.insertCell(); tdA.append(buildVarActions(v));
               tr.replaceChildren(el('td', v.key, 'mono'), el('td', v.value, 'mono'), el('td', v.description || '-', 'muted'), tdA);
             });
             body.replaceChildren(vars.length ? tbl : el('div', 'No variables stored.', 'empty-state'));
@@ -2112,21 +2796,38 @@ enum EmbeddedUIScript {
             const xcom = await api('xcom?limit=200');
             if (seq !== state.opsRenderSeq) return;
             state.xcom = xcom;
+            const buildXComActions = x => {
+              const xk = `${x.dagID}:${x.runID}:${x.taskID}:${x.key}`;
+              const w = el('div', null, 'toolbar');
+              if (state.xcomConfirmKey === xk) {
+                const yes = el('button', 'Confirm', 'btn danger sm'); yes.type = 'button';
+                yes.addEventListener('click', async () => { try { await api('xcom/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dagID: x.dagID, runID: x.runID, taskID: x.taskID, key: x.key }) }); state.xcomConfirmKey = null; renderSettings(); } catch (e) { toast(e.message, true); } });
+                const no = el('button', 'Cancel', 'btn sm'); no.type = 'button'; no.addEventListener('click', () => { state.xcomConfirmKey = null; renderSettings(); });
+                w.append(yes, no);
+              } else {
+                const del = el('button', 'Delete', 'btn danger sm'); del.type = 'button'; del.addEventListener('click', () => { state.xcomConfirmKey = xk; renderSettings(); }); w.append(del);
+              }
+              return w;
+            };
+            if (isMobile()) {
+              body.classList.add('card-mode');
+              const cards = el('div', null, 'kv-cards');
+              xcom.forEach(x => {
+                const c = el('div', null, 'kv-card');
+                c.append(el('div', x.key, 'kv-card-title'));
+                const m = el('div', null, 'kv-card-meta');
+                m.append(el('span', `${x.dagID} · ${x.taskID}`, 'mono'), el('span', JSON.stringify(x.value), 'mono'));
+                const ac = buildXComActions(x); ac.className = 'kv-card-actions';
+                c.append(m, ac); cards.append(c);
+              });
+              body.replaceChildren(xcom.length ? cards : el('div', 'No XCom payloads yet.', 'empty-state'));
+              return;
+            }
             const tbl = el('table', null, 'dt');
             const hr = tbl.createTHead().insertRow(); ['DAG', 'Task', 'Key', 'Value', 'Action'].forEach(h => hr.append(el('th', h)));
             const tb = tbl.createTBody();
             xcom.forEach(x => {
-              const xk = `${x.dagID}:${x.runID}:${x.taskID}:${x.key}`;
-              const tr = tb.insertRow(); const tdA = tr.insertCell();
-              if (state.xcomConfirmKey === xk) {
-                const w = el('div', null, 'toolbar');
-                const yes = el('button', 'Confirm', 'btn danger sm'); yes.type = 'button';
-                yes.addEventListener('click', async () => { try { await api('xcom/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dagID: x.dagID, runID: x.runID, taskID: x.taskID, key: x.key }) }); state.xcomConfirmKey = null; renderSettings(); } catch (e) { toast(e.message, true); } });
-                const no = el('button', 'Cancel', 'btn sm'); no.type = 'button'; no.addEventListener('click', () => { state.xcomConfirmKey = null; renderSettings(); });
-                w.append(yes, no); tdA.append(w);
-              } else {
-                const del = el('button', 'Delete', 'btn danger sm'); del.type = 'button'; del.addEventListener('click', () => { state.xcomConfirmKey = xk; renderSettings(); }); tdA.append(del);
-              }
+              const tr = tb.insertRow(); const tdA = tr.insertCell(); tdA.append(buildXComActions(x));
               tr.replaceChildren(el('td', x.dagID, 'muted'), el('td', x.taskID, 'mono'), el('td', x.key, 'mono'), el('td', JSON.stringify(x.value), 'mono'), tdA);
             });
             body.replaceChildren(xcom.length ? tbl : el('div', 'No XCom payloads yet.', 'empty-state'));
@@ -2162,10 +2863,27 @@ enum EmbeddedUIScript {
             c.append(el('div', val, 'stat-val'), el('div', lbl, 'stat-lbl'));
             grid.append(c);
           });
+          const poolNames = Object.keys(info.pools || {}).sort();
+          if (isMobile()) {
+            body.classList.add('card-mode');
+            const cards = el('div', null, 'kv-cards');
+            poolNames.forEach(p => {
+              const cap = Math.max(1, Number(info.pools[p]) || 1);
+              const act = runs.filter(r => r.pool === p && r.status === 'running').length;
+              const c = el('div', null, 'kv-card');
+              const h = el('div', null, 'kv-card-head');
+              h.append(el('span', p, 'kv-card-title'), el('span', `${act} / ${cap}`, 'num muted'));
+              const m = el('div', null, 'meter'); m.style.width = '100%';
+              const f = el('div', null, 'meter-fill'); f.style.width = Math.min(100, Math.round((act / cap) * 100)) + '%'; m.append(f);
+              c.append(h, m); cards.append(c);
+            });
+            body.replaceChildren(grid, cards);
+            return;
+          }
           const tbl = el('table', null, 'dt');
           const hr = tbl.createTHead().insertRow(); ['Pool', 'Active', 'Utilization'].forEach(h => hr.append(el('th', h)));
           const tb = tbl.createTBody();
-          Object.keys(info.pools || {}).sort().forEach(p => {
+          poolNames.forEach(p => {
             const cap = Math.max(1, Number(info.pools[p]) || 1);
             const act = runs.filter(r => r.pool === p && r.status === 'running').length;
             const tr = tb.insertRow(); const m = el('div', null, 'meter'); const f = el('div', null, 'meter-fill'); f.style.width = Math.min(100, Math.round((act / cap) * 100)) + '%'; m.append(f);
@@ -2228,7 +2946,11 @@ enum EmbeddedUIScript {
         openDrawer(existing ? 'Edit Variable' : 'Add Variable', f);
       }
 
-      byId('set-nav').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { state.setSec = b.dataset.sec; renderSettings(); }));
+      byId('set-nav').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+        state.setSec = b.dataset.sec;
+        if (isMobile() && sheetState?.kind === 'set-nav') closeSheet();
+        renderSettings();
+      }));
 
       // Command Palette
       function buildCmd(q) {
@@ -2240,7 +2962,8 @@ enum EmbeddedUIScript {
           ['Pipelines', 'Space', () => switchSpace('pipelines')],
           ['Memory', 'Space', () => switchSpace('memory')],
           ['Settings', 'Space', () => switchSpace('settings')],
-          ['Toggle Light / Dark', 'Action', () => byId('theme-toggle').click()],
+          ['Appearance & App', 'Settings', () => { state.setSec = 'appearance'; switchSpace('settings'); }],
+          ['Toggle Light / Dark', 'Action', () => byId('theme-toggle')?.click()],
           ...(state.graph.nodes || []).slice(0, 50).map(x => { const id = typeof x === 'string' ? x : x.id; return [id, 'Asset', () => { state.assetDomain = x.schema || (id.includes('.') ? id.split('.')[0] : 'all'); state.assetSelected = id; state.assetSub = 'graph'; switchSpace('assets'); }]; }),
           ...state.semantic.slice(0, 30).map(m => [m.id, 'Metric', () => { state.assetSub = 'semantic'; state.assetSelected = m.id; switchSpace('assets'); }]),
           ...state.jobs.slice(0, 40).map(j => [j.id, 'Pipeline', () => { state.pipeSelJobId = j.id; switchSpace('pipelines'); }]),
@@ -2256,10 +2979,10 @@ enum EmbeddedUIScript {
         }));
       }
       function openCmd() { byId('cmd-bg').hidden = false; byId('cmd-input').value = ''; state.cmdItems = buildCmd(''); state.cmdIdx = 0; renderCmd(); byId('cmd-input').focus(); }
-      byId('cmd-open').addEventListener('click', openCmd);
-      byId('cmd-bg').addEventListener('click', e => { if (e.target === byId('cmd-bg')) byId('cmd-bg').hidden = true; });
-      byId('cmd-input').addEventListener('input', e => { state.cmdItems = buildCmd(e.target.value); state.cmdIdx = 0; renderCmd(); });
-      byId('cmd-input').addEventListener('keydown', e => {
+      byId('cmd-open')?.addEventListener('click', openCmd);
+      byId('cmd-bg')?.addEventListener('click', e => { if (e.target === byId('cmd-bg')) byId('cmd-bg').hidden = true; });
+      byId('cmd-input')?.addEventListener('input', e => { state.cmdItems = buildCmd(e.target.value); state.cmdIdx = 0; renderCmd(); });
+      byId('cmd-input')?.addEventListener('keydown', e => {
         if (e.key === 'ArrowDown') { e.preventDefault(); state.cmdIdx = Math.min(state.cmdItems.length - 1, state.cmdIdx + 1); renderCmd(); }
         else if (e.key === 'ArrowUp') { e.preventDefault(); state.cmdIdx = Math.max(0, state.cmdIdx - 1); renderCmd(); }
         else if (e.key === 'Enter' && state.cmdItems[state.cmdIdx]) { e.preventDefault(); const go = state.cmdItems[state.cmdIdx][2]; byId('cmd-bg').hidden = true; go(); }
@@ -2267,13 +2990,91 @@ enum EmbeddedUIScript {
       });
       window.addEventListener('keydown', e => {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); byId('cmd-bg').hidden ? openCmd() : (byId('cmd-bg').hidden = true); return; }
-        if (e.key === 'Escape') { byId('cmd-bg').hidden = true; closeDrawer(); return; }
+        if (e.key === 'Escape') {
+          if (!byId('cmd-bg').hidden) { byId('cmd-bg').hidden = true; return; }
+          if (!byId('drawer-bg').hidden) { closeDrawer(); return; }
+          if (sheetState) { closeSheet(); return; }
+          return;
+        }
         const tag = (e.target?.tagName || '').toLowerCase();
         if (['input', 'textarea'].includes(tag) || e.metaKey || e.ctrlKey || e.altKey) return;
         const order = ['home', 'assets', 'workbench', 'pipelines', 'memory', 'settings'];
         const n = Number(e.key);
         if (/^[1-6]$/.test(e.key) && order[n - 1]) switchSpace(order[n - 1]);
       });
+
+      // PWA: Service Worker registration, update banner, offline banner, beforeinstallprompt
+      function syncOnlineBanner() {
+        const banner = byId('offline-banner');
+        if (banner) banner.hidden = navigator.onLine;
+        if (state.space === 'settings' && state.setSec === 'appearance') renderSettings();
+      }
+      window.addEventListener('online', syncOnlineBanner);
+      window.addEventListener('offline', syncOnlineBanner);
+      syncOnlineBanner();
+
+      async function triggerInstallPrompt() {
+        const promptEvent = state.installPrompt;
+        if (!promptEvent) return;
+        try {
+          promptEvent.prompt();
+          await promptEvent.userChoice;
+        } catch (_) {}
+        state.installPrompt = null;
+        if (state.space === 'settings' && state.setSec === 'appearance') renderSettings();
+      }
+      window.addEventListener('beforeinstallprompt', e => {
+        e.preventDefault();
+        state.installPrompt = e;
+        if (state.space === 'settings' && state.setSec === 'appearance') renderSettings();
+      });
+      window.addEventListener('appinstalled', () => {
+        state.installPrompt = null;
+        toast('Arisoo installed');
+        if (state.space === 'settings' && state.setSec === 'appearance') renderSettings();
+      });
+
+      function showUpdateBanner(waitingWorker) {
+        state.swWaiting = waitingWorker;
+        state.swStatus = 'Update available';
+        const banner = byId('sw-update-banner');
+        if (banner) banner.hidden = false;
+        if (state.space === 'settings' && state.setSec === 'appearance') renderSettings();
+      }
+      byId('sw-update-btn')?.addEventListener('click', () => {
+        if (state.swWaiting) state.swWaiting.postMessage({ type: 'SKIP_WAITING' });
+        const banner = byId('sw-update-banner');
+        if (banner) banner.hidden = true;
+      });
+      byId('sw-dismiss-btn')?.addEventListener('click', () => {
+        const banner = byId('sw-update-banner');
+        if (banner) banner.hidden = true;
+      });
+
+      if ('serviceWorker' in navigator) {
+        let refreshing = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (refreshing) return;
+          refreshing = true;
+          window.location.reload();
+        });
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('/sw.js', { scope: '/' }).then(reg => {
+            state.swReg = reg;
+            if (reg.waiting) showUpdateBanner(reg.waiting);
+            else if (reg.active) state.swStatus = 'Active';
+            reg.addEventListener('updatefound', () => {
+              const nw = reg.installing;
+              if (!nw) return;
+              state.swStatus = 'Installing';
+              nw.addEventListener('statechange', () => {
+                if (nw.state === 'installed' && navigator.serviceWorker.controller) showUpdateBanner(nw);
+                else if (nw.state === 'activated') state.swStatus = 'Active';
+              });
+            });
+          }).catch(() => { state.swStatus = 'Unavailable'; });
+        });
+      }
 
       // Space Loaders (Promise.allSettled + monotonic sequence guards)
       const loaders = {
@@ -2316,7 +3117,7 @@ enum EmbeddedUIScript {
       // Boot & URL query params for deterministic captures
       const params = new URLSearchParams(location.search);
       const qTheme = params.get('theme');
-      if (qTheme === 'dark' || qTheme === 'light') state.themeMode = qTheme;
+      if (qTheme === 'dark' || qTheme === 'light' || qTheme === 'auto') state.themeMode = qTheme;
       applyTheme();
       if (params.get('assetDomain')) state.assetDomain = params.get('assetDomain');
       if (params.get('assetSub')) state.assetSub = params.get('assetSub');

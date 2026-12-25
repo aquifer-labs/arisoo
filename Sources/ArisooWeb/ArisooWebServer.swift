@@ -354,6 +354,21 @@ private struct HTTPRequest {
       case "/favicon.ico":
         try require("GET", "HEAD")
         return .svg(Self.faviconSVG)
+      case "/manifest.webmanifest":
+        try require("GET", "HEAD")
+        return .manifest(PWAAssets.manifestJSON(projectName: backend.projectName))
+      case "/sw.js":
+        try require("GET", "HEAD")
+        return .javascript(PWAAssets.serviceWorkerJS)
+      case "/apple-touch-icon.png":
+        try require("GET", "HEAD")
+        return .png(PWAAssets.appleTouchIconPNG)
+      case "/icon-192.png":
+        try require("GET", "HEAD")
+        return .png(PWAAssets.icon192PNG)
+      case "/icon-512.png":
+        try require("GET", "HEAD")
+        return .png(PWAAssets.icon512PNG)
       case "/api/health":
         try require("GET", "HEAD")
         return try await .json(backend.health())
@@ -991,6 +1006,8 @@ private struct HTTPResponse {
   let body: Data
   var allow: String?
   var setCookie: String?
+  var cacheControl = "no-store"
+  var serviceWorkerAllowed: String?
 
   static func json(_ value: some Encodable) throws -> HTTPResponse {
     let encoder = JSONEncoder()
@@ -1006,6 +1023,31 @@ private struct HTTPResponse {
     HTTPResponse(contentType: "image/svg+xml", body: Data(value.utf8))
   }
 
+  static func manifest(_ data: Data) -> HTTPResponse {
+    HTTPResponse(
+      contentType: "application/manifest+json; charset=utf-8",
+      body: data,
+      cacheControl: "no-cache"
+    )
+  }
+
+  static func javascript(_ value: String) -> HTTPResponse {
+    HTTPResponse(
+      contentType: "application/javascript; charset=utf-8",
+      body: Data(value.utf8),
+      cacheControl: "no-cache",
+      serviceWorkerAllowed: "/"
+    )
+  }
+
+  static func png(_ data: Data) -> HTTPResponse {
+    HTTPResponse(
+      contentType: "image/png",
+      body: data,
+      cacheControl: "public, max-age=86400"
+    )
+  }
+
   func write(to descriptor: Int32, headOnly: Bool = false) {
     let reason = switch status {
     case 200: "OK"
@@ -1017,12 +1059,14 @@ private struct HTTPResponse {
     }
     var head = "HTTP/1.1 \(status) \(reason)\r\n"
     head += "Content-Type: \(contentType)\r\nContent-Length: \(body.count)\r\n"
-    head += "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+    head += "Connection: close\r\nCache-Control: \(cacheControl)\r\nX-Content-Type-Options: nosniff\r\n"
+    if let serviceWorkerAllowed { head += "Service-Worker-Allowed: \(serviceWorkerAllowed)\r\n" }
     if let allow { head += "Allow: \(allow)\r\n" }
     if let setCookie { head += "Set-Cookie: \(setCookie)\r\n" }
     if contentType.hasPrefix("text/html") {
-      head += "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; "
+      head += "Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline'; "
       head += "style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+      head += "manifest-src 'self'; worker-src 'self'; "
       head += "base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n"
     }
     head += "\r\n"

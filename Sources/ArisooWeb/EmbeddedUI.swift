@@ -18,7 +18,17 @@ enum EmbeddedUI {
     <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#F6F6F8" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#0F1014" media="(prefers-color-scheme: dark)">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Arisoo">
     <title>Arisoo · %PROJECT_NAME%</title>
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
     <style>
     %STYLES%
     </style>
@@ -61,6 +71,18 @@ enum EmbeddedUI {
           </button>
         </div>
       </aside>
+
+      <header id="mobile-topbar" class="mobile-topbar glass" aria-label="Mobile header">
+        <div class="mobile-brand">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="28" height="28" role="img" aria-label="Arisoo logo"><defs><linearGradient id="mt" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#EAE6F6"/></linearGradient><linearGradient id="mg" x1="0.15" y1="0.05" x2="0.88" y2="0.95"><stop offset="0%" stop-color="#B9A6FF"/><stop offset="48%" stop-color="#7555EE"/><stop offset="100%" stop-color="#4829BC"/></linearGradient><linearGradient id="mr" x1="0" y1="0.8" x2="1" y2="0.2"><stop offset="0%" stop-color="#227CE6"/><stop offset="55%" stop-color="#54D3FF"/><stop offset="100%" stop-color="#1E8AE0"/></linearGradient><linearGradient id="ml" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#B4FAD9"/><stop offset="52%" stop-color="#3BC88E"/><stop offset="100%" stop-color="#16835A"/></linearGradient></defs><rect x="2" y="2" width="44" height="44" rx="11" fill="url(#mt)" stroke="#D6CFF0" stroke-width="1"/><path d="M24 16.2c-3.4-3-10.2-2.6-12.5 2.8-2.3 5.4-.7 13.4 3.7 18 2.4 2.6 5.2 3 7.3 2 1-.4 2-.4 3 0 2.1 1 4.9.6 7.3-2 4.4-4.6 6-12.6 3.7-18-2.3-5.4-9.1-5.8-12.5-2.8z" fill="url(#mg)"/><path d="M11 27.6L37 19.8c.5.7.2 2-1.2 2.6L12.8 29.2c-1.3.3-2.1-.6-1.8-1.6z" fill="#FAF8FF" opacity="0.96"/><path d="M15.4 18.6c.4-1.8 2.6-3.1 4.9-2.8-1.6.6-3.2 1.8-3.8 3.6z" fill="#FFFFFF" opacity="0.58"/><path d="M11.6 29.5c-.4 2.4 1.3 4.5 5 4 4-.5 6.4-5.4 10.9-7.1 3.3-1.3 6.7-1.4 8.3-2.8.6 1.5-.1 3.5-2 4.2-2.3.8-4.7 0-7.3 1.2-3.8 1.7-5.6 6.2-10.1 6.5-3.6.2-5.5-2.2-5.2-4.8z" fill="url(#mr)"/><path d="M24.6 13.6c-.4-3.4 1.4-6 4.4-7 .4 3.4-1.2 6.2-4.4 7z" fill="url(#ml)"/></svg>
+          <span id="mobile-page-title" class="mobile-page-title">Home</span>
+        </div>
+        <div id="mobile-ctx-actions" class="mobile-ctx-actions">
+          <button type="button" class="icon-btn" id="mobile-cmd-btn" aria-label="Quick jump" title="Quick jump">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          </button>
+        </div>
+      </header>
 
       <main class="stage">
         <!-- 1. HOME -->
@@ -141,6 +163,8 @@ enum EmbeddedUI {
                 </button>
               </div>
               <div style="display:flex;align-items:center;gap:8px;">
+                <button type="button" class="btn capsule sm mobile-toggle" id="asset-domains-btn" aria-controls="sheet-panel">Domains</button>
+                <button type="button" class="btn capsule sm mobile-toggle" id="asset-inspector-btn" aria-controls="sheet-panel">Inspector</button>
                 <button type="button" class="btn capsule sm" id="asset-run-audits" hidden>Run Audits</button>
                 <button type="button" class="btn capsule sm" id="asset-propose-btn">+ Propose</button>
                 <button type="button" class="btn capsule sm" id="asset-plan-btn">Plan</button>
@@ -182,6 +206,7 @@ enum EmbeddedUI {
               <div class="wb-top">
                 <div class="wb-tabs" id="wb-tabs"></div>
                 <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                  <button type="button" class="btn capsule sm mobile-toggle" id="wb-schemas-btn" aria-controls="sheet-panel">Schemas</button>
                   <button type="button" class="btn capsule prominent sm" id="wb-run" title="Execute query (Cmd+Enter)">Run Query</button>
                   <button type="button" class="btn capsule sm" id="wb-format" title="Format &amp; compile diff (Cmd+Shift+F)">Format</button>
                   <button type="button" class="btn capsule sm" id="wb-explain">Explain</button>
@@ -229,7 +254,10 @@ enum EmbeddedUI {
                 <div id="pipe-pool-lb"></div>
                 <input type="search" id="pipe-search" class="side-search" style="width:200px;border-radius:999px;" placeholder="Filter pipelines...">
               </div>
-              <button type="button" class="btn capsule prominent sm" id="pipe-run-all">Run All</button>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button type="button" class="btn capsule sm mobile-toggle" id="pipe-inspector-btn" aria-controls="sheet-panel">Inspector</button>
+                <button type="button" class="btn capsule prominent sm" id="pipe-run-all">Run All</button>
+              </div>
             </div>
             <div class="table-scroll" id="pipe-matrix"></div>
           </div>
@@ -271,6 +299,8 @@ enum EmbeddedUI {
                 <div id="mem-sort-lb"></div>
               </div>
               <div style="display:flex;align-items:center;gap:8px;">
+                <button type="button" class="btn capsule sm mobile-toggle" id="mem-filters-btn" aria-controls="sheet-panel">Filters</button>
+                <button type="button" class="btn capsule sm mobile-toggle" id="mem-reader-btn" aria-controls="sheet-panel">Reader</button>
                 <span id="mem-count" class="muted num" style="font-size:var(--text-sub);"></span>
                 <button type="button" class="btn capsule prominent sm" id="mem-new-btn">+ New Memory</button>
               </div>
@@ -314,17 +344,73 @@ enum EmbeddedUI {
               <button type="button" class="side-item" data-sec="vars">Variables</button>
               <button type="button" class="side-item" data-sec="xcom">XCom Browser</button>
               <button type="button" class="side-item" data-sec="maint">Maintenance &amp; Health</button>
+              <button type="button" class="side-item" data-sec="appearance">Appearance &amp; App</button>
             </div>
           </aside>
           <div class="assets-center">
             <div class="capsule-bar">
-              <h2 id="set-heading" class="side-title" style="margin:0;">Tenants &amp; Sources</h2>
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                <button type="button" class="btn capsule sm mobile-toggle" id="set-nav-btn" aria-controls="sheet-panel">Sections</button>
+                <h2 id="set-heading" class="side-title" style="margin:0;">Tenants &amp; Sources</h2>
+              </div>
               <div id="set-actions" style="display:flex;gap:8px;align-items:center;"></div>
             </div>
             <div class="table-scroll hug" id="set-body"></div>
           </div>
         </section>
       </main>
+
+      <nav id="bottom-tab-bar" class="bottom-bar glass" role="navigation" aria-label="Mobile navigation">
+        <button type="button" class="btab-btn active" id="btab-home" data-space="home" aria-current="page">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+          <span>Home</span>
+        </button>
+        <button type="button" class="btab-btn" id="btab-assets" data-space="assets">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span>Assets</span>
+          <span id="btab-assets-dot" class="btab-dot" hidden aria-hidden="true"></span>
+        </button>
+        <button type="button" class="btab-btn" id="btab-workbench" data-space="workbench">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l5 5-5 5M12 17h7"/></svg>
+          <span>SQL</span>
+        </button>
+        <button type="button" class="btab-btn" id="btab-pipelines" data-space="pipelines">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.2"/><circle cx="18" cy="6" r="2.2"/><circle cx="18" cy="18" r="2.2"/><path d="M8.2 6h7.6M6 8.2v6.3a3.5 3.5 0 0 0 3.5 3.5h6.3"/></svg>
+          <span>Pipelines</span>
+          <span id="btab-pipe-dot" class="btab-dot" hidden aria-hidden="true"></span>
+        </button>
+        <button type="button" class="btab-btn" id="btab-more" data-space="more" aria-expanded="false" aria-controls="sheet-panel">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>
+          <span>More</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Reusable Mobile/Tablet Slide-Up Bottom Sheet -->
+    <div id="sheet-bg" class="sheet-backdrop" hidden>
+      <div id="sheet-panel" class="bottom-sheet glass-strong" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+        <div id="sheet-handle" class="sheet-handle" aria-hidden="true"></div>
+        <div class="insp-top sheet-head">
+          <div id="sheet-title" class="sheet-title">Details</div>
+          <button type="button" id="sheet-close" class="btn capsule sm">Close</button>
+        </div>
+        <div id="sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <!-- Mobile More Navigation Sheet Hook -->
+    <div id="more-sheet" class="more-sheet" role="menu" aria-label="More navigation" hidden></div>
+
+    <!-- Offline Indicator Banner -->
+    <div id="offline-banner" class="offline-banner glass-strong" role="status" aria-live="polite" hidden>Offline — showing cached data where available.</div>
+
+    <!-- Service Worker Update Banner -->
+    <div id="sw-update-banner" class="sw-banner glass-strong" role="status" aria-live="polite" hidden>
+      <span>A new version of Arisoo is ready.</span>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button type="button" id="sw-update-btn" class="btn capsule prominent sm">Update</button>
+        <button type="button" id="sw-dismiss-btn" class="btn capsule sm">Later</button>
+      </div>
     </div>
 
     <!-- Drawer -->
