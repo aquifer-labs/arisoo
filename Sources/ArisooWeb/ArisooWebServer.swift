@@ -263,6 +263,7 @@ private struct HTTPRequest {
   let headers: [String: String]
   let body: Data
   let isLoopbackPeer: Bool
+  let allowedHosts: [String]
 
   static func isLoopbackPeer(_ descriptor: Int32) -> Bool {
     var storage = sockaddr_storage()
@@ -391,7 +392,8 @@ private struct HTTPRequest {
     return HTTPRequest(
       method: method, target: String(requestLine[1]), headers: headers,
       body: bytes[headerEnd.upperBound..<bodyEnd],
-      isLoopbackPeer: isLoopbackPeer
+      isLoopbackPeer: isLoopbackPeer,
+      allowedHosts: allowedHosts
     )
   }
 
@@ -563,6 +565,8 @@ private struct HTTPRequest {
         var obj: [String: JSONValue] = [
           "available": .bool(backend.memoryStore != nil),
           "unlocked": .bool(priv.isEmpty || effectiveLocked.isEmpty),
+          "defaultOpen": .bool(backend.privateSessionDefaultOpen),
+          "manuallyLocked": .bool(cookieValue(named: ArisooConstants.memoryLockedCookieName) == "1"),
           "collections": .array(configured.map(JSONValue.string)),
           "privateCollections": .array(priv.map(JSONValue.string)),
           "lockedCollections": .array(effectiveLocked.map(JSONValue.string)),
@@ -825,6 +829,27 @@ private struct HTTPRequest {
           throw HTTPFailure(403, "Private memory collection is locked.")
         }
         return try await .json(memory.getItem(id: id, collection: col, allowedCollections: access.allowed))
+      case WebRoute.memoryCommunities:
+        try require("GET")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        let access = await memoryAccess(using: backend, store: memory)
+        let requestedCols = queryItems.first { $0.name == "collection" }?.value
+          .flatMap { $0.isEmpty ? nil : [$0] }
+        if let requestedCols, requestedCols.contains(where: access.locked.contains) {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        let scopedCols = access.intersect(requestedCols)
+        if let requestedCols, !requestedCols.isEmpty, scopedCols?.isEmpty == true {
+          throw HTTPFailure(403, "Private memory collection is locked.")
+        }
+        let reports = (try? await memory.communities(collections: scopedCols)) ?? []
+        return try .json(JSONValue.object([
+          "communities": try JSONValue.from(reports),
+          "total": .integer(Int64(reports.count)),
+          "unlocked": .bool(access.unlocked),
+        ]))
       case "/api/memory/graph":
         try require("GET")
         guard let memory = backend.memoryStore else {
@@ -958,12 +983,16 @@ private struct HTTPRequest {
         let cookieVal = Self.signSessionCookie(exp: exp, key: key)
         let secureFlag = headers["x-forwarded-proto"]?.lowercased() == "https" ? "; Secure" : ""
         let maxAgePart = remember ? "; Max-Age=\(ttl)" : ""
-        let setCookie = "arisoo_mem_session=\(cookieVal); HttpOnly; SameSite=Strict; Path=/api\(maxAgePart)\(secureFlag)"
+        let setCookie = "\(ArisooConstants.memorySessionCookieName)=\(cookieVal); HttpOnly; SameSite=Strict; Path=/api\(maxAgePart)\(secureFlag)"
         var resp = try HTTPResponse.json(JSONValue.object([
           "unlocked": .bool(true),
           "remember": .bool(remember),
         ]))
-        resp.setCookies = [setCookie]
+        var cookies = [setCookie]
+        if cookieValue(named: ArisooConstants.memoryLockedCookieName) != nil {
+          cookies.append("\(ArisooConstants.memoryLockedCookieName)=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+        }
+        resp.setCookies = cookies
         return resp
       case "/api/memory/lock":
         try require("POST")
@@ -973,8 +1002,9 @@ private struct HTTPRequest {
         await backend.memoryStore?.invalidateCaches()
         var resp = try HTTPResponse.json(JSONValue.object(["unlocked": .bool(false)]))
         resp.setCookies = [
-          "arisoo_mem_session=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0",
-          "arisoo_mem_session=; HttpOnly; SameSite=Strict; Path=/api/memory; Max-Age=0",
+          "\(ArisooConstants.memorySessionCookieName)=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0",
+          "\(ArisooConstants.memorySessionCookieName)=; HttpOnly; SameSite=Strict; Path=/api/memory; Max-Age=0",
+          "\(ArisooConstants.memoryLockedCookieName)=1; Path=/; HttpOnly; SameSite=Lax",
         ]
         return resp
       case "/api/settings/private-session":
@@ -984,7 +1014,14 @@ private struct HTTPRequest {
           }
           let priv = backend.privateMemoryCollections
           let settings = await backend.privateSessionSettings()
-          let methodLabel = await hasValidUnlockCookie(using: backend) ? "cookie" : "loopback"
+          let methodLabel: String
+          if await hasValidUnlockCookie(using: backend) {
+            methodLabel = "cookie"
+          } else if isTrustedLocalLoopbackRequest {
+            methodLabel = "loopback"
+          } else {
+            methodLabel = "default_open"
+          }
           let kept = settings.keepOpenEnabled
             ? Set(settings.keptOpenCollections).intersection(priv)
             : Set<String>()
@@ -1044,9 +1081,13 @@ private struct HTTPRequest {
           let cookieVal = Self.signSessionCookie(exp: exp, key: key)
           let secureFlag = headers["x-forwarded-proto"]?.lowercased() == "https" ? "; Secure" : ""
           let maxAgePart = remember ? "; Max-Age=\(ttl)" : ""
-          resp.setCookies = [
-            "arisoo_mem_session=\(cookieVal); HttpOnly; SameSite=Strict; Path=/api\(maxAgePart)\(secureFlag)"
+          var cookies = [
+            "\(ArisooConstants.memorySessionCookieName)=\(cookieVal); HttpOnly; SameSite=Strict; Path=/api\(maxAgePart)\(secureFlag)"
           ]
+          if cookieValue(named: ArisooConstants.memoryLockedCookieName) != nil {
+            cookies.append("\(ArisooConstants.memoryLockedCookieName)=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+          }
+          resp.setCookies = cookies
         }
         return resp
       case "/api/sources":
@@ -1579,8 +1620,19 @@ private struct HTTPRequest {
     return lower == "shared" || lower == sharedAlias.lowercased()
   }
 
+  private var isLoopbackOrAllowedHostRequest: Bool {
+    guard let host = headers["host"], !host.isEmpty else { return false }
+    guard Self.isAllowedHost(host, allowedHosts: allowedHosts) else { return false }
+    if let fetchSite = headers["sec-fetch-site"]?.lowercased(),
+      !["same-origin", "same-site", "none"].contains(fetchSite)
+    {
+      return false
+    }
+    return true
+  }
+
   private func hasValidUnlockCookie(using backend: any ArisooWebBackend) async -> Bool {
-    guard let cookie = cookieValue(named: "arisoo_mem_session"),
+    guard let cookie = cookieValue(named: ArisooConstants.memorySessionCookieName),
       let key = await backend.memorySessionSigningKey(),
       Self.verifySessionCookie(cookie, key: key)
     else { return false }
@@ -1588,10 +1640,19 @@ private struct HTTPRequest {
   }
 
   private func hasPrivateAccess(using backend: any ArisooWebBackend) async -> Bool {
+    if cookieValue(named: ArisooConstants.memoryLockedCookieName) == "1" {
+      return false
+    }
     if await hasValidUnlockCookie(using: backend) {
       return true
     }
-    return isTrustedLocalLoopbackRequest
+    if isTrustedLocalLoopbackRequest {
+      return true
+    }
+    if backend.privateSessionDefaultOpen, isLoopbackOrAllowedHostRequest {
+      return true
+    }
+    return false
   }
 
   private func memoryAccess(

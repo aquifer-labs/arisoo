@@ -745,6 +745,43 @@ public struct MemoryGraph: Sendable, Codable {
   }
 }
 
+public struct MemoryCommunityReport: Sendable, Codable, Equatable {
+  public let id: UUID
+  public let collection: String
+  public let namespace: String
+  public let communityID: String
+  public let level: Int
+  public let title: String
+  public let summary: String
+  public let memberCount: Int
+  public let topEntities: [String]
+  public let memberNodeIDs: [String]
+
+  public init(
+    id: UUID,
+    collection: String,
+    namespace: String,
+    communityID: String,
+    level: Int,
+    title: String,
+    summary: String,
+    memberCount: Int,
+    topEntities: [String] = [],
+    memberNodeIDs: [String] = []
+  ) {
+    self.id = id
+    self.collection = collection
+    self.namespace = namespace
+    self.communityID = communityID
+    self.level = level
+    self.title = title
+    self.summary = summary
+    self.memberCount = memberCount
+    self.topEntities = topEntities
+    self.memberNodeIDs = memberNodeIDs
+  }
+}
+
 /// Resolves memory for an already-authorized control-plane session.
 public protocol MemoryStoreProvider: Sendable {
   var configuredCollections: [String] { get }
@@ -759,6 +796,7 @@ public protocol MemoryStoreProvider: Sendable {
   func link(_ req: MemoryLinkRequest, allowedCollections: [String]?) async throws -> MemoryEntry
   func retract(id: UUID, collection: String?, allowedCollections: [String]?) async throws -> MemoryEntry
   func graph(_ req: MemoryGraphRequest) async throws -> MemoryGraph
+  func communities(collections: [String]?) async throws -> [MemoryCommunityReport]
   func telemetry(collections: [String]?) async throws -> MemoryStoreTelemetry
   func invalidateCaches() async
   func streamCollectionCounts(collections: [String]?) async throws -> [String: Int]
@@ -786,6 +824,7 @@ public extension MemoryStoreProvider {
   var configuredCollections: [String] { [] }
   var supportsLinkAndRetract: Bool { true }
   func invalidateCaches() async {}
+  func communities(collections: [String]?) async throws -> [MemoryCommunityReport] { [] }
   func retract(
     id: UUID, collection: String?, allowedCollections: [String]?
   ) async throws -> MemoryEntry {

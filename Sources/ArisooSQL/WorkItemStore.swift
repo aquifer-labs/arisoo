@@ -1201,43 +1201,19 @@ struct WorkItemRecordProjection: Sendable {
   }
 
   private static func parseExtV2(_ value: JSONValue?) -> [String: JSONValue]? {
-    guard let value else { return nil }
-    if let obj = value.objectValue { return obj }
-    if let str = value.stringValue,
-      let data = str.data(using: .utf8),
-      let decoded = try? JSONDecoder().decode(JSONValue.self, from: data)
-    {
-      return decoded.objectValue
-    }
-    return nil
+    QdrantHelpers.parseExtV2(value)
   }
 
   private static func idString(_ value: JSONValue) -> String {
-    switch value {
-    case .string(let s): s
-    case .integer(let i): String(i)
-    case .number(let d): String(d)
-    default: String(describing: value)
-    }
+    QdrantHelpers.idString(value)
   }
 
   private static func deriveTitle(from content: String, fallback: String) -> String {
-    let first = content.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
-    guard !first.isEmpty else { return fallback }
-    return first.count > 88 ? String(first.prefix(87)) + "…" : first
+    QdrantHelpers.deriveTitle(from: content, fallback: fallback)
   }
 
   private static func uuidFromID(_ raw: String) -> UUID {
-    if let parsed = UUID(uuidString: raw) { return parsed }
-    let bytes = Array(raw.utf8.prefix(16))
-    var padded = [UInt8](repeating: 0, count: 16)
-    for (i, b) in bytes.enumerated() { padded[i] = b }
-    return UUID(uuid: (
-      padded[0], padded[1], padded[2], padded[3],
-      padded[4], padded[5], (padded[6] & 0x0F) | 0x50, padded[7],
-      (padded[8] & 0x3F) | 0x80, padded[9], padded[10], padded[11],
-      padded[12], padded[13], padded[14], padded[15]
-    ))
+    QdrantHelpers.deterministicUUID(for: raw)
   }
 }
 

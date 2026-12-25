@@ -1,7 +1,5 @@
 import ArisooCore
-import CryptoKit
 import Foundation
-import os
 
 /// Reads, searches, facets, and builds graphs over memory entries in Qdrant over REST
 /// (strictly read-only against Qdrant). Mutations route through the configured Artesian CLI;
@@ -31,11 +29,6 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let tiers: [String: Int]
   }
 
-  private struct CachedTelemetry: Sendable {
-    let fetchedAt: Date
-    let value: MemoryStoreTelemetry
-  }
-
   private struct WorkItemsCacheKey: Hashable, Sendable {
     let collections: [String]
     let project: String?
@@ -47,25 +40,16 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let maxScanPages: Int
   }
 
-  private struct CachedWorkItems: Sendable {
-    let fetchedAt: Date
-    let value: WorkItemListResponse
-  }
-
-  private struct CachedFacets: Sendable {
-    let fetchedAt: Date
-    let value: MemoryFacets
-  }
-
-  public static let defaultCacheTTL: TimeInterval = 15
+  public static let defaultCacheTTL: TimeInterval = ArisooConstants.defaultCacheTTL
 
   private let session: URLSession
   private var cache: [CacheKey: PointRef] = [:]
   private var tierSampleCache: [String: TierSampleCache] = [:]
   private let cacheTTL: TimeInterval
-  private let telemetryCacheLock = OSAllocatedUnfairLock<[String: CachedTelemetry]>(initialState: [:])
-  private let workItemsCacheLock = OSAllocatedUnfairLock<[WorkItemsCacheKey: CachedWorkItems]>(initialState: [:])
-  private let facetsCacheLock = OSAllocatedUnfairLock<[String: CachedFacets]>(initialState: [:])
+  private let telemetryCache: TTLMemoryCache<String, MemoryStoreTelemetry>
+  private let workItemsCache: TTLMemoryCache<WorkItemsCacheKey, WorkItemListResponse>
+  private let facetsCache: TTLMemoryCache<String, MemoryFacets>
+  private let communitiesCache: TTLMemoryCache<String, [MemoryCommunityReport]>
 
   public nonisolated var configuredCollections: [String] { collections }
   public nonisolated var supportsLinkAndRetract: Bool { false }
@@ -88,6 +72,10 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     self.apiKeyFile = apiKeyFile
     self.cliCommand = cliCommand
     self.cacheTTL = cacheTTL
+    self.telemetryCache = TTLMemoryCache(ttl: cacheTTL)
+    self.workItemsCache = TTLMemoryCache(ttl: cacheTTL)
+    self.facetsCache = TTLMemoryCache(ttl: cacheTTL)
+    self.communitiesCache = TTLMemoryCache(ttl: cacheTTL)
     self.urlPolicy = WorkItemURLValidator.Policy(
       allowedOrigins: allowedOrigins,
       allowLoopbackHTTP: allowLoopbackHTTP
@@ -237,10 +225,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let targetCols = resolvedCollections(requested).sorted()
     let cacheKey = targetCols.joined(separator: "\u{1F}")
     let now = Date()
-    if let cached = facetsCacheLock.withLock({ $0[cacheKey] }),
-      now.timeIntervalSince(cached.fetchedAt) < cacheTTL
-    {
-      return cached.value
+    if let cached = facetsCache.get(cacheKey, now: now) {
+      return cached
     }
 
     let apiKey = resolveAPIKey()
@@ -324,7 +310,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       recordKinds: toBuckets(kindMap, limit: 20),
       states: toBuckets(stateMap, limit: 10)
     )
-    facetsCacheLock.withLock { $0[cacheKey] = CachedFacets(fetchedAt: now, value: result) }
+    facetsCache.set(cacheKey, value: result, now: now)
     return result
   }
 
@@ -522,9 +508,10 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   }
 
   public nonisolated func invalidateTTLCaches() {
-    telemetryCacheLock.withLock { $0.removeAll() }
-    workItemsCacheLock.withLock { $0.removeAll() }
-    facetsCacheLock.withLock { $0.removeAll() }
+    telemetryCache.removeAll()
+    workItemsCache.removeAll()
+    facetsCache.removeAll()
+    communitiesCache.removeAll()
   }
 
   public func invalidateCaches() async {
@@ -552,10 +539,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let targetCols = resolvedCollections(requested).sorted()
     let cacheKey = targetCols.joined(separator: "\u{1F}")
     let now = Date()
-    if let cached = telemetryCacheLock.withLock({ $0[cacheKey] }),
-      now.timeIntervalSince(cached.fetchedAt) < cacheTTL
-    {
-      return cached.value
+    if let cached = telemetryCache.get(cacheKey, now: now) {
+      return cached
     }
 
     let apiKey = resolveAPIKey()
@@ -684,7 +669,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         tiersSampled: tiersSampled
       )
     )
-    telemetryCacheLock.withLock { $0[cacheKey] = CachedTelemetry(fetchedAt: Date(), value: result) }
+    telemetryCache.set(cacheKey, value: result)
     return result
   }
 
@@ -911,10 +896,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       maxScanPages: filter.maxScanPages
     )
     let now = Date()
-    if let cached = workItemsCacheLock.withLock({ $0[cacheKey] }),
-      now.timeIntervalSince(cached.fetchedAt) < cacheTTL
-    {
-      return cached.value
+    if let cached = workItemsCache.get(cacheKey, now: now) {
+      return cached
     }
 
     let scan = try await scanWorkItemRecords(
@@ -932,7 +915,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       urlPolicy: urlPolicy,
       scanWindowStart: scan.windowStart
     )
-    workItemsCacheLock.withLock { $0[cacheKey] = CachedWorkItems(fetchedAt: Date(), value: result) }
+    workItemsCache.set(cacheKey, value: result)
     return result
   }
 
@@ -1548,6 +1531,89 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     return nil
   }
 
+  public func communities(collections requested: [String]?) async throws -> [MemoryCommunityReport] {
+    let targetCols = resolvedCollections(requested).sorted()
+    let cacheKey = targetCols.joined(separator: "\u{1F}")
+    let now = Date()
+    if let cached = communitiesCache.get(cacheKey, now: now) {
+      return cached
+    }
+    let apiKey = resolveAPIKey()
+    let filter: JSONValue = .object([
+      "must": .array([
+        .object([
+          "key": .string(QdrantField.entityKind),
+          "match": .object(["value": .string(QdrantField.communityReportKind)]),
+        ]),
+      ]),
+    ])
+    var reports: [MemoryCommunityReport] = []
+    for col in targetCols {
+      let body: JSONValue = .object([
+        "filter": filter,
+        "limit": .integer(100),
+        "with_payload": .bool(true),
+        "with_vector": .bool(false),
+      ])
+      guard let data = try? await sendJSON(
+        method: "POST",
+        path: "collections/\(encodePath(col))/points/scroll",
+        body: body,
+        apiKey: apiKey,
+        errorPrefix: "Failed to scroll community reports in \(col)"
+      ),
+        let decoded = try? JSONDecoder().decode(JSONValue.self, from: data),
+        let points = decoded.objectValue?["result"]?.objectValue?["points"]?.arrayValue
+      else { continue }
+      for point in points {
+        guard let obj = point.objectValue,
+          let rawID = obj["id"],
+          let payload = obj["payload"]?.objectValue
+        else { continue }
+        let meta = payload[QdrantField.metadata]?.objectValue
+        let content = payload[QdrantField.content]?.stringValue ?? ""
+        let rawTitle = payload[QdrantField.title]?.stringValue
+          ?? meta?[QdrantField.title]?.stringValue
+          ?? QdrantHelpers.deriveTitle(from: content, fallback: "Community")
+        let title = QdrantHelpers.cleanDisplayTitle(rawTitle)
+        let commID = payload[QdrantField.communityID]?.stringValue
+          ?? meta?[QdrantField.communityID]?.stringValue
+          ?? QdrantHelpers.idString(rawID)
+        let level = payload[QdrantField.communityLevel]?.intValue
+          ?? meta?[QdrantField.communityLevel]?.intValue
+          ?? 0
+        let memberCount = payload[QdrantField.memberCount]?.intValue
+          ?? meta?[QdrantField.memberCount]?.intValue
+          ?? (payload[QdrantField.memberNodeIDs]?.arrayValue?.count ?? 0)
+        let topEntities = (payload[QdrantField.topEntities]?.arrayValue
+          ?? meta?[QdrantField.topEntities]?.arrayValue ?? []).compactMap(\.stringValue)
+        let memberNodeIDs = (payload[QdrantField.memberNodeIDs]?.arrayValue
+          ?? meta?[QdrantField.memberNodeIDs]?.arrayValue ?? []).compactMap(\.stringValue)
+        let ns = payload[QdrantField.namespacePath]?.stringValue
+          ?? payload[QdrantField.project]?.stringValue
+          ?? col
+        reports.append(MemoryCommunityReport(
+          id: QdrantHelpers.deterministicUUID(for: QdrantHelpers.idString(rawID)),
+          collection: col,
+          namespace: ns,
+          communityID: commID,
+          level: level,
+          title: title.isEmpty ? "Community \(commID)" : title,
+          summary: content,
+          memberCount: memberCount,
+          topEntities: topEntities,
+          memberNodeIDs: memberNodeIDs
+        ))
+      }
+    }
+    reports.sort {
+      if $0.level != $1.level { return $0.level > $1.level }
+      return $0.memberCount > $1.memberCount
+    }
+    communitiesCache.set(cacheKey, value: reports, now: now)
+    return reports
+  }
+
   @discardableResult
   private func sendJSON(
     method: String,
@@ -1556,82 +1622,34 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     apiKey: String?,
     errorPrefix: String
   ) async throws -> Data {
-    guard let url = URL(string: path, relativeTo: baseURL.appending(path: "")) else {
-      throw ArisooError.invalidConfig("Invalid Qdrant endpoint URL.")
-    }
-    var request = URLRequest(url: url)
-    request.httpMethod = method
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    if let apiKey, !apiKey.isEmpty {
-      request.setValue(apiKey, forHTTPHeaderField: "api-key")
-    }
-    request.httpBody = try JSONEncoder().encode(body)
-    let (data, response) = try await session.data(for: request)
-    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-      throw ArisooError.executionFailed("\(errorPrefix) (HTTP \(code)).")
-    }
-    return data
+    try await QdrantHelpers.sendJSON(
+      session: session,
+      baseURL: baseURL,
+      method: method,
+      path: path,
+      body: body,
+      apiKey: apiKey,
+      errorPrefix: errorPrefix
+    )
   }
 
   private func encodePath(_ value: String) -> String {
-    value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? value
+    QdrantHelpers.encodePath(value)
   }
 
   private func resolveAPIKey() -> String? {
-    if let env = apiKeyEnv, let value = ProcessInfo.processInfo.environment[env], !value.isEmpty {
-      return value
-    }
-    guard let apiKeyFile else { return nil }
-    let expanded = apiKeyFile.hasPrefix("~/")
-      ? (apiKeyFile as NSString).expandingTildeInPath
-      : apiKeyFile
-    guard let text = try? String(contentsOfFile: expanded, encoding: .utf8) else { return nil }
-    let keyName = apiKeyEnv ?? "QDRANT__SERVICE__API_KEY"
-    for rawLine in text.split(whereSeparator: \.isNewline) {
-      let line = rawLine.trimmingCharacters(in: .whitespaces)
-      if line.isEmpty || line.hasPrefix("#") { continue }
-      let stripped = line.hasPrefix("export ") ? String(line.dropFirst(7)) : line
-      guard let eq = stripped.firstIndex(of: "=") else { continue }
-      let name = stripped[..<eq].trimmingCharacters(in: .whitespaces)
-      guard name == keyName else { continue }
-      var value = stripped[stripped.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-      if value.hasPrefix("\""), value.hasSuffix("\""), value.count >= 2 {
-        value = String(value.dropFirst().dropLast())
-      } else if value.hasPrefix("'"), value.hasSuffix("'"), value.count >= 2 {
-        value = String(value.dropFirst().dropLast())
-      }
-      return value.isEmpty ? nil : value
-    }
-    return nil
+    QdrantHelpers.resolveAPIKey(env: apiKeyEnv, file: apiKeyFile)
   }
 
   private static func deriveTitle(from content: String, fallback: String) -> String {
-    let first = content
-      .split(whereSeparator: \.isNewline)
-      .first?
-      .trimmingCharacters(in: .whitespaces) ?? ""
-    guard !first.isEmpty else { return fallback }
-    return first.count > 88 ? String(first.prefix(87)) + "..." : first
+    QdrantHelpers.deriveTitle(from: content, fallback: fallback)
   }
 
   private static func idString(_ value: JSONValue) -> String {
-    switch value {
-    case .string(let s): s
-    case .integer(let i): String(i)
-    case .number(let d): String(d)
-    default: String(describing: value)
-    }
+    QdrantHelpers.idString(value)
   }
 
   private static func uuid(for raw: String) -> UUID {
-    if let parsed = UUID(uuidString: raw) { return parsed }
-    let bytes = Array(SHA256.hash(data: Data(raw.utf8)).prefix(16))
-    return UUID(uuid: (
-      bytes[0], bytes[1], bytes[2], bytes[3],
-      bytes[4], bytes[5], (bytes[6] & 0x0F) | 0x50, bytes[7],
-      (bytes[8] & 0x3F) | 0x80, bytes[9], bytes[10], bytes[11],
-      bytes[12], bytes[13], bytes[14], bytes[15]
-    ))
+    QdrantHelpers.deterministicUUID(for: raw)
   }
 }

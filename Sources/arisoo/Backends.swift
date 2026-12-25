@@ -427,6 +427,10 @@ struct LiveWebBackend: ArisooWebBackend {
     config.memory?.privateCollections ?? []
   }
 
+  var privateSessionDefaultOpen: Bool {
+    config.webPrivateSessionDefaultOpen
+  }
+
   private var privateSessionFileURL: URL {
     URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
       .appendingPathComponent("private-session.json")

@@ -205,7 +205,7 @@ struct ArisooWebTests {
     #expect(swReply.headers["x-content-type-options"] == "nosniff")
     let sw = String(decoding: swReply.body, as: UTF8.self)
     for required in [
-      "arisoo-shell-v5", "arisoo-api-v1", "SKIP_WAITING", "PURGE_RUNTIME",
+      "arisoo-shell-v6", "arisoo-api-v2", "SKIP_WAITING", "PURGE_RUNTIME",
       "req.method !== 'GET'", "url.origin !== self.location.origin",
       "NEVER_CACHE_PREFIXES", "READ_API_ALLOWLIST",
       "/api/memory", "/api/wiki", "/api/connectors", "/api/semantic", "/api/catalog",
@@ -222,7 +222,7 @@ struct ArisooWebTests {
     #expect(!allowlistBlock.contains("'/api/catalog'"))
     #expect(neverCacheBlock.contains("'/api/semantic'"))
     #expect(neverCacheBlock.contains("'/api/catalog'"))
-    #expect(!sw.contains("arisoo-shell-v4"))
+    #expect(!sw.contains("arisoo-shell-v5"))
     let headSW = try await request("/sw.js", method: "HEAD")
     #expect(headSW.status == 200)
     #expect(headSW.body.isEmpty)

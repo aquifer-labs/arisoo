@@ -25,6 +25,7 @@ public protocol ArisooWebBackend: Sendable {
   var executor: any QueryExecutor { get }
   var memoryStore: (any MemoryStoreProvider)? { get }
   var privateMemoryCollections: [String] { get }
+  var privateSessionDefaultOpen: Bool { get }
   var artesianTelemetryDirectory: URL { get }
   func verifyMemoryUnlockToken(_ token: String) async -> Bool
   func memorySessionSigningKey() async -> Data?
@@ -228,6 +229,7 @@ public extension ArisooWebBackend {
   var sharedCatalogAlias: String { "lake" }
   var memoryStore: (any MemoryStoreProvider)? { nil }
   var privateMemoryCollections: [String] { [] }
+  var privateSessionDefaultOpen: Bool { false }
   var artesianTelemetryDirectory: URL { ArtesianTelemetryReader.defaultDirectory }
   func verifyMemoryUnlockToken(_ token: String) async -> Bool { false }
   func memorySessionSigningKey() async -> Data? { nil }

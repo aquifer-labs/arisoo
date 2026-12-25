@@ -2,7 +2,7 @@ import Foundation
 
 /// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
 public enum ArisooVersion {
-  public static let current = "0.5.1"
+  public static let current = "0.5.2"
 }
 
 /// Declarative rolling retention policy applied before DuckLake maintenance compaction.
@@ -249,6 +249,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public var webPort: Int
   public var webAllowedHosts: [String]
   public var webAllowNonLoopback: Bool
+  public var webPrivateSessionDefaultOpen: Bool
   public var keychainAccount: String
   public var keychainNamespaces: [SecretNamespaceSpec]
   public var keychainPath: String?
@@ -277,6 +278,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     webPort: Int = 8780,
     webAllowedHosts: [String] = [],
     webAllowNonLoopback: Bool = false,
+    webPrivateSessionDefaultOpen: Bool = false,
     keychainAccount: String = "arisoo",
     keychainNamespaces: [SecretNamespaceSpec] = [.defaultArisoo],
     keychainPath: String? = nil,
@@ -304,6 +306,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     self.webPort = webPort
     self.webAllowedHosts = webAllowedHosts
     self.webAllowNonLoopback = webAllowNonLoopback
+    self.webPrivateSessionDefaultOpen = webPrivateSessionDefaultOpen
     self.keychainAccount = keychainAccount
     self.keychainNamespaces = keychainNamespaces.isEmpty ? [.defaultArisoo] : keychainNamespaces
     self.keychainPath = keychainPath
@@ -454,6 +457,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
       config.webPort = web["port"]?.intValue ?? config.webPort
       config.webAllowedHosts = web["allowed_hosts"]?.arrayValue?.compactMap(\.stringValue) ?? []
       config.webAllowNonLoopback = web["allow_non_loopback"]?.boolValue ?? false
+      config.webPrivateSessionDefaultOpen = web["private_session_default_open"]?.boolValue ?? false
     }
 
     if let secrets = doc.tables["secrets"] {

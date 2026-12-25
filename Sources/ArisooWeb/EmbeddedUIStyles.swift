@@ -1323,7 +1323,7 @@ enum EmbeddedUIStyles {
       white-space: nowrap;
       flex-shrink: 0;
     }
-    .wb-tab, .sql-tab {
+    .wb-tab {
       display: inline-flex;
       align-items: center;
       gap: 6px;
@@ -1342,13 +1342,13 @@ enum EmbeddedUIStyles {
       text-overflow: ellipsis;
       transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
     }
-    .wb-tab > span:first-child, .sql-tab > span:first-child {
+    .wb-tab > span:first-child {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
       min-width: 0;
     }
-    .wb-tab.active, .sql-tab.active {
+    .wb-tab.active {
       background: var(--accent-soft);
       border-color: var(--accent-line);
       color: var(--accent);
@@ -2087,10 +2087,6 @@ enum EmbeddedUIStyles {
     }
     .mem-ns-summary::-webkit-details-marker { display: none; }
     .mem-ns-children { display: flex; flex-direction: column; gap: 1px; padding-left: 10px; border-left: 1px solid var(--line); margin-left: 8px; }
-    .mem-cluster-rect { fill: var(--surface); fill-opacity: 0.6; stroke: var(--line-strong); stroke-dasharray: 4 3; stroke-width: 1; }
-    .mem-cluster-label { fill: var(--ink-3); font-family: var(--font-sans); font-size: 11px; font-weight: 650; letter-spacing: 0.03em; }
-    .mem-node.search-hit rect.m-box { stroke: var(--accent); stroke-width: 2.4; fill: var(--accent-soft); }
-    .mem-node.search-dim { opacity: 0.35; }
     .mem-unlock-hint {
       padding: 10px 12px;
       border-radius: var(--radius-node);
@@ -2267,14 +2263,148 @@ enum EmbeddedUIStyles {
       pointer-events: none;
     }
     .mem-graph-topbar > * { pointer-events: auto; }
+    .mem-header-bar {
+      flex-direction: column !important;
+      align-items: stretch !important;
+      gap: 6px !important;
+    }
+    .mem-header-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+      width: 100%;
+    }
+    .mem-header-row-1 {
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+    .mem-header-row-1::-webkit-scrollbar { display: none; }
+    .mem-header-row-2 { flex-wrap: wrap; }
+    .mem-header-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .mem-header-right { margin-left: auto; }
     .mem-graph-controls-left {
       display: flex;
       align-items: center;
       flex-wrap: wrap;
       gap: 6px;
-      flex: 1 1 320px;
+      flex: 1 1 auto;
       min-width: 0;
       max-width: 100%;
+    }
+    .mg-secondary-controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .mg-more-btn { display: none; }
+    .mg-comm-btn[aria-pressed="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent-line);
+      color: var(--accent);
+    }
+    .mem-comm-overlay {
+      position: absolute;
+      inset: 58px 12px 58px 12px;
+      z-index: 16;
+      overflow-y: auto;
+      padding: 14px;
+      border-radius: var(--radius-panel);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: var(--shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.16));
+    }
+    .mem-comm-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .mem-comm-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      gap: 10px;
+    }
+    .mem-comm-card {
+      padding: 12px;
+      border-radius: var(--radius-node);
+      background: var(--surface-sunken);
+      border: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      text-align: left;
+      transition: border-color var(--dur-fast) var(--ease-out);
+    }
+    .mem-comm-card:hover { border-color: var(--accent); }
+    .mem-comm-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--ink-3);
+      font-family: var(--font-mono);
+    }
+    .mem-comm-title { font-size: 13.5px; font-weight: 650; color: var(--ink); line-height: 1.3; }
+    .mem-comm-summary { font-size: 12px; color: var(--ink-2); line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+    .mem-card-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: 4px;
+      padding-top: 6px;
+      border-top: 1px solid var(--line);
+    }
+    .mem-card-actions .btn { height: 26px; min-height: 26px; padding: 0 9px; font-size: 11.5px; }
+    .home-run-rel {
+      font-size: 12px;
+      color: var(--ink-2);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .home-run-rel.running { color: var(--accent); font-weight: 600; }
+    .ob-mobile-bar { display: none; }
+    .ob-mobile-inst-lb {
+      min-width: 0;
+      flex: 1 1 150px;
+    }
+    .ob-status-pills .cap-btn { height: 28px; min-height: 28px; padding: 0 10px; font-size: 12px; }
+    .ob-agent-chip {
+      background: var(--accent-soft) !important;
+      border-color: var(--accent-line) !important;
+      color: var(--accent) !important;
+      font-size: 12px;
+    }
+    .ob-agent-link {
+      border: 0;
+      background: transparent;
+      padding: 0;
+      font: inherit;
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      cursor: pointer;
+    }
+    .ob-agent-link:hover { opacity: 0.85; }
+    .btn.ob-copied {
+      background: var(--ok-soft) !important;
+      border-color: rgba(22, 163, 74, 0.35) !important;
+      color: var(--ok) !important;
     }
     .obs-side-switch {
       display: flex;
@@ -2296,12 +2426,14 @@ enum EmbeddedUIStyles {
     }
     .obs-view-seg {
       max-width: 100%;
-      flex-wrap: wrap !important;
-      overflow-x: visible !important;
-      border-radius: 14px;
-      row-gap: 2px;
-      padding: 4px;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+      border-radius: 999px;
+      padding: 3px;
     }
+    .obs-view-seg::-webkit-scrollbar { display: none; }
     .obs-view-seg .cap-btn {
       flex-shrink: 0;
       white-space: nowrap;
@@ -2513,13 +2645,6 @@ enum EmbeddedUIStyles {
       color: var(--ink-2);
     }
     .conn-policy.admin { border-color: rgba(217, 119, 6, 0.35); background: var(--warn-soft); color: var(--warn); }
-    .conn-expand {
-      border-top: 1px solid var(--line);
-      padding-top: 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
     .conn-item {
       padding: 8px 10px;
       border-radius: var(--radius-ctl);
@@ -2532,7 +2657,6 @@ enum EmbeddedUIStyles {
     }
     .conn-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12.5px; font-weight: 620; color: var(--ink); }
     .conn-item-meta { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-3); overflow-wrap: anywhere; }
-    .conn-item-body { font-size: 12px; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 110px; overflow-y: auto; }
     .lg-dot.community { background: #0284C7; }
     .lg-dot.hub { background: var(--surface); border: 2.5px solid var(--accent); }
     .lg-dot.gap { background: var(--surface); border: 1.5px dashed var(--warn-dot); }
@@ -3343,24 +3467,49 @@ enum EmbeddedUIStyles {
       .lv-toggles { margin-left: 0; width: 100%; justify-content: flex-start; }
       .log-line { grid-template-columns: 40px minmax(0, 1fr); gap: 8px; padding: 1px 10px 1px 6px; }
 
-      .mem-graph-canvas { display: flex; flex-direction: column; height: auto; min-height: 460px; }
-      .mem-graph-mount { position: relative; inset: auto; flex: 1 1 260px; min-height: 260px; width: 100%; }
-      .mem-graph-topbar { position: relative; top: auto; left: auto; right: auto; flex-direction: column; align-items: stretch; gap: 6px; margin: 8px 8px 0; }
-      .mem-graph-controls-left { max-width: 100%; gap: 4px; }
+      .mem-graph-canvas { display: flex; flex-direction: column; height: auto; min-height: 440px; }
+      .mem-graph-mount { position: relative; inset: auto; flex: 1 1 340px; min-height: 340px; width: 100%; }
+      .mem-graph-topbar { position: relative; top: auto; left: auto; right: auto; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin: 8px 8px 4px; }
+      .mem-graph-controls-left { flex: 1 1 auto !important; width: 100%; max-width: 100%; gap: 6px; align-items: center; }
+      .mg-more-btn { display: inline-flex; height: 34px; min-height: 34px; padding: 0 10px; font-size: 12px; }
+      .mg-comm-btn { height: 34px; min-height: 34px; padding: 0 10px; font-size: 12px; }
+      .mg-secondary-controls { display: none; width: 100%; gap: 6px; padding-top: 2px; }
+      .mg-secondary-controls.open { display: flex; }
       .mem-edge-filters { padding: 2px; gap: 1px; align-self: flex-start; max-width: 100%; flex-wrap: wrap; }
-      .mem-edge-filters .cap-btn { height: 34px; min-height: 34px; padding: 0 9px; font-size: 12px; min-width: 0; }
-      .mem-graph-nav { justify-content: flex-end; gap: 6px; margin-bottom: 6px; }
-      .mem-graph-nav .btn { min-height: 36px; height: 36px; padding: 0 11px; }
+      .mem-edge-filters .cap-btn { height: 32px; min-height: 32px; padding: 0 9px; font-size: 12px; min-width: 0; }
+      .mem-graph-nav { justify-content: flex-end; gap: 6px; margin-bottom: 0; }
+      .mem-graph-nav .btn { min-height: 34px; height: 34px; padding: 0 10px; font-size: 12px; }
+      .mem-comm-overlay { position: relative; inset: auto; margin: 6px 8px 8px; max-height: 460px; }
       .mem-graph-legend { display: none; }
       .mg-insights-strip { display: none; }
       .mem-graph-footer { position: relative; left: auto; right: auto; bottom: auto; margin: 0 8px 8px; flex-direction: column; align-items: stretch; gap: 6px; }
       .mem-graph-footer .graph-hud { align-self: flex-end; }
       .mem-graph-footer .graph-note { font-size: 11px; padding: 2px 8px; align-self: flex-start; }
-      .obs-view-seg { width: 100%; flex-wrap: wrap !important; overflow-x: visible !important; }
+      .mem-header-row-2 { gap: 6px; }
+      .mem-header-right { margin-left: 0; width: 100%; justify-content: space-between; }
+      .obs-view-seg { width: auto; flex-wrap: nowrap !important; overflow-x: auto !important; }
+      .obs-view-seg .cap-btn { min-height: 34px; height: 34px; padding: 0 12px; font-size: 12.5px; }
+      .mem-card-actions .btn { min-height: 36px; height: 36px; padding: 0 12px; font-size: 12.5px; }
       .ob-workspace { flex-direction: column; height: auto; flex: 0 0 auto; }
       .ob-sidebar { display: none; }
       .ob-reader { display: none; }
       .ob-center { flex: 0 0 auto; width: 100%; }
+      .ob-mobile-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+      }
+      .ob-mobile-views {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        flex: 1 1 200px;
+      }
+      .ob-mobile-views .cap-btn { justify-content: center; height: 36px; min-height: 36px; font-size: 12.5px; }
+      .ob-mobile-inst-lb .lb-btn { min-height: 44px; height: 44px; width: 100%; }
+      .ob-status-pills .cap-btn { min-height: 36px; height: 36px; }
+      .ob-row { min-height: 44px; padding: 12px; }
       .conn-grid { grid-template-columns: minmax(0, 1fr); padding: 8px 0; }
       .mem-scroll-pane { flex: 0 0 auto; overflow: visible; padding-right: 0; }
       .obs-stage-flow { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }

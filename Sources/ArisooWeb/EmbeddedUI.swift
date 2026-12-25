@@ -132,8 +132,8 @@ enum EmbeddedUI {
 
             <div>
               <div class="sec-row">
-                <h2>Top Active Pipelines</h2>
-                <span class="muted num">Last 14 runs per job</span>
+                <h2>Recently Active Pipelines</h2>
+                <span class="muted num">Running pinned · 14-run sparkline</span>
               </div>
               <div class="table-scroll hug" id="home-mini-grid"></div>
             </div>
@@ -313,8 +313,8 @@ enum EmbeddedUI {
             </div>
           </aside>
           <div class="assets-center">
-            <div class="capsule-bar">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;max-width:100%;">
+            <div class="capsule-bar mem-header-bar">
+              <div class="mem-header-row mem-header-row-1">
                 <div class="capsule-group glass seg obs-view-seg" id="mem-view-mode" role="group" aria-label="Knowledge observatory view">
                   <button type="button" class="cap-btn active" data-view="graph">Graph</button>
                   <button type="button" class="cap-btn" data-view="wiki">Wiki</button>
@@ -325,21 +325,25 @@ enum EmbeddedUI {
                   <button type="button" class="cap-btn" data-view="work-items">Work Items</button>
                   <button type="button" class="cap-btn" data-view="list">List</button>
                 </div>
-                <div class="capsule-group glass seg" id="mem-filter" role="group" aria-label="Memory state">
-                  <button type="button" class="cap-btn active" data-state="active">Active</button>
-                  <button type="button" class="cap-btn" data-state="archived">Archived</button>
-                  <button type="button" class="cap-btn" data-state="all">All</button>
-                </div>
-                <div id="mem-sort-lb"></div>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span id="mem-live-badge" class="mem-live-badge" title="Real-time memory stream status" aria-live="polite">
-                  <span class="live-dot"></span><span id="mem-live-text">Connecting</span>
-                </span>
-                <button type="button" class="btn capsule sm mobile-toggle" id="mem-filters-btn" aria-controls="sheet-panel">Filters</button>
-                <button type="button" class="btn capsule sm mobile-toggle" id="mem-reader-btn" aria-controls="sheet-panel">Reader</button>
-                <span id="mem-count" class="muted num" style="font-size:var(--text-sub);"></span>
-                <button type="button" class="btn capsule prominent sm" id="mem-new-btn">+ New Memory</button>
+              <div class="mem-header-row mem-header-row-2">
+                <div class="mem-header-group">
+                  <div class="capsule-group glass seg" id="mem-filter" role="group" aria-label="Memory state">
+                    <button type="button" class="cap-btn active" data-state="active">Active</button>
+                    <button type="button" class="cap-btn" data-state="archived">Archived</button>
+                    <button type="button" class="cap-btn" data-state="all">All</button>
+                  </div>
+                  <div id="mem-sort-lb"></div>
+                </div>
+                <div class="mem-header-group mem-header-right">
+                  <span id="mem-live-badge" class="mem-live-badge" title="Real-time memory stream status" aria-live="polite">
+                    <span class="live-dot"></span><span id="mem-live-text">Connecting</span>
+                  </span>
+                  <button type="button" class="btn capsule sm mobile-toggle" id="mem-filters-btn" aria-controls="sheet-panel">Filters</button>
+                  <button type="button" class="btn capsule sm mobile-toggle" id="mem-reader-btn" aria-controls="sheet-panel">Reader</button>
+                  <span id="mem-count" class="muted num" style="font-size:var(--text-sub);"></span>
+                  <button type="button" class="btn capsule prominent sm" id="mem-new-btn">+ New Memory</button>
+                </div>
               </div>
             </div>
             <div id="mem-lock-bar" class="mem-lock-bar" hidden></div>
@@ -358,23 +362,33 @@ enum EmbeddedUI {
                     <button type="button" class="cap-btn active" data-gsrc="memory">Memory</button>
                     <button type="button" class="cap-btn" data-gsrc="wiki">Wiki</button>
                   </div>
-                  <div class="mem-edge-filters glass seg" id="mg-mode-toggle" role="group" aria-label="Graph coloring mode">
-                    <button type="button" class="cap-btn active" data-gmode="type">Type</button>
-                    <button type="button" class="cap-btn" data-gmode="community">Community</button>
-                    <button type="button" class="cap-btn" data-gmode="insights">Insights</button>
+                  <div class="mem-edge-filters glass seg" id="mg-rag-mode" role="group" aria-label="GraphRAG retrieval mode">
+                    <button type="button" class="cap-btn active" data-rag="hybrid">Hybrid</button>
+                    <button type="button" class="cap-btn" data-rag="local">Local</button>
+                    <button type="button" class="cap-btn" data-rag="global">Global</button>
+                    <button type="button" class="cap-btn" data-rag="drift">DRIFT</button>
                   </div>
-                  <div class="mem-edge-filters glass seg" id="mem-edge-filters">
-                    <button type="button" class="cap-btn active" data-edge="relation">Relations</button>
-                    <button type="button" class="cap-btn active" data-edge="supersedes">Supersedes</button>
-                    <button type="button" class="cap-btn active" data-edge="evidence">Evidence</button>
-                    <button type="button" class="cap-btn" data-edge="shared_tag">Tags</button>
-                    <button type="button" class="cap-btn" id="mg-focus-btn" hidden>Focus</button>
+                  <button type="button" class="btn capsule sm glass mg-comm-btn" id="mg-comm-btn" aria-pressed="false">Communities</button>
+                  <button type="button" class="btn capsule sm glass mg-more-btn" id="mg-more-btn" aria-expanded="false" aria-controls="mg-secondary-controls">Filters</button>
+                  <div class="mg-secondary-controls" id="mg-secondary-controls">
+                    <div class="mem-edge-filters glass seg" id="mg-mode-toggle" role="group" aria-label="Graph coloring mode">
+                      <button type="button" class="cap-btn active" data-gmode="type">Type</button>
+                      <button type="button" class="cap-btn" data-gmode="community">Community</button>
+                      <button type="button" class="cap-btn" data-gmode="insights">Insights</button>
+                    </div>
+                    <div class="mem-edge-filters glass seg" id="mem-edge-filters">
+                      <button type="button" class="cap-btn active" data-edge="relation">Relations</button>
+                      <button type="button" class="cap-btn active" data-edge="supersedes">Supersedes</button>
+                      <button type="button" class="cap-btn active" data-edge="evidence">Evidence</button>
+                      <button type="button" class="cap-btn" data-edge="shared_tag">Tags</button>
+                      <button type="button" class="cap-btn" id="mg-focus-btn" hidden>Focus</button>
+                    </div>
                   </div>
                 </div>
                 <div class="mem-graph-nav">
                   <button type="button" class="btn capsule sm glass" id="mg-back-all" hidden aria-label="Back to all nodes">
                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3L5 8l5 5"/><path d="M5 8h8"/></svg>
-                    <span>Back to All</span>
+                    <span>Back</span>
                   </button>
                   <button type="button" class="btn capsule sm glass" id="mg-reset" aria-label="Reset graph view and filters">
                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8a5.5 5.5 0 1 1 1.6 3.9"/><path d="M2.5 12.5v-3.5H6"/></svg>
@@ -382,6 +396,7 @@ enum EmbeddedUI {
                   </button>
                 </div>
               </div>
+              <div id="mem-communities-overlay" class="mem-comm-overlay" hidden aria-label="GraphRAG Communities"></div>
               <div id="mem-graph-mount" class="mem-graph-mount">
                 <canvas id="mem-graph-canvas" tabindex="0" aria-label="Interactive knowledge and memory graph" role="img"></canvas>
               </div>
@@ -474,13 +489,26 @@ enum EmbeddedUI {
           <div class="ob-center">
             <div class="capsule-bar ob-topbar">
               <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
-                <button type="button" class="btn capsule sm mobile-toggle" id="ob-instances-btn" aria-controls="sheet-panel">Instances</button>
                 <span id="ob-heading" class="ob-heading">Routines</span>
                 <span id="ob-count" class="muted num" style="font-size:var(--text-sub);"></span>
+                <div class="capsule-group glass seg ob-status-pills" id="ob-status-pills" role="group" aria-label="Filter routines by status">
+                  <button type="button" class="cap-btn active" data-obstatus="all">All</button>
+                  <button type="button" class="cap-btn" data-obstatus="active">Active</button>
+                  <button type="button" class="cap-btn" data-obstatus="paused">Paused</button>
+                </div>
+                <button type="button" class="btn capsule sm ob-agent-chip" id="ob-agent-chip" hidden aria-label="Clear agent filter"></button>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;">
+              <div style="display:flex;align-items:center;gap:6px;">
                 <button type="button" class="btn capsule sm mobile-toggle" id="ob-reader-btn" aria-controls="sheet-panel">Details</button>
                 <button type="button" class="btn capsule sm" id="ob-refresh-btn">Refresh</button>
+              </div>
+            </div>
+            <div class="ob-mobile-bar" id="ob-mobile-bar">
+              <div id="ob-mobile-inst-lb" class="ob-mobile-inst-lb"></div>
+              <div class="capsule-group glass seg ob-mobile-views" id="ob-mobile-views" role="group" aria-label="OpenBot view">
+                <button type="button" class="cap-btn active" data-obview="routines">Routines</button>
+                <button type="button" class="cap-btn" data-obview="agents">Agents</button>
+                <button type="button" class="cap-btn" data-obview="overview">Overview</button>
               </div>
             </div>
             <div id="ob-list" class="ob-list"></div>

@@ -54,12 +54,18 @@ private final class W0TestBackend: ArisooWebBackend, @unchecked Sendable {
   let executor: any QueryExecutor = EmptyExecutor()
   let memoryStore: (any MemoryStoreProvider)?
   let privateMemoryCollections: [String]
+  let privateSessionDefaultOpen: Bool
   private let signingKey = Data("w0-signing-key-32-bytes-long-000".utf8)
   private let state = OSAllocatedUnfairLock(initialState: PrivateSessionSettings())
 
-  init(collections: [String], privateCollections: [String]) {
+  init(
+    collections: [String],
+    privateCollections: [String],
+    privateSessionDefaultOpen: Bool = false
+  ) {
     self.memoryStore = W0ReadOnlyQdrantMock(collections: collections)
     self.privateMemoryCollections = privateCollections
+    self.privateSessionDefaultOpen = privateSessionDefaultOpen
   }
 
   func verifyMemoryUnlockToken(_ token: String) async -> Bool {
@@ -244,6 +250,82 @@ struct WaveW0UnlockAndPrivateSessionTests {
     #expect(stLock == 200)
     let (stPersonalAfterLock, _, _) = try send("GET", "/api/memory?collection=personal", headers: proxied)
     #expect(stPersonalAfterLock == 403)
+  }
+
+  @Test
+  func privateSessionDefaultOpenUnlocksAllowedHostsAndRespectsManualLock() async throws {
+    let backend = W0TestBackend(
+      collections: ["homelab", "personal", "bots"],
+      privateCollections: ["personal", "bots"],
+      privateSessionDefaultOpen: true
+    )
+    let server = ArisooWebServer(
+      backend: backend,
+      bindAddress: "127.0.0.1",
+      port: 0,
+      allowedHosts: ["arisoo.local.example"]
+    )
+    let port = try server.start()
+    defer { server.stop() }
+
+    func send(_ method: String, _ path: String, body: String = "", headers: [String: String] = [:]) throws -> (Int, [String: String], Data) {
+      let url = URL(string: "http://127.0.0.1:\(port)\(path)")!
+      var req = URLRequest(url: url)
+      req.httpMethod = method
+      req.setValue("arisoo.local.example", forHTTPHeaderField: "Host")
+      for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+      if !body.isEmpty {
+        req.httpBody = Data(body.utf8)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      }
+      let box = OSAllocatedUnfairLock<(Int, [String: String], Data)>(initialState: (0, [:], Data()))
+      let sem = DispatchSemaphore(value: 0)
+      URLSession(configuration: .ephemeral).dataTask(with: req) { data, resp, _ in
+        let http = resp as? HTTPURLResponse
+        var hdrs: [String: String] = [:]
+        http?.allHeaderFields.forEach { k, v in
+          hdrs[String(describing: k).lowercased()] = String(describing: v)
+        }
+        let hdrsCopy = hdrs
+        box.withLock { $0 = (http?.statusCode ?? 0, hdrsCopy, data ?? Data()) }
+        sem.signal()
+      }.resume()
+      sem.wait()
+      return box.withLock { $0 }
+    }
+
+    let proxied = ["X-Forwarded-For": "10.0.0.9"]
+
+    // Default open unlocks private collections for allowed hosts
+    let (stOpen, _, _) = try send("GET", "/api/memory?collection=personal", headers: proxied)
+    #expect(stOpen == 200)
+    let (stPS, _, psData) = try send("GET", "/api/settings/private-session", headers: proxied)
+    #expect(stPS == 200)
+    #expect(String(data: psData, encoding: .utf8)?.contains("default_open") == true)
+    let (stComm, _, _) = try send("GET", "/api/memory/communities", headers: proxied)
+    #expect(stComm == 200)
+
+    // Clicking Lock sets arisoo_mem_locked=1 cookie
+    let (stLock, lockHdrs, _) = try send("POST", "/api/memory/lock", headers: proxied)
+    #expect(stLock == 200)
+    let lockSetCookie = try #require(lockHdrs["set-cookie"])
+    #expect(lockSetCookie.contains("arisoo_mem_locked=1"))
+
+    // Manual lock cookie overrides default_open -> 403!
+    let (stLocked, _, _) = try send(
+      "GET", "/api/memory?collection=personal",
+      headers: ["X-Forwarded-For": "10.0.0.9", "Cookie": "arisoo_mem_locked=1"]
+    )
+    #expect(stLocked == 403)
+
+    // Unlock clears arisoo_mem_locked and restores access
+    let (stUnlock, unlockHdrs, _) = try send(
+      "POST", "/api/memory/unlock",
+      body: #"{"token":"decoded-token-value","remember":false}"#,
+      headers: ["X-Forwarded-For": "10.0.0.9", "Cookie": "arisoo_mem_locked=1"]
+    )
+    #expect(stUnlock == 200)
+    #expect(unlockHdrs["set-cookie"]?.contains("arisoo_mem_locked=;") == true)
   }
 
   @Test

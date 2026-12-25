@@ -117,6 +117,24 @@ enum EmbeddedUIScript {
         clearTimeout(toast._t);
         toast._t = setTimeout(() => { t.hidden = true; }, 2800);
       };
+      const cleanDisplayTitle = (raw, fallback = 'Untitled') => {
+        let s = String(raw || '').trim();
+        while (s.startsWith('#')) s = s.slice(1).trim();
+        s = s.replace(/^\[\d{4}-\d{2}-\d{2}[^\]]*\]\s*(?:Summary:\s*)?/i, '').trim();
+        if (s.startsWith('---') && s.endsWith('---') && s.length > 6) s = s.slice(3, -3).trim();
+        if (!s.replace(/[-—=*\s]/g, '')) return fallback;
+        return s.length > 96 ? s.slice(0, 95) + '…' : s;
+      };
+      const runElapsedLabel = r => {
+        if (!r) return 'no runs';
+        const ts = r.status === 'running' ? (r.startedAt || r.finishedAt) : (r.finishedAt || r.startedAt);
+        if (!ts) return r.status || '-';
+        if (r.status === 'running') {
+          const secs = Math.max(0, Math.floor((Date.now() - new Date(ts).getTime()) / 1000));
+          return 'running ' + fmtDur(secs * 1000);
+        }
+        return relTime(ts);
+      };
       const emptyBox = (target, title, text) => {
         const box = el('div', null, 'empty-state');
         box.append(el('h3', title), el('p', text));
@@ -412,6 +430,7 @@ enum EmbeddedUIScript {
         memHasMore: false,
         memUnlocked: true,
         memUnlockedViaToken: false,
+        memDefaultOpen: false,
         memLockedCols: [],
         memSupportsLinkAndRetract: true,
         memFacets: null,
@@ -423,6 +442,9 @@ enum EmbeddedUIScript {
         memGraphFocus: null,
         memGraphSource: 'memory',
         memGraphMode: 'type',
+        memRAGMode: 'hybrid',
+        memCommOpen: false,
+        memCommunities: null,
         obsSidebarSrc: 'memory',
         memGraphZoom: 1,
         memGraphPan: { x: 0, y: 0 },
@@ -443,6 +465,8 @@ enum EmbeddedUIScript {
         obView: 'routines',
         obSearch: '',
         obActiveOnly: false,
+        obStatusFilter: 'all',
+        obAgentFilter: '',
         obAgents: [],
         obRoutines: [],
         obSelectedId: null,
@@ -1077,26 +1101,50 @@ enum EmbeddedUIScript {
 
         const byJob = new Map();
         activeRuns.forEach(r => { if (!byJob.has(r.jobID)) byJob.set(r.jobID, []); byJob.get(r.jobID).push(r); });
+        const jobLatestTs = j => {
+          const hist = byJob.get(j.id) || [];
+          let best = 0;
+          hist.forEach(r => {
+            const t = new Date(r.finishedAt || r.startedAt || 0).getTime();
+            if (Number.isFinite(t) && t > best) best = t;
+          });
+          return best;
+        };
+        const jobIsRunning = j => (byJob.get(j.id) || []).some(r => r.status === 'running');
         const topJobs = [...state.jobs]
-          .sort((a, b) => (byJob.get(b.id)?.length || 0) - (byJob.get(a.id)?.length || 0))
-          .slice(0, 5);
+          .sort((a, b) => {
+            const ra = jobIsRunning(a) ? 1 : 0, rb = jobIsRunning(b) ? 1 : 0;
+            if (ra !== rb) return rb - ra;
+            const ta = jobLatestTs(a), tb = jobLatestTs(b);
+            if (ta !== tb) return tb - ta;
+            return String(a.id).localeCompare(String(b.id));
+          })
+          .slice(0, 6);
         const miniHost = byId('home-mini-grid');
         if (!topJobs.length) {
           miniHost.classList.remove('card-mode');
           miniHost.replaceChildren(el('div', 'No jobs configured.', 'empty-state'));
           return;
         }
+        const renderLatestCell = (latestR) => {
+          if (!latestR) return el('span', 'idle', 'dim');
+          const wrap = el('span'); wrap.style.display = 'inline-flex'; wrap.style.alignItems = 'center'; wrap.style.gap = '6px';
+          if (latestR.status === 'running') wrap.append(el('span', null, 'live-dot run'));
+          wrap.append(stInline(latestR.status));
+          return wrap;
+        };
         if (isMobile()) {
           miniHost.classList.add('card-mode');
           const list = el('div', null, 'pipe-cards');
           topJobs.forEach(j => {
-            const hist = (byJob.get(j.id) || []).slice(0, 10).reverse();
+            const hist = (byJob.get(j.id) || []).slice(0, 14).reverse();
+            const latestR = hist[hist.length - 1];
             const card = el('button', null, 'pipe-card click'); card.type = 'button';
             const top = el('div', null, 'pipe-card-top');
-            const latestR = hist[hist.length - 1];
-            top.append(el('span', j.id, 'pipe-card-title'), latestR ? stInline(latestR.status) : el('span', 'idle', 'dim'));
+            top.append(el('span', j.id, 'pipe-card-title'), renderLatestCell(latestR));
             const meta = el('div', null, 'pipe-card-meta');
-            meta.append(el('span', j.pool || 'default'), buildCompactStrip(hist, 'cells', 10));
+            const rel = el('span', runElapsedLabel(latestR), 'home-run-rel' + (latestR?.status === 'running' ? ' running' : ''));
+            meta.append(el('span', j.pool || 'default', 'muted'), rel, buildCompactStrip(hist, 'cells', 14));
             card.append(top, meta);
             card.addEventListener('click', () => { state.pipeSelJobId = j.id; state.pipeSelRun = latestR || null; switchSpace('pipelines'); });
             list.append(card);
@@ -1107,10 +1155,11 @@ enum EmbeddedUIScript {
         miniHost.classList.remove('card-mode');
         const tbl = el('table', null, 'dt');
         const hr = tbl.createTHead().insertRow();
-        ['Pipeline', 'Pool', 'Recent runs'].forEach(h => hr.append(el('th', h)));
+        ['Pipeline', 'Status', 'Last active', 'Pool', 'Recent runs (14)'].forEach(h => hr.append(el('th', h)));
         const tb = tbl.createTBody();
         topJobs.forEach(j => {
           const hist = (byJob.get(j.id) || []).slice(0, 14).reverse();
+          const latestR = hist[hist.length - 1];
           const tr = tb.insertRow(); tr.className = 'click';
           const strip = el('div'); strip.style.display = 'flex'; strip.style.gap = '4px';
           const pad = Array(Math.max(0, 14 - hist.length)).fill(null).concat(hist);
@@ -1125,9 +1174,11 @@ enum EmbeddedUIScript {
             } else { d.disabled = true; d.setAttribute('aria-label', 'No run'); }
             strip.append(d);
           });
+          const tdStatus = el('td'); tdStatus.append(renderLatestCell(latestR));
+          const tdRel = el('td', runElapsedLabel(latestR), 'home-run-rel' + (latestR?.status === 'running' ? ' running' : ''));
           const tdS = tr.insertCell(); tdS.append(strip);
-          tr.replaceChildren(el('td', j.id, 'mono'), el('td', j.pool || '-', 'muted'), tdS);
-          tr.addEventListener('click', () => { state.pipeSelJobId = j.id; state.pipeSelRun = hist[hist.length - 1] || null; switchSpace('pipelines'); });
+          tr.replaceChildren(el('td', j.id, 'mono'), tdStatus, tdRel, el('td', j.pool || '-', 'muted'), tdS);
+          tr.addEventListener('click', () => { state.pipeSelJobId = j.id; state.pipeSelRun = latestR || null; switchSpace('pipelines'); });
         });
         miniHost.replaceChildren(tbl);
       }
@@ -3899,6 +3950,11 @@ enum EmbeddedUIScript {
         byId('mg-mode-toggle')?.querySelectorAll('button[data-gmode]').forEach(b => {
           b.classList.toggle('active', b.dataset.gmode === state.memGraphMode);
         });
+        byId('mg-rag-mode')?.querySelectorAll('button[data-rag]').forEach(b => {
+          b.classList.toggle('active', b.dataset.rag === state.memRAGMode);
+        });
+        const commBtn = byId('mg-comm-btn');
+        if (commBtn) commBtn.setAttribute('aria-pressed', String(Boolean(state.memCommOpen)));
         const ef = byId('mem-edge-filters');
         if (ef) ef.hidden = state.memGraphSource === 'wiki';
         const focusBtn = byId('mg-focus-btn');
@@ -6188,7 +6244,7 @@ enum EmbeddedUIScript {
         const insp = byId('mem-inspector');
         const m = detail?.entry;
         if (!m) { emptyBox(insp, 'Memory Reader', 'Select any memory card or graph node to inspect.'); return; }
-        const parts = [el('div', m.title, 'insp-name')];
+        const parts = [el('div', cleanDisplayTitle(m.title, m.collection || 'Memory'), 'insp-name')];
         const statusRow = el('div'); statusRow.style.display = 'flex'; statusRow.style.gap = '6px'; statusRow.style.flexWrap = 'wrap'; statusRow.style.alignItems = 'center';
         statusRow.append(stInline(m.archived ? 'archived' : 'active'));
         if (m.collection) statusRow.append(el('span', m.collection, 'mem-pill'));
@@ -6922,6 +6978,7 @@ enum EmbeddedUIScript {
           if (seq !== state.memoryRenderSeq) return;
           if (sRes && sRes.status === 'fulfilled' && sRes.value) {
             state.memSupportsLinkAndRetract = sRes.value.supportsLinkAndRetract !== false;
+            state.memDefaultOpen = sRes.value.defaultOpen === true;
             if (sRes.value.unlock_hint) state.unlockHint = sRes.value.unlock_hint;
           }
           if (pRes.status === 'rejected') {
@@ -6947,9 +7004,9 @@ enum EmbeddedUIScript {
             const ub = el('button', 'Unlock', 'btn capsule prominent sm'); ub.type = 'button'; ub.addEventListener('click', openUnlockDrawer);
             lockBar.replaceChildren(el('span', `Locked private collections: ${state.memLockedCols.join(', ')}`), ub);
             lockBar.hidden = false;
-          } else if (state.memUnlocked && state.memUnlockedViaToken) {
+          } else if (state.memUnlocked && (state.memUnlockedViaToken || state.memDefaultOpen)) {
             const lb = el('button', 'Lock', 'btn capsule sm'); lb.type = 'button'; lb.addEventListener('click', lockMemory);
-            lockBar.replaceChildren(el('span', 'Private collections unlocked for this session.'), lb);
+            lockBar.replaceChildren(el('span', state.memDefaultOpen ? 'Private collections open by default on this host.' : 'Private collections unlocked for this session.'), lb);
             lockBar.hidden = false;
           } else {
             lockBar.hidden = true;
@@ -6991,7 +7048,7 @@ enum EmbeddedUIScript {
           list.replaceChildren(...items.map(m => {
             const card = el('article', null, 'mem-card' + (state.memSelectedId === m.id ? ' sel' : ''));
             const head = el('div', null, 'mem-head');
-            head.append(el('span', m.title, 'mem-title'), el('span', memNsLabel(m.namespace, m.collection, m.display_namespace), 'dim mono'));
+            head.append(el('span', cleanDisplayTitle(m.title, m.collection || 'Memory'), 'mem-title'), el('span', memNsLabel(m.namespace, m.collection, m.display_namespace), 'dim mono'));
             card.append(head, el('p', m.content, 'mem-snippet'));
             const meta = el('div', null, 'mem-meta-row');
             if (m.collection) meta.append(el('span', m.collection, 'mem-pill'));
@@ -7000,6 +7057,24 @@ enum EmbeddedUIScript {
             if (m.evidence_ref) meta.append(el('span', 'evidence'));
             if (m.archived) meta.append(stInline('archived'));
             card.append(meta);
+            const actions = el('div', null, 'mem-card-actions');
+            const editBtn = el('button', 'Edit', 'btn capsule sm'); editBtn.type = 'button';
+            editBtn.addEventListener('click', e => { e.stopPropagation(); openMemoryEditDrawer(m); });
+            const graphBtn = el('button', 'Show in Graph', 'btn capsule sm'); graphBtn.type = 'button';
+            graphBtn.addEventListener('click', e => { e.stopPropagation(); state.memView = 'graph'; state.memGraphFocus = m.id; state.memSelectedId = m.id; renderMemory(); });
+            actions.append(editBtn, graphBtn);
+            if (state.memSupportsLinkAndRetract !== false) {
+              const archBtn = el('button', m.archived ? 'Restore' : 'Archive', 'btn capsule sm'); archBtn.type = 'button';
+              archBtn.addEventListener('click', async e => {
+                e.stopPropagation();
+                try {
+                  await api('memory/revise', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: m.id, revision: m.revision, collection: m.collection, archive: !m.archived }) });
+                  toast(m.archived ? 'Restored' : 'Archived'); renderMemory();
+                } catch (err) { toast(err.message, true); }
+              });
+              actions.append(archBtn);
+            }
+            card.append(actions);
             card.addEventListener('click', () => {
               state.memSelectedId = m.id;
               list.querySelectorAll('.mem-card').forEach(c => c.classList.toggle('sel', c === card));
@@ -7061,11 +7136,102 @@ enum EmbeddedUIScript {
         memSim.labelWidthCache.clear();
         renderMemory();
       }));
+      async function renderCommunitiesOverlay() {
+        const ov = byId('mem-communities-overlay');
+        if (!ov) return;
+        ov.hidden = !state.memCommOpen;
+        if (!state.memCommOpen) return;
+        const head = el('div', null, 'mem-comm-head');
+        const closeBtn = el('button', 'Close', 'btn capsule sm'); closeBtn.type = 'button';
+        closeBtn.addEventListener('click', () => { state.memCommOpen = false; syncMemGraphControls(); ov.hidden = true; });
+        head.append(el('h3', 'GraphRAG Communities', 'side-title'), closeBtn);
+        if (!state.memCommunities) {
+          ov.replaceChildren(head, el('div', 'Loading community reports…', 'muted'));
+          try {
+            const qs = state.memCol ? '?collection=' + encodeURIComponent(state.memCol) : '';
+            const res = await api('memory/communities' + qs);
+            state.memCommunities = Array.isArray(res?.communities) ? res.communities : [];
+          } catch (_) {
+            state.memCommunities = [];
+          }
+        }
+        const serverComms = state.memCommunities || [];
+        let cards = [];
+        let noteText = '';
+        if (serverComms.length) {
+          noteText = `${serverComms.length} persisted CommunityReport clusters`;
+          cards = serverComms.map(c => {
+            const card = el('div', null, 'mem-comm-card');
+            const meta = el('div', null, 'mem-comm-meta');
+            meta.append(el('span', `L${c.level ?? 0} · ${c.collection}`), el('span', `${c.memberCount ?? 0} members`));
+            card.append(meta, el('div', cleanDisplayTitle(c.title, c.communityID), 'mem-comm-title'));
+            if (c.summary) card.append(el('div', c.summary, 'mem-comm-summary'));
+            if (c.topEntities?.length) {
+              const tags = el('div', null, 'mem-pills');
+              c.topEntities.slice(0, 4).forEach(t => tags.append(el('span', t, 'mem-pill')));
+              card.append(tags);
+            }
+            return card;
+          });
+        } else {
+          const clusters = new Map();
+          (state.memGraph?.nodes || []).forEach(n => {
+            const key = n.cluster || n.namespace || n.collection || 'general';
+            if (!clusters.has(key)) clusters.set(key, []);
+            clusters.get(key).push(n);
+          });
+          noteText = 'No CommunityReport points yet (run --build-communities). Showing live graph clusters.';
+          cards = [...clusters.entries()].sort((a, b) => b[1].length - a[1].length).slice(0, 16).map(([key, nodes]) => {
+            const card = el('button', null, 'mem-comm-card'); card.type = 'button';
+            const meta = el('div', null, 'mem-comm-meta');
+            meta.append(el('span', 'live cluster'), el('span', `${nodes.length} nodes`));
+            card.append(meta, el('div', cleanDisplayTitle(key, 'Cluster'), 'mem-comm-title'));
+            card.append(el('div', nodes.slice(0, 3).map(n => cleanDisplayTitle(n.label || n.title || n.id)).join(' · '), 'mem-comm-summary'));
+            card.addEventListener('click', () => {
+              state.memCommOpen = false;
+              state.memGraphMode = 'community';
+              ov.hidden = true;
+              syncMemGraphControls();
+              drawMemCanvas();
+            });
+            return card;
+          });
+        }
+        const grid = el('div', null, 'mem-comm-grid');
+        grid.replaceChildren(...(cards.length ? cards : [el('div', 'No communities available yet.', 'muted')]));
+        ov.replaceChildren(head, el('div', noteText, 'muted'), grid);
+      }
       byId('mg-mode-toggle')?.querySelectorAll('button[data-gmode]').forEach(b => b.addEventListener('click', () => {
         state.memGraphMode = b.dataset.gmode;
         syncMemGraphControls();
         drawMemCanvas();
       }));
+      byId('mg-rag-mode')?.querySelectorAll('button[data-rag]').forEach(b => b.addEventListener('click', () => {
+        state.memRAGMode = b.dataset.rag;
+        if (state.memRAGMode === 'global') {
+          state.memGraphMode = 'community';
+          state.memCommOpen = true;
+          renderCommunitiesOverlay();
+        } else {
+          state.memCommOpen = false;
+          const ov = byId('mem-communities-overlay'); if (ov) ov.hidden = true;
+          if (state.memRAGMode === 'drift') state.memGraphMode = 'community';
+          else if (state.memRAGMode === 'local') state.memGraphMode = 'type';
+          drawMemCanvas();
+        }
+        syncMemGraphControls();
+      }));
+      byId('mg-comm-btn')?.addEventListener('click', () => {
+        state.memCommOpen = !state.memCommOpen;
+        syncMemGraphControls();
+        renderCommunitiesOverlay();
+      });
+      byId('mg-more-btn')?.addEventListener('click', () => {
+        const panel = byId('mg-secondary-controls');
+        if (!panel) return;
+        const open = panel.classList.toggle('open');
+        byId('mg-more-btn')?.setAttribute('aria-expanded', String(open));
+      });
       byId('wiki-search')?.addEventListener('input', e => { state.wikiSearch = e.target.value; renderWikiTree(); });
       byId('wiki-lint-btn')?.addEventListener('click', () => {
         if (state.memView !== 'wiki') { state.memView = 'wiki'; renderMemory().then(() => loadWikiLint(true)); }
@@ -8061,17 +8227,43 @@ enum EmbeddedUIScript {
       }
 
       function obFormatSchedule(rt) {
+        const tzShort = tz => {
+          const s = String(tz || '').trim();
+          if (!s) return '';
+          if (s.includes('Moscow')) return 'MSK';
+          if (s.toUpperCase() === 'UTC') return 'UTC';
+          if (s.length <= 5) return s.toUpperCase();
+          return s.split('/').pop().replace(/_/g, ' ');
+        };
+        const tz = tzShort(rt?.timezone);
+        const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
         const raw = rt?.schedule || rt?.triggers?.[0]?.scheduleJSON || '';
         if (!raw) return rt?.triggers?.length ? `${rt.triggers.length} trigger${rt.triggers.length === 1 ? '' : 's'}` : 'Manual';
+        const fmtTime = (obj, fallbackTz) => {
+          const t = obj.time || (obj.hour != null ? `${String(obj.hour).padStart(2, '0')}:${String(obj.minute ?? 0).padStart(2, '0')}` : '');
+          const z = tzShort(obj.timezone) || fallbackTz;
+          return t ? ` · ${t}${z ? ' ' + z : ''}` : '';
+        };
         if (typeof raw === 'string') {
           const trimmed = raw.trim();
           if (trimmed.startsWith('{')) {
             try {
               const obj = JSON.parse(trimmed);
+              const kind = String(obj.kind || '').toLowerCase();
+              if (kind === 'weekly') {
+                const wd = obj.weekday;
+                const dayLbl = typeof wd === 'number' ? (days[wd % 7] || `D${wd}`) : (Array.isArray(obj.weekdays) ? obj.weekdays.map(d => typeof d === 'number' ? days[d % 7] : String(d).slice(0, 3)).join(', ') : (wd ? String(wd).slice(0, 3) : 'Week'));
+                return `Every ${dayLbl}${fmtTime(obj, tz)}`;
+              }
+              if (kind === 'daily') return `Daily${fmtTime(obj, tz)}`;
+              if (kind === 'monthly') return `Monthly${obj.day ? ' · Day ' + obj.day : ''}${fmtTime(obj, tz)}`;
+              if (kind === 'once') return `Once${obj.at ? ' · ' + String(obj.at).slice(0, 16).replace('T', ' ') : ''}`;
+              if (kind === 'manual') return 'Manual';
+              if (kind === 'webhook') return 'Webhook';
               if (obj.cron) return `cron ${obj.cron}`;
-              if (obj.interval) return `every ${obj.interval}`;
-              if (obj.at) return `at ${obj.at}`;
-              if (obj.kind) return String(obj.kind);
+              if (obj.interval) return `Every ${obj.interval}`;
+              if (obj.at) return `Once · ${String(obj.at).slice(0, 16).replace('T', ' ')}`;
+              if (kind) return kind.charAt(0).toUpperCase() + kind.slice(1);
             } catch (_) {}
           }
           return trimmed.length > 48 ? trimmed.slice(0, 47) + '…' : trimmed;
@@ -8131,7 +8323,9 @@ enum EmbeddedUIScript {
         const q = (state.obSearch || '').trim().toLowerCase();
         return state.obRoutines.filter(r => {
           if (state.obSelectedInstance !== 'all' && r._instanceId !== state.obSelectedInstance) return false;
-          if (state.obActiveOnly && !r.active) return false;
+          if (state.obAgentFilter && r.agentID !== state.obAgentFilter) return false;
+          if (state.obStatusFilter === 'active' || state.obActiveOnly) { if (!r.active) return false; }
+          else if (state.obStatusFilter === 'paused') { if (r.active) return false; }
           if (!q) return true;
           const ag = obAgentName(r.agentID, r._instanceId);
           return [r.name, r.id, r.instruction, ag, r.agentID, r._instanceName, obFormatSchedule(r), r.timezone]
@@ -8183,6 +8377,16 @@ enum EmbeddedUIScript {
         host.replaceChildren(...rows);
       }
 
+      function obMetaGrid(pairs) {
+        const kv = el('div', null, 'ob-meta-grid');
+        pairs.forEach(([k, v]) => {
+          const cell = el('div', null, 'ob-meta-cell');
+          cell.append(el('span', k, 'ob-meta-k'), v instanceof Node ? v : el('span', v, 'ob-meta-v'));
+          kv.append(cell);
+        });
+        return kv;
+      }
+
       function renderOpenBotReader() {
         const host = byId('ob-reader');
         if (!host) return;
@@ -8204,13 +8408,12 @@ enum EmbeddedUIScript {
           wrap.append(el('h3', 'Read-Only Workspace', 'ob-reader-title'));
           wrap.append(el('p', 'Arisoo inspects OpenBot strictly read-only (loopback automation API or WAL-aware SQLite fallback). Webhook secret ciphertexts and tokens are never read or exposed.', 'muted'));
           insts.forEach(inst => {
-            const kv = el('div', null, 'ob-meta-grid');
-            [['Instance', inst.displayName || inst.id], ['Mode', inst.mode || '-'], ['Status', inst.available ? 'Available' : 'Unavailable'], ['Policy', inst.readOnly !== false ? 'Read-only' : 'Allowlisted']].forEach(([k, v]) => {
-              const cell = el('div', null, 'ob-meta-cell');
-              cell.append(el('span', k, 'ob-meta-k'), el('span', v, 'ob-meta-v'));
-              kv.append(cell);
-            });
-            wrap.append(kv);
+            wrap.append(obMetaGrid([
+              ['Instance', inst.displayName || inst.id],
+              ['Mode', inst.mode || '-'],
+              ['Status', inst.available ? 'Available' : 'Unavailable'],
+              ['Policy', inst.readOnly !== false ? 'Read-only' : 'Allowlisted'],
+            ]));
           });
           host.replaceChildren(wrap);
           return;
@@ -8223,14 +8426,22 @@ enum EmbeddedUIScript {
           const wrap = el('div', null, 'ob-reader-inner');
           const head = el('div', null, 'ob-reader-head');
           const tCol = el('div'); tCol.append(el('h3', ag.name || ag.id, 'ob-reader-title'), el('div', ag.id, 'dim mono'));
+          const actRow = el('div'); actRow.style.display = 'flex'; actRow.style.gap = '6px';
+          const fltBtn = el('button', 'Filter Routines', 'btn capsule prominent sm'); fltBtn.type = 'button';
+          fltBtn.addEventListener('click', () => {
+            state.obAgentFilter = ag.id;
+            state.obView = 'routines';
+            if (sheetState?.kind === 'ob-reader') closeSheet(true);
+            renderOpenBotWorkspace();
+          });
           const copyId = el('button', 'Copy ID', 'btn capsule sm'); copyId.type = 'button';
           copyId.addEventListener('click', () => copyText(ag.id, 'Copied agent ID'));
-          head.append(tCol, copyId);
+          actRow.append(fltBtn, copyId);
+          head.append(tCol, actRow);
           wrap.append(head);
 
           const assigned = state.obRoutines.filter(r => r._instanceId === ag._instanceId && r.agentID === ag.id);
-          const kv = el('div', null, 'ob-meta-grid');
-          [
+          wrap.append(obMetaGrid([
             ['Model', ag.model || '-'],
             ['Provider', ag.provider || '-'],
             ['Workspace', ag.workspace || '-'],
@@ -8239,12 +8450,7 @@ enum EmbeddedUIScript {
             ['Routines', String(assigned.length)],
             ['Updated', ag.updatedAt ? relTime(ag.updatedAt) : '-'],
             ['Source', ag.source || ag._mode || '-'],
-          ].forEach(([k, v]) => {
-            const cell = el('div', null, 'ob-meta-cell');
-            cell.append(el('span', k, 'ob-meta-k'), el('span', v, 'ob-meta-v'));
-            kv.append(cell);
-          });
-          wrap.append(kv);
+          ]));
           if (ag.title || ag.description) {
             wrap.append(el('div', 'Description', 'ob-section-lbl'));
             wrap.append(el('div', ag.description || ag.title, 'ob-prompt'));
@@ -8280,13 +8486,28 @@ enum EmbeddedUIScript {
         const tCol = el('div');
         tCol.append(el('h3', rt.name || rt.id, 'ob-reader-title'), el('div', rt.id, 'dim mono'));
         const copyBtn = el('button', 'Copy Prompt', 'btn capsule prominent sm'); copyBtn.type = 'button';
-        copyBtn.addEventListener('click', () => copyText(rt.instruction || '', 'Copied prompt'));
+        copyBtn.addEventListener('click', async () => {
+          const ok = await copyText(rt.instruction || '', 'Prompt copied');
+          if (ok) {
+            copyBtn.textContent = 'Copied!';
+            copyBtn.classList.add('ob-copied');
+            clearTimeout(copyBtn._ct);
+            copyBtn._ct = setTimeout(() => { copyBtn.textContent = 'Copy Prompt'; copyBtn.classList.remove('ob-copied'); }, 1600);
+          }
+        });
         head.append(tCol, copyBtn);
         wrap.append(head);
 
-        const kv = el('div', null, 'ob-meta-grid');
-        [
-          ['Agent', obAgentName(rt.agentID, rt._instanceId)],
+        const agBtn = el('button', obAgentName(rt.agentID, rt._instanceId), 'ob-agent-link'); agBtn.type = 'button';
+        agBtn.title = 'Filter routines by this agent';
+        agBtn.addEventListener('click', () => {
+          state.obAgentFilter = rt.agentID;
+          state.obView = 'routines';
+          if (sheetState?.kind === 'ob-reader') closeSheet(true);
+          renderOpenBotWorkspace();
+        });
+        wrap.append(obMetaGrid([
+          ['Agent', agBtn],
           ['Instance', rt._instanceName],
           ['Schedule', obFormatSchedule(rt)],
           ['Timezone', rt.timezone || 'UTC'],
@@ -8294,12 +8515,7 @@ enum EmbeddedUIScript {
           ['Status', rt.active ? 'Active' : 'Paused'],
           ['Last Run', rt.lastRunAt ? relTime(rt.lastRunAt) : '-'],
           ['Read-Only', 'Yes'],
-        ].forEach(([k, v]) => {
-          const cell = el('div', null, 'ob-meta-cell');
-          cell.append(el('span', k, 'ob-meta-k'), el('span', v, 'ob-meta-v'));
-          kv.append(cell);
-        });
-        wrap.append(kv);
+        ]));
 
         wrap.append(el('div', 'Prompt / Instruction', 'ob-section-lbl'));
         wrap.append(el('pre', rt.instruction || '(No prompt instruction recorded)', 'ob-prompt'));
@@ -8308,9 +8524,10 @@ enum EmbeddedUIScript {
           wrap.append(el('div', `Triggers (${rt.triggers.length})`, 'ob-section-lbl'));
           rt.triggers.forEach(tr => {
             const c = el('div', null, 'conn-item');
+            const humanSched = obFormatSchedule({ schedule: tr.scheduleJSON, timezone: rt.timezone });
             c.append(
               el('div', tr.triggerID || 'trigger', 'conn-item-head'),
-              el('div', `${tr.scheduleJSON || '-'}${tr.nextRunAt ? ' · next ' + relTime(tr.nextRunAt) : ''}`, 'conn-item-meta')
+              el('div', `${humanSched}${tr.nextRunAt ? ' · next ' + relTime(tr.nextRunAt) : ''}`, 'conn-item-meta')
             );
             wrap.append(c);
           });
@@ -8330,11 +8547,40 @@ enum EmbeddedUIScript {
       }
 
       function renderOpenBotWorkspace() {
-        byId('ob-view-tabs')?.querySelectorAll('button[data-obview]').forEach(b => {
-          b.classList.toggle('active', b.dataset.obview === state.obView);
+        ['ob-view-tabs', 'ob-mobile-views'].forEach(tid => {
+          byId(tid)?.querySelectorAll('button[data-obview]').forEach(b => {
+            b.classList.toggle('active', b.dataset.obview === state.obView);
+          });
         });
+        const statusPills = byId('ob-status-pills');
+        if (statusPills) {
+          statusPills.hidden = state.obView !== 'routines';
+          statusPills.querySelectorAll('button[data-obstatus]').forEach(b => {
+            b.classList.toggle('active', b.dataset.obstatus === state.obStatusFilter);
+          });
+        }
+        const agChip = byId('ob-agent-chip');
+        if (agChip) {
+          agChip.hidden = !state.obAgentFilter || state.obView !== 'routines';
+          if (!agChip.hidden) agChip.textContent = `Agent: ${obAgentName(state.obAgentFilter)} ×`;
+        }
+        const mobLB = byId('ob-mobile-inst-lb');
+        if (mobLB) {
+          const opts = [{ value: 'all', label: `All Instances (${state.obInstances.length})` }];
+          state.obInstances.forEach(inst => {
+            opts.push({
+              value: inst.id,
+              label: `${inst.displayName || inst.id}${inst.available ? '' : ' (offline)'}`,
+            });
+          });
+          mountListbox(mobLB, opts, state.obSelectedInstance, v => {
+            state.obSelectedInstance = v || 'all';
+            state.obSelectedId = null;
+            renderOpenBotWorkspace();
+          }, 'Instance');
+        }
         const aoBtn = byId('ob-active-only');
-        if (aoBtn) aoBtn.setAttribute('aria-checked', String(state.obActiveOnly));
+        if (aoBtn) aoBtn.setAttribute('aria-checked', String(state.obActiveOnly || state.obStatusFilter === 'active'));
         const headEl = byId('ob-heading');
         if (headEl) headEl.textContent = state.obView === 'agents' ? 'Agents' : (state.obView === 'overview' ? 'Overview' : 'Routines');
         renderOpenBotInstances();
@@ -8373,25 +8619,31 @@ enum EmbeddedUIScript {
           const rts = state.obRoutines.filter(r => instIDs.has(r._instanceId));
           const ags = state.obAgents.filter(a => instIDs.has(a._instanceId));
           const activeRts = rts.filter(r => r.active).length;
+          const pausedRts = rts.length - activeRts;
           const trigCnt = rts.reduce((s, r) => s + (r.triggerCount ?? r.triggers?.length ?? 0), 0);
+          const freshTs = [...ags.map(a => a.updatedAt), ...rts.map(r => r.lastRunAt)].filter(Boolean).sort().pop();
           if (countEl) countEl.textContent = `${insts.length} instance${insts.length === 1 ? '' : 's'}`;
           const stats = el('div', null, 'ob-overview-stats');
           [
             ['Instances', insts.length],
             ['Agents', ags.length],
-            ['Routines', rts.length],
             ['Active', activeRts],
+            ['Paused', pausedRts],
             ['Triggers', trigCnt],
+            ['DB Freshness', freshTs ? relTime(freshTs) : 'live'],
           ].forEach(([l, v]) => {
             const c = el('div', null, 'ob-stat-card');
-            c.append(el('span', fmtNum(v), 'ob-stat-v'), el('span', l, 'ob-stat-l'));
+            c.append(el('span', typeof v === 'number' ? fmtNum(v) : String(v), 'ob-stat-v'), el('span', l, 'ob-stat-l'));
             stats.append(c);
           });
           const cards = insts.map(inst => {
             const c = el('div', null, 'conn-card');
             const h = el('div', null, 'conn-head');
-            h.append(el('span', inst.displayName || inst.id, 'kv-card-title'), stInline(inst.available ? 'available' : 'unavailable', inst.available ? 'ok' : 'warn'));
-            c.append(h, el('div', `mode: ${inst.mode || '-'} · ${inst.detail || ''}`, 'muted'));
+            const iRts = rts.filter(r => r._instanceId === inst.id);
+            const iAgs = ags.filter(a => a._instanceId === inst.id);
+            h.append(el('span', inst.displayName || inst.id, 'kv-card-title'), stInline(inst.available ? 'healthy' : 'unavailable', inst.available ? 'ok' : 'warn'));
+            c.append(h, el('div', `mode: ${inst.mode || '-'} · ${iAgs.length} agents · ${iRts.filter(r => r.active).length}/${iRts.length} active routines`, 'muted'));
+            if (inst.detail) c.append(el('div', inst.detail, 'dim mono'));
             return c;
           });
           listEl.replaceChildren(stats, ...cards);
@@ -8452,9 +8704,16 @@ enum EmbeddedUIScript {
           const left = el('span'); left.style.display = 'inline-flex'; left.style.alignItems = 'center'; left.style.gap = '7px'; left.style.minWidth = '0';
           left.append(el('span', null, 'ob-dot ' + (rt.active ? 'ok' : '')), el('span', rt.name || rt.id, 'ob-row-title'));
           head.append(left, el('span', rt.active ? 'active' : 'paused', 'dim mono'));
-          const meta = [obAgentName(rt.agentID, rt._instanceId), obFormatSchedule(rt)];
-          if (state.obSelectedInstance === 'all') meta.push(rt._instanceName);
-          row.append(head, el('div', meta.join(' · '), 'ob-row-meta'));
+          const meta = el('div', null, 'ob-row-meta');
+          const agLink = el('button', obAgentName(rt.agentID, rt._instanceId), 'ob-agent-link'); agLink.type = 'button';
+          agLink.addEventListener('click', e => {
+            e.stopPropagation();
+            state.obAgentFilter = rt.agentID;
+            state.obView = 'routines';
+            renderOpenBotWorkspace();
+          });
+          meta.append(agLink, el('span', ' · ' + obFormatSchedule(rt) + (state.obSelectedInstance === 'all' ? ' · ' + rt._instanceName : '')));
+          row.append(head, meta);
           if (rt.instruction) row.append(el('div', rt.instruction, 'ob-row-snip'));
           row.addEventListener('click', () => {
             state.obSelectedId = key;
@@ -8467,17 +8726,29 @@ enum EmbeddedUIScript {
         renderOpenBotReader();
       }
 
-      byId('ob-view-tabs')?.querySelectorAll('button[data-obview]').forEach(b => b.addEventListener('click', () => {
-        state.obView = b.dataset.obview;
-        state.obSelectedId = null;
+      ['ob-view-tabs', 'ob-mobile-views'].forEach(tid => {
+        byId(tid)?.querySelectorAll('button[data-obview]').forEach(b => b.addEventListener('click', () => {
+          state.obView = b.dataset.obview;
+          state.obSelectedId = null;
+          renderOpenBotWorkspace();
+        }));
+      });
+      byId('ob-status-pills')?.querySelectorAll('button[data-obstatus]').forEach(b => b.addEventListener('click', () => {
+        state.obStatusFilter = b.dataset.obstatus;
+        state.obActiveOnly = b.dataset.obstatus === 'active';
         renderOpenBotWorkspace();
       }));
+      byId('ob-agent-chip')?.addEventListener('click', () => {
+        state.obAgentFilter = '';
+        renderOpenBotWorkspace();
+      });
       byId('ob-search')?.addEventListener('input', e => {
         state.obSearch = e.target.value;
         renderOpenBotWorkspace();
       });
       byId('ob-active-only')?.addEventListener('click', () => {
         state.obActiveOnly = !state.obActiveOnly;
+        state.obStatusFilter = state.obActiveOnly ? 'active' : 'all';
         renderOpenBotWorkspace();
       });
       byId('ob-refresh-btn')?.addEventListener('click', loadOpenBotWorkspace);

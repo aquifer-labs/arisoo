@@ -134,11 +134,19 @@ struct ArisooCoreTests {
     let config = try ArisooConfig.parse(toml: toml)
     #expect(config.lake.engine == .iceberg)
     #expect(config.webAllowedHosts == ["arisoo.local.example"])
+    #expect(config.webPrivateSessionDefaultOpen == false)
+    let openCfg = try ArisooConfig.parse(toml: "[web]\nprivate_session_default_open = true\n")
+    #expect(openCfg.webPrivateSessionDefaultOpen == true)
+    let cache = TTLMemoryCache<String, Int>(ttl: 60)
+    cache.set("k", value: 42)
+    #expect(cache.get("k") == 42)
+    cache.removeAll()
+    #expect(cache.get("k") == nil)
     #expect(config.retention == [RetentionPolicy(table: "raw.events", timeColumn: "day", keepDays: 30)])
     #expect(config.freshnessSources == [
       FreshnessSourceSpec(source: "raw.events", timestampExpr: "max(ts)", job: "events/sync", maxAgeMinutes: 60)
     ])
-    #expect(ArisooVersion.current == "0.5.1")
+    #expect(ArisooVersion.current == "0.5.2")
   }
 
   @Test("Parses configurable keychain namespaces and rejects unconfigured ones")
