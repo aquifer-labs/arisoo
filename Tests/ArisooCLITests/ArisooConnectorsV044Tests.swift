@@ -124,7 +124,7 @@ private func webRoundTrip(
 @Suite("Arisoo v0.4.4 Security & Connectors")
 struct ArisooConnectorsV044Tests {
   @Test func versionIs044AndConfigParsesWikiConnectorsGraphify() throws {
-    #expect(ArisooVersion.current == "0.5.2")
+    #expect(ArisooVersion.current == "0.5.3")
 
     let toml = """
       project_name = "v044-test"
@@ -351,7 +351,7 @@ struct ArisooConnectorsV044Tests {
     }
 
     // Mutation denied when HTTP automation API is unavailable (NEVER writable SQLite!)
-    await #expect(throws: ArisooError.self) {
+    await #expect(throws: ConnectorConflictError.self) {
       _ = try await connector.updateRoutine(
         agentID: "bot-allowed",
         routineID: "r1",
@@ -364,7 +364,7 @@ struct ArisooConnectorsV044Tests {
     var roCfg = cfg
     roCfg.allowMutations = false
     let roConnector = OpenBotConnector(config: roCfg)
-    await #expect(throws: ArisooError.self) {
+    await #expect(throws: ConnectorConflictError.self) {
       _ = try await roConnector.updateRoutine(
         agentID: "bot-allowed",
         routineID: "r1",

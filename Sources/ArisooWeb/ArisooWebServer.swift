@@ -1,3 +1,4 @@
+import ArisooConnectors
 import ArisooCore
 import ArisooSQL
 import CryptoKit
@@ -1364,23 +1365,8 @@ private struct HTTPRequest {
         return try .json(JSONValue.object(["ok": .bool(true)]))
       default:
         let segments = path.split(separator: "/", omittingEmptySubsequences: false)
-        if segments.count == 5, segments[1] == "api", segments[2] == "connectors",
-          let connectorID = segments[3].removingPercentEncoding, !connectorID.isEmpty,
-          !connectorID.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
-        {
-          try require("GET")
-          guard await hasPrivateAccess(using: backend) else {
-            throw HTTPFailure(403, "Private session is locked. Unlock to inspect connectors.")
-          }
-          switch segments[4] {
-          case "agents":
-            return try await .json(backend.connectorAgents(id: connectorID))
-          case "routines":
-            let agentID = queryItems.first { $0.name == "agent_id" }?.value
-            return try await .json(backend.connectorRoutines(id: connectorID, agentID: agentID))
-          default:
-            throw HTTPFailure(404, "Route not found.")
-          }
+        if segments.count >= 5, segments[1] == "api", segments[2] == "connectors" {
+          return try await handleConnectorRoute(segments: segments, queryItems: queryItems, using: backend)
         }
         if segments.count == 5, segments[1] == "api", segments[2] == "runs", segments[4] == "logs",
           let runID = segments[3].removingPercentEncoding, !runID.isEmpty,
@@ -1422,6 +1408,14 @@ private struct HTTPRequest {
       }
     } catch let failure as HTTPFailure {
       return failure.response
+    } catch let conflict as ConnectorConflictError {
+      if var resp = try? HTTPResponse.json(
+        JSONValue.object(["error": .string(conflict.message), "code": .string(conflict.code)])
+      ) {
+        resp.status = 409
+        return resp
+      }
+      return HTTPFailure(409, conflict.message).response
     } catch let error as ArisooError {
       switch error {
       case .invalidData, .invalidSQL, .invalidConfig:
@@ -1436,6 +1430,136 @@ private struct HTTPRequest {
     } catch {
       return HTTPFailure(500, error.localizedDescription).response
     }
+  }
+
+  private static func safeConnectorSegment(_ raw: Substring) throws -> String {
+    guard let decoded = raw.removingPercentEncoding,
+      !decoded.isEmpty,
+      decoded.count <= 128,
+      !decoded.contains("/"),
+      !decoded.contains("\\"),
+      !decoded.contains(".."),
+      !decoded.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    else {
+      throw HTTPFailure.badRequest("Invalid connector path identifier.")
+    }
+    return decoded
+  }
+
+  private func parseJSONBody() throws -> JSONValue {
+    guard !body.isEmpty, let parsed = try? JSONValue.parse(data: body) else {
+      throw HTTPFailure.badRequest("Expected valid JSON request body.")
+    }
+    return parsed
+  }
+
+  private func handleConnectorRoute(
+    segments: [Substring],
+    queryItems: [URLQueryItem],
+    using backend: any ArisooWebBackend
+  ) async throws -> HTTPResponse {
+    guard await hasPrivateAccess(using: backend) else {
+      throw HTTPFailure(403, "Private session is locked. Unlock to access connectors.")
+    }
+    let connectorID = try Self.safeConnectorSegment(segments[3])
+    let resource = segments[4]
+
+    if segments.count == 5 {
+      switch resource {
+      case "overview":
+        try require("GET")
+        return try await .json(backend.connectorOverview(id: connectorID))
+      case "agents":
+        try require("GET")
+        return try await .json(backend.connectorAgents(id: connectorID))
+      case "routines":
+        if method == "GET" {
+          let agentID = queryItems.first { $0.name == "agent_id" }?.value
+          return try await .json(backend.connectorRoutines(id: connectorID, agentID: agentID))
+        }
+        try require("POST")
+        return try await .json(backend.connectorCreateRoutine(id: connectorID, body: parseJSONBody()))
+      case "runs":
+        try require("GET")
+        let routineID = queryItems.first { $0.name == "routine_id" }?.value
+        let agentID = queryItems.first { $0.name == "agent_id" }?.value
+        let limit = max(1, min(queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 100, 500))
+        return try await .json(backend.connectorRuns(id: connectorID, routineID: routineID, agentID: agentID, limit: limit))
+      case "mcp":
+        try require("GET")
+        return try await .json(backend.connectorMCP(id: connectorID))
+      case "usage":
+        try require("GET")
+        let days = max(1, min(queryItems.first { $0.name == "days" }?.value.flatMap(Self.decimal) ?? 30, 365))
+        return try await .json(backend.connectorUsage(id: connectorID, days: days))
+      default:
+        throw HTTPFailure(404, "Route not found.")
+      }
+    }
+
+    if segments.count == 6, resource == "routines" {
+      try require("POST")
+      let rid = try Self.safeConnectorSegment(segments[5])
+      return try await .json(backend.connectorUpdateRoutine(id: connectorID, routineID: rid, body: parseJSONBody()))
+    }
+
+    if segments.count == 7, resource == "routines", segments[6] == "delete" {
+      try require("POST")
+      let rid = try Self.safeConnectorSegment(segments[5])
+      let json = try parseJSONBody()
+      guard let aid = json.objectValue?["agentID"]?.stringValue ?? json.objectValue?["agent_id"]?.stringValue,
+        !aid.isEmpty
+      else {
+        throw HTTPFailure.badRequest("Expected 'agentID' in request body.")
+      }
+      return try await .json(backend.connectorDeleteRoutine(id: connectorID, routineID: rid, agentID: aid))
+    }
+
+    if segments.count >= 7, resource == "agents" {
+      let aid = try Self.safeConnectorSegment(segments[5])
+      let action = segments[6]
+      if segments.count == 7 {
+        switch action {
+        case "settings":
+          try require("POST")
+          return try await .json(backend.connectorUpdateAgentSettings(id: connectorID, agentID: aid, body: parseJSONBody()))
+        case "profile":
+          try require("POST")
+          return try await .json(backend.connectorUpdateAgentProfile(id: connectorID, agentID: aid, body: parseJSONBody()))
+        case "instructions":
+          if method == "GET" {
+            return try await .json(backend.connectorGetAgentInstructions(id: connectorID, agentID: aid))
+          }
+          try require("POST")
+          let json = try parseJSONBody()
+          guard let text = json.objectValue?["text"]?.stringValue else {
+            throw HTTPFailure.badRequest("Expected 'text' in request body.")
+          }
+          return try await .json(backend.connectorSetAgentInstructions(id: connectorID, agentID: aid, text: text))
+        case "messages":
+          try require("POST")
+          return try await .json(backend.connectorSendAgentMessage(id: connectorID, agentID: aid, body: parseJSONBody()))
+        case "pending":
+          try require("GET")
+          return try await .json(backend.connectorGetPending(id: connectorID, agentID: aid))
+        default:
+          throw HTTPFailure(404, "Route not found.")
+        }
+      }
+      if segments.count == 8 {
+        if action == "deliveries" {
+          try require("GET")
+          let did = try Self.safeConnectorSegment(segments[7])
+          return try await .json(backend.connectorGetDelivery(id: connectorID, agentID: aid, deliveryID: did))
+        }
+        if action == "context", segments[7] == "clear" {
+          try require("POST")
+          return try await .json(backend.connectorClearAgentContext(id: connectorID, agentID: aid))
+        }
+      }
+    }
+
+    throw HTTPFailure(404, "Route not found.")
   }
 
   func serveMemoryStream(
@@ -1477,6 +1601,9 @@ private struct HTTPRequest {
       + "Connection: keep-alive\r\n"
       + "X-Accel-Buffering: no\r\n"
       + "X-Content-Type-Options: nosniff\r\n\r\n"
+      + "retry: 4000\n: connected\n\n"
+    // Flush headers + retry + comment in a single send BEFORE awaiting Qdrant snapshot so
+    // WebKit/Safari and Caddy HTTP/2 transition EventSource to OPEN ("• Live") in <50ms.
     guard Self.sendAll(Data(headers.utf8), to: descriptor) else { return }
 
     let telemetryDir = backend.artesianTelemetryDirectory

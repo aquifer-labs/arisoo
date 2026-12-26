@@ -236,7 +236,9 @@ struct WaveW0QdrantTests {
     #expect(recordedArgs.contains("--collection\nhomelab"))
     #expect(recordedArgs.contains("--record-kind\ndecision"))
     #expect(recordedArgs.contains("--evidence-ref\ndoc:r1"))
-    #expect(recordedArgs.contains("--tier\nlong_term"))
+    // artesian 0.8.3 CLI dropped --tier and uses `--` before positional content.
+    #expect(!recordedArgs.contains("--tier"))
+    #expect(recordedArgs.contains("--\nStored via Artesian CLI"))
 
     // link and retract fail closed
     await #expect(throws: ArisooError.self) {

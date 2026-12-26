@@ -146,7 +146,7 @@ struct ArisooCoreTests {
     #expect(config.freshnessSources == [
       FreshnessSourceSpec(source: "raw.events", timestampExpr: "max(ts)", job: "events/sync", maxAgeMinutes: 60)
     ])
-    #expect(ArisooVersion.current == "0.5.2")
+    #expect(ArisooVersion.current == "0.5.3")
   }
 
   @Test("Parses configurable keychain namespaces and rejects unconfigured ones")

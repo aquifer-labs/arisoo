@@ -86,6 +86,22 @@ extension LiveWebBackend {
     ConnectorRegistry.from(config: config)
   }
 
+  private func resolveConnector(_ id: String) throws -> any AgentRuntimeConnector {
+    guard let connector = connectorRegistry.connector(id: id) else {
+      throw ArisooError.notFound("Connector '\(id)' is not configured or enabled.")
+    }
+    return connector
+  }
+
+  private func requiredAgentID(from body: JSONValue) throws -> String {
+    guard let agentID = body.objectValue?["agentID"]?.stringValue ?? body.objectValue?["agent_id"]?.stringValue,
+      !agentID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else {
+      throw ArisooError.invalidData("Expected 'agentID' in request body.")
+    }
+    return agentID.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
   func listConnectors() async -> JSONValue {
     let statuses = await connectorRegistry.statuses()
     let encoded = (try? encodeConnectorJSON(statuses)) ?? .array([])
@@ -93,10 +109,7 @@ extension LiveWebBackend {
   }
 
   func connectorAgents(id: String) async throws -> JSONValue {
-    guard let connector = connectorRegistry.connector(id: id) else {
-      throw ArisooError.notFound("Connector '\(id)' is not configured or enabled.")
-    }
-    let agents = try await connector.listAgents()
+    let agents = try await resolveConnector(id).listAgents()
     return .object([
       "connector_id": .string(id),
       "agents": try encodeConnectorJSON(agents),
@@ -104,13 +117,179 @@ extension LiveWebBackend {
   }
 
   func connectorRoutines(id: String, agentID: String?) async throws -> JSONValue {
-    guard let connector = connectorRegistry.connector(id: id) else {
-      throw ArisooError.notFound("Connector '\(id)' is not configured or enabled.")
-    }
-    let routines = try await connector.listRoutines(agentID: agentID)
+    let routines = try await resolveConnector(id).listRoutines(agentID: agentID)
     return .object([
       "connector_id": .string(id),
       "routines": try encodeConnectorJSON(routines),
     ])
+  }
+
+  func connectorOverview(id: String) async throws -> JSONValue {
+    let ov = try await resolveConnector(id).overview()
+    var obj = try encodeConnectorJSON(ov).objectValue ?? [:]
+    obj["connector_id"] = .string(id)
+    return .object(obj)
+  }
+
+  func connectorRuns(id: String, routineID: String?, agentID: String?, limit: Int) async throws -> JSONValue {
+    let runs = try await resolveConnector(id).listRuns(routineID: routineID, agentID: agentID, limit: limit)
+    return .object([
+      "connector_id": .string(id),
+      "runs": try encodeConnectorJSON(runs),
+    ])
+  }
+
+  func connectorMCP(id: String) async throws -> JSONValue {
+    let report = try await resolveConnector(id).listMCPServers()
+    var obj = try encodeConnectorJSON(report).objectValue ?? [:]
+    obj["connector_id"] = .string(id)
+    return .object(obj)
+  }
+
+  func connectorUsage(id: String, days: Int) async throws -> JSONValue {
+    let report = try await resolveConnector(id).usage(days: days)
+    var obj = try encodeConnectorJSON(report).objectValue ?? [:]
+    obj["connector_id"] = .string(id)
+    return .object(obj)
+  }
+
+  func connectorCreateRoutine(id: String, body: JSONValue) async throws -> JSONValue {
+    let agentID = try requiredAgentID(from: body)
+    guard let o = body.objectValue,
+      let name = o["name"]?.stringValue,
+      let instruction = o["instruction"]?.stringValue,
+      let schedule = o["schedule"]
+    else {
+      throw ArisooError.invalidData("Expected agentID, name, instruction, and schedule object.")
+    }
+    let created = try await resolveConnector(id).createRoutine(
+      agentID: agentID,
+      create: ConnectorRoutineCreate(
+        name: name,
+        instruction: instruction,
+        schedule: schedule,
+        active: o["active"]?.boolValue ?? true,
+        timezone: o["timezone"]?.stringValue
+      ),
+      callerRole: .admin
+    )
+    return .object([
+      "connector_id": .string(id),
+      "routine": try encodeConnectorJSON(created),
+    ])
+  }
+
+  func connectorUpdateRoutine(id: String, routineID: String, body: JSONValue) async throws -> JSONValue {
+    let agentID = try requiredAgentID(from: body)
+    let o = body.objectValue ?? [:]
+    let updated = try await resolveConnector(id).updateRoutine(
+      agentID: agentID,
+      routineID: routineID,
+      update: ConnectorRoutineUpdate(
+        name: o["name"]?.stringValue,
+        instruction: o["instruction"]?.stringValue,
+        active: o["active"]?.boolValue,
+        timezone: o["timezone"]?.stringValue,
+        schedule: o["schedule"]
+      ),
+      callerRole: .admin
+    )
+    return .object([
+      "connector_id": .string(id),
+      "routine": try encodeConnectorJSON(updated),
+    ])
+  }
+
+  func connectorDeleteRoutine(id: String, routineID: String, agentID: String) async throws -> JSONValue {
+    try await resolveConnector(id).deleteRoutine(
+      agentID: agentID,
+      routineID: routineID,
+      callerRole: .admin
+    )
+    return .object(["ok": .bool(true), "deleted": .string(routineID)])
+  }
+
+  func connectorUpdateAgentSettings(id: String, agentID: String, body: JSONValue) async throws -> JSONValue {
+    let o = body.objectValue ?? [:]
+    let agent = try await resolveConnector(id).updateAgentSettings(
+      agentID: agentID,
+      update: ConnectorAgentSettingsUpdate(
+        model: o["model"]?.stringValue,
+        provider: o["provider"]?.stringValue,
+        reasoningEffort: o["reasoningEffort"]?.stringValue,
+        providerAccountId: o["providerAccountId"]?.stringValue
+      ),
+      callerRole: .admin
+    )
+    return .object(["connector_id": .string(id), "agent": agent])
+  }
+
+  func connectorUpdateAgentProfile(id: String, agentID: String, body: JSONValue) async throws -> JSONValue {
+    let o = body.objectValue ?? [:]
+    let agent = try await resolveConnector(id).updateAgentProfile(
+      agentID: agentID,
+      update: ConnectorAgentProfileUpdate(
+        name: o["name"]?.stringValue,
+        title: o["title"]?.stringValue,
+        description: o["description"]?.stringValue
+      ),
+      callerRole: .admin
+    )
+    return .object(["connector_id": .string(id), "agent": agent])
+  }
+
+  func connectorGetAgentInstructions(id: String, agentID: String) async throws -> JSONValue {
+    let instr = try await resolveConnector(id).getAgentInstructions(agentID: agentID)
+    var obj = try encodeConnectorJSON(instr).objectValue ?? [:]
+    obj["connector_id"] = .string(id)
+    return .object(obj)
+  }
+
+  func connectorSetAgentInstructions(id: String, agentID: String, text: String) async throws -> JSONValue {
+    let instr = try await resolveConnector(id).setAgentInstructions(
+      agentID: agentID,
+      text: text,
+      callerRole: .admin
+    )
+    var obj = try encodeConnectorJSON(instr).objectValue ?? [:]
+    obj["connector_id"] = .string(id)
+    return .object(obj)
+  }
+
+  func connectorSendAgentMessage(id: String, agentID: String, body: JSONValue) async throws -> JSONValue {
+    guard let o = body.objectValue, let text = o["text"]?.stringValue else {
+      throw ArisooError.invalidData("Expected 'text' in request body.")
+    }
+    let receipt = try await resolveConnector(id).sendAgentMessage(
+      agentID: agentID,
+      text: text,
+      clientMessageID: o["clientMessageId"]?.stringValue,
+      callerRole: .admin
+    )
+    var out = receipt.objectValue ?? [:]
+    if let deliveries = out["deliveries"]?.arrayValue,
+      let matched = deliveries.first(where: { $0.objectValue?["recipientAgentId"]?.stringValue == agentID })
+        ?? deliveries.first,
+      let did = matched.objectValue?["id"]?.stringValue
+    {
+      out["deliveryId"] = .string(did)
+      if let st = matched.objectValue?["status"]?.stringValue {
+        out["status"] = .string(st)
+      }
+    }
+    return .object(out)
+  }
+
+  func connectorGetDelivery(id: String, agentID: String, deliveryID: String) async throws -> JSONValue {
+    try await resolveConnector(id).getDelivery(agentID: agentID, deliveryID: deliveryID)
+  }
+
+  func connectorGetPending(id: String, agentID: String) async throws -> JSONValue {
+    try await resolveConnector(id).getPending(agentID: agentID)
+  }
+
+  func connectorClearAgentContext(id: String, agentID: String) async throws -> JSONValue {
+    try await resolveConnector(id).clearAgentContext(agentID: agentID, callerRole: .admin)
+    return .object(["ok": .bool(true), "cleared": .bool(true)])
   }
 }

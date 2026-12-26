@@ -25,23 +25,31 @@ public struct OpenBotConnector: AgentRuntimeConnector {
   public let config: ConnectorConfig
   private let baseDirectory: String
   private let secretProvider: (any SecretProvider)?
+  private let injectedSession: URLSession?
 
   public static let defaultSupportDirectory =
     FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent("Library/Application Support/OpenBot", isDirectory: true).path
 
   private static let maxResponseBytes = 4 * 1024 * 1024
+  private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+  private static let localScriptsHintUnavailable =
+    "Enable Local scripts on an agent in OpenBot Settings to unlock live controls (currently in read-only SQLite fallback)."
+  private static let localScriptsHintDisabled =
+    "Connector mutations are disabled in arisoo.toml (set allow_mutations = true and list allowed_agent_ids)."
 
   public init(
     config: ConnectorConfig,
     baseDirectory: String = ".",
-    secretProvider: (any SecretProvider)? = nil
+    secretProvider: (any SecretProvider)? = nil,
+    session: URLSession? = nil
   ) {
     self.id = config.id
     self.displayName = config.displayName ?? ConnectorKind.openbot.defaultDisplayName
     self.config = config
     self.baseDirectory = baseDirectory
     self.secretProvider = secretProvider
+    self.injectedSession = session
   }
 
   public func status() async -> ConnectorStatus {
@@ -244,14 +252,667 @@ public struct OpenBotConnector: AgentRuntimeConnector {
     update: ConnectorRoutineUpdate,
     callerRole: MCPAccessMode
   ) async throws -> ConnectorRoutine {
+    let (endpoint, token) = try requireMutationEndpoint(agentID: agentID, callerRole: callerRole)
+    try Self.validateIdentifierSegment(routineID, label: "routineID")
+    guard !update.isEmpty else {
+      throw ArisooError.invalidData("Routine update must specify at least one mutable field.")
+    }
+    let bodyData = try JSONEncoder().encode(update)
+    // OpenBot Local HTTP Automation API uses POST (not PATCH) for ALL mutations.
+    let data = try await httpRequest(
+      method: "POST",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/routines/\(routineID)",
+      token: token,
+      body: bodyData
+    )
+    return try Self.parseSingleRoutineResponse(data)
+  }
+
+  public func overview() async throws -> ConnectorOverview {
+    let st = await status()
+    let localScriptsReady = st.mode == .httpAPI && st.allowMutations && !st.allowedAgentIDs.isEmpty
+    let hint: String
+    if st.mode != .httpAPI {
+      hint = Self.localScriptsHintUnavailable
+    } else if !st.allowMutations || st.allowedAgentIDs.isEmpty {
+      hint = Self.localScriptsHintDisabled
+    } else {
+      hint = "Local scripts automation API connected; live controls enabled."
+    }
+    guard config.allowSQLiteFallback, let dbPath = resolvedDBPath(),
+      FileManager.default.fileExists(atPath: dbPath)
+    else {
+      return ConnectorOverview(
+        status: st,
+        counts: ConnectorOverviewCounts(),
+        localScriptsReady: localScriptsReady,
+        localScriptsHint: hint
+      )
+    }
+    let mcpReport = (try? await listMCPServers()) ?? ConnectorMCPReport()
+    let staleCount = mcpReport.servers.filter { $0.staleBinaryWarning != nil }.count
+    return try withReadOnlySQLite(path: dbPath) { db in
+      let names = Self.agentNameMap(db: db)
+      let agentsCount = Self.scalarInt(db: db, sql: "SELECT COUNT(*) FROM projection_agents")
+      let routinesCount = Self.scalarInt(db: db, sql: "SELECT COUNT(*) FROM projection_agent_routines")
+      let activeRoutines = Self.scalarInt(db: db, sql: "SELECT COUNT(*) FROM projection_agent_routines WHERE active != 0")
+      let runsCount = Self.scalarInt(db: db, sql: "SELECT COUNT(*) FROM projection_routine_runs")
+      let failedRuns = Self.scalarInt(db: db, sql: "SELECT COUNT(*) FROM projection_routine_runs WHERE status IN ('failed','interrupted')")
+      let threadsCount = Self.scalarInt(db: db, sql: "SELECT COUNT(*) FROM projection_agent_threads")
+      let workflowsCount = Self.scalarInt(db: db, sql: "SELECT COUNT(*) FROM workflows")
+      let memoriesCount = Self.scalarInt(db: db, sql: "SELECT COUNT(*) FROM projection_agent_memories")
+      let followUpsCount = Self.scalarInt(db: db, sql: "SELECT COUNT(*) FROM proactive_follow_ups")
+
+      // Messaging connections — intentionally NEVER selects token/secret/cipher columns.
+      let msgCols = Self.tableColumns(db: db, table: "projection_messaging_connections")
+      let messaging: [ConnectorMessagingConnection] = msgCols.contains("connection_id")
+        ? Self.queryRows(
+          db: db,
+          sql: """
+            SELECT connection_id,
+                   \(Self.colOrNull(msgCols, "platform")),
+                   \(Self.colOrNull(msgCols, "workspace_name")),
+                   \(Self.colOrNull(msgCols, "enabled")),
+                   \(Self.colOrNull(msgCols, "last_error_code")),
+                   \(Self.colOrNull(msgCols, "updated_at"))
+            FROM projection_messaging_connections
+            ORDER BY updated_at DESC
+            LIMIT 50
+            """
+        ) { stmt in
+          guard let cid = Self.columnText(stmt, 0) else { return nil }
+          let enabled = sqlite3_column_type(stmt, 3) != SQLITE_NULL && sqlite3_column_int(stmt, 3) != 0
+          return ConnectorMessagingConnection(
+            id: cid,
+            provider: Self.columnText(stmt, 1) ?? "unknown",
+            label: Self.columnText(stmt, 2) ?? cid,
+            status: enabled ? "enabled" : "disabled",
+            lastErrorCode: Self.columnText(stmt, 4),
+            updatedAt: Self.columnText(stmt, 5)
+          )
+        } : []
+
+      let wfCols = Self.tableColumns(db: db, table: "workflows")
+      let workflows: [ConnectorWorkflowSummary] = wfCols.contains("workflow_id")
+        ? Self.queryRows(
+          db: db,
+          sql: """
+            SELECT workflow_id,
+                   \(Self.colOrNull(wfCols, "title")),
+                   \(Self.colOrNull(wfCols, "paused")),
+                   \(Self.colOrNull(wfCols, "updated_at"))
+            FROM workflows
+            ORDER BY updated_at DESC
+            LIMIT 50
+            """
+        ) { stmt in
+          guard let wid = Self.columnText(stmt, 0) else { return nil }
+          let paused = sqlite3_column_type(stmt, 2) != SQLITE_NULL && sqlite3_column_int(stmt, 2) != 0
+          return ConnectorWorkflowSummary(
+            id: wid,
+            name: Self.columnText(stmt, 1) ?? wid,
+            enabled: !paused,
+            updatedAt: Self.columnText(stmt, 3)
+          )
+        } : []
+
+      let thCols = Self.tableColumns(db: db, table: "projection_agent_threads")
+      let threads: [ConnectorThreadSummary] = thCols.contains("thread_id")
+        ? Self.queryRows(
+          db: db,
+          sql: """
+            SELECT thread_id,
+                   \(Self.colOrNull(thCols, "agent_id")),
+                   \(Self.colOrNull(thCols, "title")),
+                   \(Self.colOrNull(thCols, "origin")),
+                   \(Self.colOrNull(thCols, "outcome")),
+                   \(Self.colOrNull(thCols, "updated_at"))
+            FROM projection_agent_threads
+            ORDER BY updated_at DESC
+            LIMIT 20
+            """
+        ) { stmt in
+          guard let tid = Self.columnText(stmt, 0) else { return nil }
+          let aid = Self.columnText(stmt, 1) ?? ""
+          return ConnectorThreadSummary(
+            id: tid,
+            agentID: aid,
+            agentName: names[aid],
+            title: Self.columnText(stmt, 2) ?? tid,
+            origin: Self.columnText(stmt, 3),
+            outcome: Self.columnText(stmt, 4),
+            updatedAt: Self.columnText(stmt, 5)
+          )
+        } : []
+
+      return ConnectorOverview(
+        status: st,
+        counts: ConnectorOverviewCounts(
+          agents: agentsCount,
+          routines: routinesCount,
+          activeRoutines: activeRoutines,
+          runs: runsCount,
+          failedRuns: failedRuns,
+          mcpServers: mcpReport.servers.count,
+          staleMcpWarnings: staleCount,
+          threads: threadsCount,
+          workflows: workflowsCount,
+          agentMemories: memoriesCount,
+          followUps: followUpsCount
+        ),
+        messagingConnections: messaging,
+        workflows: workflows,
+        followUpsCount: followUpsCount,
+        agentMemoriesCount: memoriesCount,
+        threads: threads,
+        localScriptsReady: localScriptsReady,
+        localScriptsHint: hint
+      )
+    }
+  }
+
+  public func listRuns(
+    routineID: String?,
+    agentID: String?,
+    limit: Int
+  ) async throws -> [ConnectorRoutineRun] {
+    if let routineID, !routineID.isEmpty {
+      try Self.validateIdentifierSegment(routineID, label: "routineID")
+    }
+    if let agentID, !agentID.isEmpty {
+      try Self.validateIdentifierSegment(agentID, label: "agentID")
+    }
+    guard config.allowSQLiteFallback, let dbPath = resolvedDBPath(),
+      FileManager.default.fileExists(atPath: dbPath)
+    else { return [] }
+    let clampedLimit = max(1, min(limit, 500))
+    return try withReadOnlySQLite(path: dbPath) { db in
+      let cols = Self.tableColumns(db: db, table: "projection_routine_runs")
+      guard cols.contains("run_id") else { return [] }
+      let names = Self.agentNameMap(db: db)
+      var clauses: [String] = []
+      var binds: [String] = []
+      if let routineID, !routineID.isEmpty {
+        binds.append(routineID)
+        clauses.append("routine_id = ?\(binds.count)")
+      }
+      if let agentID, !agentID.isEmpty {
+        binds.append(agentID)
+        clauses.append("agent_id = ?\(binds.count)")
+      }
+      let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
+      let sql = """
+        SELECT run_id,
+               \(Self.colOrNull(cols, "routine_id")),
+               \(Self.colOrNull(cols, "routine_name")),
+               \(Self.colOrNull(cols, "agent_id")),
+               \(Self.colOrNull(cols, "status")),
+               \(Self.colOrNull(cols, "error")),
+               \(Self.colOrNull(cols, "run_kind")),
+               \(Self.colOrNull(cols, "run_source")),
+               \(Self.colOrNull(cols, "scheduled_for")),
+               \(Self.colOrNull(cols, "created_at")),
+               \(Self.colOrNull(cols, "missed_count"))
+        FROM projection_routine_runs
+        \(whereSQL)
+        ORDER BY created_at DESC
+        LIMIT \(clampedLimit)
+        """
+      return Self.queryRows(db: db, sql: sql, bind: { stmt in
+        for (idx, val) in binds.enumerated() {
+          sqlite3_bind_text(stmt, Int32(idx + 1), val, -1, Self.sqliteTransient)
+        }
+      }) { stmt in
+        guard let runID = Self.columnText(stmt, 0) else { return nil }
+        let rid = Self.columnText(stmt, 1) ?? ""
+        let aid = Self.columnText(stmt, 3) ?? ""
+        let missed: Int? = sqlite3_column_type(stmt, 10) != SQLITE_NULL
+          ? Int(sqlite3_column_int(stmt, 10)) : nil
+        return ConnectorRoutineRun(
+          id: runID,
+          routineID: rid,
+          routineName: Self.columnText(stmt, 2) ?? rid,
+          agentID: aid,
+          agentName: names[aid],
+          status: Self.columnText(stmt, 4) ?? "unknown",
+          error: Self.columnText(stmt, 5),
+          runKind: Self.columnText(stmt, 6),
+          runSource: Self.columnText(stmt, 7),
+          scheduledFor: Self.columnText(stmt, 8),
+          createdAt: Self.columnText(stmt, 9),
+          missedCount: missed
+        )
+      }
+    }
+  }
+
+  public func listMCPServers() async throws -> ConnectorMCPReport {
+    let access = try? await inspectMCPAccess()
+    var accessByServer: [String: ConnectorMCPAccessEntry] = [:]
+    for entry in access?.servers ?? [] {
+      accessByServer[entry.serverID] = entry
+    }
+    guard config.allowSQLiteFallback, let dbPath = resolvedDBPath(),
+      FileManager.default.fileExists(atPath: dbPath)
+    else {
+      return ConnectorMCPReport(revision: access?.revision, servers: [])
+    }
+    return try withReadOnlySQLite(path: dbPath) { db in
+      let cols = Self.tableColumns(db: db, table: "projection_mcp_servers")
+      guard cols.contains("mcp_server_id") else {
+        return ConnectorMCPReport(revision: access?.revision, servers: [])
+      }
+      // NOTE: env_json and headers_json are decoded strictly to extract KEY names ONLY;
+      // values are discarded immediately and never returned or logged.
+      let sql = """
+        SELECT mcp_server_id,
+               \(Self.colOrNull(cols, "name")),
+               \(Self.colOrNull(cols, "transport")),
+               \(Self.colOrNull(cols, "enabled")),
+               \(Self.colOrNull(cols, "command")),
+               \(Self.colOrNull(cols, "args_json")),
+               \(Self.colOrNull(cols, "url")),
+               \(Self.colOrNull(cols, "env_json")),
+               \(Self.colOrNull(cols, "headers_json"))
+        FROM projection_mcp_servers
+        ORDER BY name ASC, mcp_server_id ASC
+        """
+      let servers: [ConnectorMCPServerSummary] = Self.queryRows(db: db, sql: sql) { stmt in
+        guard let serverID = Self.columnText(stmt, 0) else { return nil }
+        let transport = Self.columnText(stmt, 2) ?? "stdio"
+        let enabled = sqlite3_column_type(stmt, 3) != SQLITE_NULL && sqlite3_column_int(stmt, 3) != 0
+        let command = Self.columnText(stmt, 4) ?? ""
+        let rawArgs = Self.columnText(stmt, 5)
+        let args: [String] = rawArgs.flatMap {
+          (try? JSONValue.parse(data: Data($0.utf8)))?.arrayValue?.compactMap(\.stringValue)
+        } ?? []
+        let url = Self.redactURL(Self.columnText(stmt, 6)) ?? ""
+        let envKeys = Self.extractJSONKeys(from: Self.columnText(stmt, 7))
+        let headerKeys = Self.extractJSONKeys(from: Self.columnText(stmt, 8))
+        let grant = accessByServer[serverID]
+        return ConnectorMCPServerSummary(
+          id: serverID,
+          name: Self.columnText(stmt, 1) ?? serverID,
+          transport: transport,
+          enabled: enabled,
+          command: command,
+          args: args,
+          url: url,
+          envKeys: envKeys,
+          headerKeys: headerKeys,
+          everyone: grant?.everyone,
+          allowedAgentIDs: grant?.agents ?? [],
+          staleBinaryWarning: Self.staleBinaryWarning(transport: transport, command: command, args: args)
+        )
+      }
+      return ConnectorMCPReport(revision: access?.revision, servers: servers)
+    }
+  }
+
+  public func usage(days: Int) async throws -> ConnectorUsageReport {
+    let clampedDays = max(1, min(days, 365))
+    guard config.allowSQLiteFallback, let dbPath = resolvedDBPath(),
+      FileManager.default.fileExists(atPath: dbPath)
+    else { return ConnectorUsageReport(days: clampedDays) }
+    return try withReadOnlySQLite(path: dbPath) { db in
+      let cols = Self.tableColumns(db: db, table: "agent_usage_records")
+      let names = Self.agentNameMap(db: db)
+      let now = Date()
+      let isoFormatter = ISO8601DateFormatter()
+      isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+      let isoFallback = ISO8601DateFormatter()
+      func parseDate(_ raw: String?) -> Date? {
+        guard let raw else { return nil }
+        return isoFormatter.date(from: raw) ?? isoFallback.date(from: raw)
+      }
+      let cutoff24h = now.addingTimeInterval(-86_400)
+      let cutoff7d = now.addingTimeInterval(-7 * 86_400)
+      let cutoff30d = now.addingTimeInterval(-30 * 86_400)
+      let cutoffSelected = now.addingTimeInterval(-Double(clampedDays) * 86_400)
+
+      var win24h = ConnectorUsageTotals()
+      var win7d = ConnectorUsageTotals()
+      var win30d = ConnectorUsageTotals()
+      var byAgent: [String: ConnectorAgentUsage] = [:]
+      var byModel: [String: ConnectorModelUsage] = [:]
+
+      func add(_ t: inout ConnectorUsageTotals, cost: Double, inp: Int, out: Int, cache: Int) {
+        t.costUsd += cost
+        t.inputTokens += inp
+        t.outputTokens += out
+        t.cacheReadTokens += cache
+        t.requestCount += 1
+      }
+
+      if cols.contains("agent_id"), cols.contains("tokens_json") {
+        let sql = """
+          SELECT agent_id,
+                 \(Self.colOrNull(cols, "provider")),
+                 \(Self.colOrNull(cols, "model")),
+                 \(Self.colOrNull(cols, "occurred_at")),
+                 tokens_json,
+                 \(Self.colOrNull(cols, "estimated_cost_usd"))
+          FROM agent_usage_records
+          WHERE occurred_at >= ?1
+          """
+        let earliest = isoFallback.string(from: min(cutoff30d, cutoffSelected))
+        let rows: [(String, String, String, String?, String?, Double)] = Self.queryRows(
+          db: db,
+          sql: sql,
+          bind: { stmt in
+            sqlite3_bind_text(stmt, 1, earliest, -1, Self.sqliteTransient)
+          }
+        ) { stmt in
+          guard let aid = Self.columnText(stmt, 0) else { return nil }
+          let cost = sqlite3_column_type(stmt, 5) != SQLITE_NULL ? sqlite3_column_double(stmt, 5) : 0
+          return (
+            aid,
+            Self.columnText(stmt, 1) ?? "unknown",
+            Self.columnText(stmt, 2) ?? "unknown",
+            Self.columnText(stmt, 3),
+            Self.columnText(stmt, 4),
+            cost
+          )
+        }
+        for (aid, provider, model, occ, tokJSON, cost) in rows {
+          guard let date = parseDate(occ) else { continue }
+          let tokObj = tokJSON.flatMap { (try? JSONValue.parse(data: Data($0.utf8)))?.objectValue }
+          let inp = tokObj?["uncachedInput"]?.intValue ?? tokObj?["input"]?.intValue ?? 0
+          let cache = tokObj?["cachedInput"]?.intValue ?? tokObj?["cacheRead"]?.intValue ?? 0
+          let out = tokObj?["output"]?.intValue ?? 0
+          if date >= cutoff24h { add(&win24h, cost: cost, inp: inp, out: out, cache: cache) }
+          if date >= cutoff7d { add(&win7d, cost: cost, inp: inp, out: out, cache: cache) }
+          if date >= cutoff30d { add(&win30d, cost: cost, inp: inp, out: out, cache: cache) }
+          if date >= cutoffSelected {
+            var ag = byAgent[aid] ?? ConnectorAgentUsage(agentID: aid, agentName: names[aid])
+            ag.costUsd += cost
+            ag.inputTokens += inp
+            ag.outputTokens += out
+            ag.cacheReadTokens += cache
+            ag.requestCount += 1
+            byAgent[aid] = ag
+
+            let mKey = "\(provider)\u{1F}\(model)"
+            var md = byModel[mKey] ?? ConnectorModelUsage(provider: provider, model: model)
+            md.costUsd += cost
+            md.inputTokens += inp
+            md.outputTokens += out
+            md.cacheReadTokens += cache
+            md.requestCount += 1
+            byModel[mKey] = md
+          }
+        }
+      }
+
+      let skillCols = Self.tableColumns(db: db, table: "agent_usage_skill_loads")
+      let selectedISO = isoFallback.string(from: cutoffSelected)
+      let topSkills: [ConnectorSkillUsage] = skillCols.contains("skill")
+        ? Self.queryRows(
+          db: db,
+          sql: """
+            SELECT skill, COUNT(*), COALESCE(SUM(tokens), 0), COALESCE(SUM(estimated_cost_usd), 0)
+            FROM agent_usage_skill_loads
+            WHERE occurred_at >= ?1
+            GROUP BY skill
+            ORDER BY COUNT(*) DESC, skill ASC
+            LIMIT 20
+            """,
+          bind: { stmt in
+            sqlite3_bind_text(stmt, 1, selectedISO, -1, Self.sqliteTransient)
+          }
+        ) { stmt in
+          guard let skill = Self.columnText(stmt, 0) else { return nil }
+          return ConnectorSkillUsage(
+            skill: skill,
+            loads: Int(sqlite3_column_int(stmt, 1)),
+            tokens: Int(sqlite3_column_int64(stmt, 2)),
+            costUsd: sqlite3_column_double(stmt, 3)
+          )
+        } : []
+
+      let actCols = Self.tableColumns(db: db, table: "agent_usage_activity")
+      var activity = ConnectorActivitySummary()
+      if actCols.contains("kind") {
+        let pairs: [(String, Int, String?)] = Self.queryRows(
+          db: db,
+          sql: """
+            SELECT kind, COUNT(*), MAX(occurred_at)
+            FROM agent_usage_activity
+            WHERE occurred_at >= ?1
+            GROUP BY kind
+            """,
+          bind: { stmt in
+            sqlite3_bind_text(stmt, 1, selectedISO, -1, Self.sqliteTransient)
+          }
+        ) { stmt in
+          guard let kind = Self.columnText(stmt, 0) else { return nil }
+          return (kind, Int(sqlite3_column_int(stmt, 1)), Self.columnText(stmt, 2))
+        }
+        for (kind, count, maxAt) in pairs {
+          switch kind {
+          case "turn": activity.turns = count
+          case "user": activity.userMessages = count
+          case "assistant": activity.assistantMessages = count
+          default: break
+          }
+          if let maxAt, (activity.lastOccurredAt ?? "") < maxAt {
+            activity.lastOccurredAt = maxAt
+          }
+        }
+      }
+
+      return ConnectorUsageReport(
+        days: clampedDays,
+        windows: ["24h": win24h, "7d": win7d, "30d": win30d],
+        byAgent: byAgent.values.sorted { $0.costUsd > $1.costUsd },
+        byModel: byModel.values.sorted { $0.costUsd > $1.costUsd },
+        topSkills: topSkills,
+        recentActivity: activity
+      )
+    }
+  }
+
+  public func createRoutine(
+    agentID: String,
+    create: ConnectorRoutineCreate,
+    callerRole: MCPAccessMode
+  ) async throws -> ConnectorRoutine {
+    let (endpoint, token) = try requireMutationEndpoint(agentID: agentID, callerRole: callerRole)
+    let name = create.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty, !create.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw ArisooError.invalidData("Routine name and instruction are required.")
+    }
+    let bodyData = try JSONEncoder().encode(create)
+    let data = try await httpRequest(
+      method: "POST",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/routines",
+      token: token,
+      body: bodyData
+    )
+    return try Self.parseSingleRoutineResponse(data)
+  }
+
+  public func deleteRoutine(
+    agentID: String,
+    routineID: String,
+    callerRole: MCPAccessMode
+  ) async throws {
+    let (endpoint, token) = try requireMutationEndpoint(agentID: agentID, callerRole: callerRole)
+    try Self.validateIdentifierSegment(routineID, label: "routineID")
+    _ = try await httpRequest(
+      method: "POST",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/routines/\(routineID)/delete",
+      token: token,
+      body: nil
+    )
+  }
+
+  public func updateAgentSettings(
+    agentID: String,
+    update: ConnectorAgentSettingsUpdate,
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    let (endpoint, token) = try requireMutationEndpoint(agentID: agentID, callerRole: callerRole)
+    guard !update.isEmpty else {
+      throw ArisooError.invalidData("Agent settings update must specify at least one field.")
+    }
+    let data = try await httpRequest(
+      method: "POST",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/settings",
+      token: token,
+      body: try JSONEncoder().encode(update)
+    )
+    return try JSONValue.parse(data: data)
+  }
+
+  public func updateAgentProfile(
+    agentID: String,
+    update: ConnectorAgentProfileUpdate,
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    let (endpoint, token) = try requireMutationEndpoint(agentID: agentID, callerRole: callerRole)
+    guard !update.isEmpty else {
+      throw ArisooError.invalidData("Agent profile update must specify at least one field.")
+    }
+    let data = try await httpRequest(
+      method: "POST",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/profile",
+      token: token,
+      body: try JSONEncoder().encode(update)
+    )
+    return try JSONValue.parse(data: data)
+  }
+
+  public func getAgentInstructions(agentID: String) async throws -> ConnectorInstructions {
+    let (endpoint, token) = try requireHTTPAPIEndpoint(agentID: agentID)
+    let data = try await httpRequest(
+      method: "GET",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/instructions",
+      token: token,
+      body: nil
+    )
+    let obj = try JSONValue.parse(data: data).objectValue
+    return ConnectorInstructions(
+      agentID: agentID,
+      fileName: obj?["fileName"]?.stringValue ?? "AGENTS.md",
+      text: obj?["text"]?.stringValue ?? ""
+    )
+  }
+
+  public func setAgentInstructions(
+    agentID: String,
+    text: String,
+    callerRole: MCPAccessMode
+  ) async throws -> ConnectorInstructions {
+    let (endpoint, token) = try requireMutationEndpoint(agentID: agentID, callerRole: callerRole)
+    let body = try JSONEncoder().encode(JSONValue.object(["text": .string(text)]))
+    let data = try await httpRequest(
+      method: "POST",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/instructions",
+      token: token,
+      body: body
+    )
+    let obj = try JSONValue.parse(data: data).objectValue
+    return ConnectorInstructions(
+      agentID: agentID,
+      fileName: obj?["fileName"]?.stringValue ?? "AGENTS.md",
+      text: obj?["text"]?.stringValue ?? text
+    )
+  }
+
+  public func sendAgentMessage(
+    agentID: String,
+    text: String,
+    clientMessageID: String?,
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    let (endpoint, token) = try requireMutationEndpoint(agentID: agentID, callerRole: callerRole)
+    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw ArisooError.invalidData("Message text cannot be empty.")
+    }
+    let cid = clientMessageID?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let msgID = (cid?.isEmpty == false ? cid! : "arisoo-\(UUID().uuidString.lowercased())")
+    let body = try JSONEncoder().encode(JSONValue.object([
+      "clientMessageId": .string(msgID),
+      "text": .string(text),
+    ]))
+    let data = try await httpRequest(
+      method: "POST",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/messages",
+      token: token,
+      body: body
+    )
+    return try JSONValue.parse(data: data)
+  }
+
+  public func getDelivery(agentID: String, deliveryID: String) async throws -> JSONValue {
+    let (endpoint, token) = try requireHTTPAPIEndpoint(agentID: agentID)
+    try Self.validateIdentifierSegment(deliveryID, label: "deliveryID")
+    let data = try await httpRequest(
+      method: "GET",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/deliveries/\(deliveryID)",
+      token: token,
+      body: nil
+    )
+    return try JSONValue.parse(data: data)
+  }
+
+  public func getPending(agentID: String) async throws -> JSONValue {
+    let (endpoint, token) = try requireHTTPAPIEndpoint(agentID: agentID)
+    let data = try await httpRequest(
+      method: "GET",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/pending",
+      token: token,
+      body: nil
+    )
+    return try JSONValue.parse(data: data)
+  }
+
+  public func clearAgentContext(agentID: String, callerRole: MCPAccessMode) async throws {
+    let (endpoint, token) = try requireMutationEndpoint(agentID: agentID, callerRole: callerRole)
+    _ = try await httpRequest(
+      method: "POST",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/context/clear",
+      token: token,
+      body: nil
+    )
+  }
+
+  private func requireHTTPAPIEndpoint(agentID: String) throws -> (URL, String) {
+    try Self.validateIdentifierSegment(agentID, label: "agentID")
+    guard let endpoint = resolvedAutomationURL(), let token = resolvedAutomationToken() else {
+      throw ConnectorConflictError(
+        code: "local_scripts_unavailable",
+        message: Self.localScriptsHintUnavailable
+      )
+    }
+    return (endpoint, token)
+  }
+
+  private func requireMutationEndpoint(
+    agentID: String,
+    callerRole: MCPAccessMode
+  ) throws -> (URL, String) {
     guard callerRole == .admin else {
       throw ArisooError.securityViolation(
-        "Routine update on connector '\(id)' requires caller role 'admin' (got '\(callerRole.rawValue)')."
+        "Mutation on connector '\(id)' requires caller role 'admin' (got '\(callerRole.rawValue)')."
       )
     }
     guard config.allowMutations else {
-      throw ArisooError.securityViolation(
-        "Connector '\(id)' is read-only (allow_mutations = false)."
+      throw ConnectorConflictError(
+        code: "mutations_disabled",
+        message: Self.localScriptsHintDisabled
       )
     }
     guard !config.allowedAgentIDs.isEmpty, config.allowedAgentIDs.contains(agentID) else {
@@ -259,27 +920,7 @@ public struct OpenBotConnector: AgentRuntimeConnector {
         "Agent '\(agentID)' is not in the explicit allowed_agent_ids allowlist for connector '\(id)'."
       )
     }
-    try Self.validateIdentifierSegment(agentID, label: "agentID")
-    try Self.validateIdentifierSegment(routineID, label: "routineID")
-    guard !update.isEmpty else {
-      throw ArisooError.invalidData("Routine update must specify at least one mutable field.")
-    }
-    guard let endpoint = resolvedAutomationURL(), let token = resolvedAutomationToken() else {
-      throw ArisooError.executionFailed(
-        "Routine update on connector '\(id)' requires the official local HTTP automation API; writable SQLite is never permitted."
-      )
-    }
-
-    let bodyData = try JSONEncoder().encode(update)
-    let data = try await httpRequest(
-      method: "PATCH",
-      baseURL: endpoint,
-      path: "/v1/agents/\(agentID)/routines/\(routineID)",
-      token: token,
-      body: bodyData
-    )
-    let parsed = try Self.parseSingleRoutineResponse(data)
-    return parsed
+    return try requireHTTPAPIEndpoint(agentID: agentID)
   }
 
   // MARK: - Path & Secret Resolution (never logs or exports token values)
@@ -460,8 +1101,8 @@ public struct OpenBotConnector: AgentRuntimeConnector {
       request.httpBody = body
     }
 
-    let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
-    defer { session.finishTasksAndInvalidate() }
+    let session = injectedSession ?? URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+    defer { if injectedSession == nil { session.finishTasksAndInvalidate() } }
     let (data, response) = try await session.data(for: request)
     guard let http = response as? HTTPURLResponse else {
       throw ArisooError.executionFailed("Invalid response from OpenBot endpoint.")
@@ -641,30 +1282,121 @@ public struct OpenBotConnector: AgentRuntimeConnector {
     return cols
   }
 
+  private static func colOrNull(_ cols: Set<String>, _ name: String) -> String {
+    cols.contains(name.lowercased()) ? name : "NULL"
+  }
+
+  /// Shared DRY SQLite row-mapping helper (eliminates repeated prepare/step/finalize boilerplate).
+  private static func queryRows<T>(
+    db: OpaquePointer,
+    sql: String,
+    bind: ((OpaquePointer) -> Void)? = nil,
+    map: (OpaquePointer) -> T?
+  ) -> [T] {
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+    defer { sqlite3_finalize(stmt) }
+    bind?(stmt)
+    var out: [T] = []
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      if let item = map(stmt) { out.append(item) }
+    }
+    return out
+  }
+
+  private static func scalarInt(db: OpaquePointer, sql: String) -> Int {
+    queryRows(db: db, sql: sql) { stmt in Int(sqlite3_column_int(stmt, 0)) }.first ?? 0
+  }
+
+  private static func agentNameMap(db: OpaquePointer) -> [String: String] {
+    let cols = tableColumns(db: db, table: "projection_agents")
+    guard cols.contains("agent_id"), cols.contains("agent_json") else { return [:] }
+    var out: [String: String] = [:]
+    for (aid, name) in queryRows(
+      db: db,
+      sql: "SELECT agent_id, agent_json FROM projection_agents",
+      map: { stmt -> (String, String)? in
+        guard let aid = columnText(stmt, 0) else { return nil }
+        let obj = columnText(stmt, 1).flatMap { (try? JSONValue.parse(data: Data($0.utf8)))?.objectValue }
+        return (aid, obj?["name"]?.stringValue ?? aid)
+      }
+    ) {
+      out[aid] = name
+    }
+    return out
+  }
+
+  /// Extracts ONLY key names from JSON object (`{"KEY":"val"}`) or JSON array (`[{"name":"KEY"}]`).
+  /// Values are discarded immediately so secrets can never leak.
+  static func extractJSONKeys(from raw: String?) -> [String] {
+    guard let raw, !raw.isEmpty,
+      let parsed = try? JSONValue.parse(data: Data(raw.utf8))
+    else { return [] }
+    if let dict = parsed.objectValue {
+      return dict.keys.sorted()
+    }
+    if let arr = parsed.arrayValue {
+      return arr.compactMap { item -> String? in
+        guard let obj = item.objectValue else { return nil }
+        return obj["name"]?.stringValue ?? obj["key"]?.stringValue
+      }.sorted()
+    }
+    return []
+  }
+
+  /// Flags stale Homebrew Artesian paths or missing local stdio executables.
+  static func staleBinaryWarning(transport: String, command: String, args: [String]) -> String? {
+    guard transport.lowercased() == "stdio", !command.isEmpty else { return nil }
+    let full = ([command] + args).joined(separator: " ")
+    if full.contains("/opt/homebrew/opt/artesian/") {
+      return "Points to stale /opt/homebrew/opt/artesian/ binary; repoint to /usr/local/bin/artesian-mcp."
+    }
+    if command.hasPrefix("/") && !FileManager.default.isExecutableFile(atPath: command) {
+      return "Missing or non-executable local binary: \(command)"
+    }
+    return nil
+  }
+
   private func readAgentsFromSQLite(path: String) throws -> [ConnectorAgent] {
     try withReadOnlySQLite(path: path) { db in
       let cols = Self.tableColumns(db: db, table: "projection_agents")
-      func colOrNull(_ name: String) -> String {
-        cols.contains(name.lowercased()) ? name : "NULL"
-      }
       let orderBy = cols.contains("sort_order") ? "sort_order ASC, agent_id ASC" : "agent_id ASC"
+
+      // Aggregate active routines and run counts per agent.
+      var activeRoutinesByAgent: [String: Int] = [:]
+      for (aid, cnt) in Self.queryRows(
+        db: db,
+        sql: "SELECT agent_id, COUNT(*) FROM projection_agent_routines WHERE active != 0 GROUP BY agent_id",
+        map: { stmt -> (String, Int)? in
+          guard let aid = Self.columnText(stmt, 0) else { return nil }
+          return (aid, Int(sqlite3_column_int(stmt, 1)))
+        }
+      ) {
+        activeRoutinesByAgent[aid] = cnt
+      }
+
+      var runStatsByAgent: [String: (Int, String?)] = [:]
+      for (aid, cnt, lastAt) in Self.queryRows(
+        db: db,
+        sql: "SELECT agent_id, COUNT(*), MAX(created_at) FROM projection_routine_runs GROUP BY agent_id",
+        map: { stmt -> (String, Int, String?)? in
+          guard let aid = Self.columnText(stmt, 0) else { return nil }
+          return (aid, Int(sqlite3_column_int(stmt, 1)), Self.columnText(stmt, 2))
+        }
+      ) {
+        runStatsByAgent[aid] = (cnt, lastAt)
+      }
+
       let sql = """
-        SELECT agent_id, \(colOrNull("thread_id")), \(colOrNull("model")), \(colOrNull("updated_at")),
-               \(colOrNull("agent_json")), \(colOrNull("provider")), \(colOrNull("workspace")),
-               \(colOrNull("status"))
+        SELECT agent_id, \(Self.colOrNull(cols, "thread_id")), \(Self.colOrNull(cols, "model")),
+               \(Self.colOrNull(cols, "updated_at")), \(Self.colOrNull(cols, "agent_json")),
+               \(Self.colOrNull(cols, "provider")), \(Self.colOrNull(cols, "workspace")),
+               \(Self.colOrNull(cols, "status"))
         FROM projection_agents
         ORDER BY \(orderBy)
         """
-      var stmt: OpaquePointer?
-      guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-        throw ArisooError.executionFailed(
-          "SQLite prepare failed: \(String(cString: sqlite3_errmsg(db)))"
-        )
-      }
-      defer { sqlite3_finalize(stmt) }
-      var agents: [ConnectorAgent] = []
-      while sqlite3_step(stmt) == SQLITE_ROW {
-        guard let agentID = Self.columnText(stmt, 0) else { continue }
+      return Self.queryRows(db: db, sql: sql) { stmt in
+        guard let agentID = Self.columnText(stmt, 0) else { return nil }
         let threadID = Self.columnText(stmt, 1)
         let model = Self.columnText(stmt, 2)
         let updatedAt = Self.columnText(stmt, 3)
@@ -682,24 +1414,42 @@ public struct OpenBotConnector: AgentRuntimeConnector {
           ?? parsed?["workspacePath"]?.stringValue
           ?? parsed?["workspace_path"]?.stringValue
           ?? parsed?["cwd"]?.stringValue
-        agents.append(
-          ConnectorAgent(
-            id: agentID,
-            name: parsed?["name"]?.stringValue ?? agentID,
-            model: model ?? parsed?["model"]?.stringValue,
-            provider: colProvider ?? parsed?["provider"]?.stringValue,
-            title: parsed?["title"]?.stringValue,
-            description: parsed?["description"]?.stringValue,
-            workspace: workspace,
-            mcpCount: mcpCount,
-            status: colStatus ?? parsed?["status"]?.stringValue,
-            threadID: threadID ?? parsed?["threadId"]?.stringValue,
-            updatedAt: updatedAt ?? parsed?["updatedAt"]?.stringValue,
-            source: .sqliteReadOnly
+        let backupArr = parsed?["backupModels"]?.objectValue?["order"]?.arrayValue
+          ?? parsed?["backupModels"]?.arrayValue
+        let backups: [ConnectorBackupModel]? = backupArr?.compactMap { item in
+          guard let bo = item.objectValue, let bm = bo["model"]?.stringValue else { return nil }
+          return ConnectorBackupModel(
+            provider: bo["provider"]?.stringValue,
+            model: bm,
+            reasoningEffort: bo["reasoningEffort"]?.stringValue
           )
+        }
+        let stats = runStatsByAgent[agentID]
+        return ConnectorAgent(
+          id: agentID,
+          name: parsed?["name"]?.stringValue ?? agentID,
+          model: model ?? parsed?["model"]?.stringValue,
+          provider: colProvider ?? parsed?["provider"]?.stringValue,
+          title: parsed?["title"]?.stringValue,
+          description: parsed?["description"]?.stringValue,
+          workspace: workspace,
+          mcpCount: mcpCount,
+          status: colStatus ?? parsed?["status"]?.stringValue,
+          threadID: threadID ?? parsed?["threadId"]?.stringValue,
+          updatedAt: updatedAt ?? parsed?["updatedAt"]?.stringValue,
+          source: .sqliteReadOnly,
+          reasoningEffort: parsed?["reasoningEffort"]?.stringValue,
+          backupModels: backups,
+          computerUse: parsed?["computerUse"]?.boolValue,
+          memoryEnabled: parsed?["memory"]?.boolValue ?? parsed?["memoryEnabled"]?.boolValue,
+          notifications: parsed?["notifications"]?.boolValue,
+          accessMode: parsed?["access"]?.stringValue ?? parsed?["accessMode"]?.stringValue,
+          preview: parsed?["preview"]?.stringValue,
+          activeRoutineCount: activeRoutinesByAgent[agentID] ?? 0,
+          totalRunCount: stats?.0 ?? 0,
+          lastActiveAt: stats?.1 ?? updatedAt ?? parsed?["updatedAt"]?.stringValue
         )
       }
-      return agents
     }
   }
 
@@ -711,24 +1461,20 @@ public struct OpenBotConnector: AgentRuntimeConnector {
       var triggersByRoutine: [String: [ConnectorTriggerSummary]] = [:]
       let trigCols = Self.tableColumns(db: db, table: "projection_routine_triggers")
       if trigCols.contains("trigger_id"), trigCols.contains("routine_id") {
-        let schedExpr = trigCols.contains("schedule_json") ? "schedule_json" : "NULL"
-        let nextExpr = trigCols.contains("next_run_at") ? "next_run_at" : "NULL"
-        let trigSQL = "SELECT trigger_id, routine_id, \(schedExpr), \(nextExpr) FROM projection_routine_triggers"
-        var trigStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, trigSQL, -1, &trigStmt, nil) == SQLITE_OK, let trigStmt {
-          defer { sqlite3_finalize(trigStmt) }
-          while sqlite3_step(trigStmt) == SQLITE_ROW {
-            guard let tid = Self.columnText(trigStmt, 0),
-              let rid = Self.columnText(trigStmt, 1)
-            else { continue }
-            triggersByRoutine[rid, default: []].append(
-              ConnectorTriggerSummary(
-                triggerID: tid,
-                scheduleJSON: Self.columnText(trigStmt, 2),
-                nextRunAt: Self.columnText(trigStmt, 3)
-              )
-            )
-          }
+        let trigSQL = """
+          SELECT trigger_id, routine_id, \(Self.colOrNull(trigCols, "schedule_json")),
+                 \(Self.colOrNull(trigCols, "next_run_at"))
+          FROM projection_routine_triggers
+          """
+        for (rid, trig) in Self.queryRows(db: db, sql: trigSQL, map: { stmt -> (String, ConnectorTriggerSummary)? in
+          guard let tid = Self.columnText(stmt, 0), let rid = Self.columnText(stmt, 1) else { return nil }
+          return (rid, ConnectorTriggerSummary(
+            triggerID: tid,
+            scheduleJSON: Self.columnText(stmt, 2),
+            nextRunAt: Self.columnText(stmt, 3)
+          ))
+        }) {
+          triggersByRoutine[rid, default: []].append(trig)
         }
       }
 
@@ -736,85 +1482,89 @@ public struct OpenBotConnector: AgentRuntimeConnector {
       var webhooksByRoutine: [String: [ConnectorWebhookSummary]] = [:]
       let hookCols = Self.tableColumns(db: db, table: "projection_routine_webhooks")
       if hookCols.contains("routine_id"), hookCols.contains("route_id") {
-        let evExpr = hookCols.contains("event_type") ? "event_type" : "NULL"
-        let urlExpr = hookCols.contains("url") ? "url" : "NULL"
-        let hookSQL = "SELECT routine_id, route_id, \(evExpr), \(urlExpr) FROM projection_routine_webhooks"
-        var hookStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, hookSQL, -1, &hookStmt, nil) == SQLITE_OK, let hookStmt {
-          defer { sqlite3_finalize(hookStmt) }
-          while sqlite3_step(hookStmt) == SQLITE_ROW {
-            guard let rid = Self.columnText(hookStmt, 0),
-              let routeID = Self.columnText(hookStmt, 1)
-            else { continue }
-            webhooksByRoutine[rid, default: []].append(
-              ConnectorWebhookSummary(
-                routeID: routeID,
-                eventType: Self.columnText(hookStmt, 2),
-                url: Self.redactURL(Self.columnText(hookStmt, 3))
-              )
-            )
+        let hookSQL = """
+          SELECT routine_id, route_id, \(Self.colOrNull(hookCols, "event_type")),
+                 \(Self.colOrNull(hookCols, "url"))
+          FROM projection_routine_webhooks
+          """
+        for (rid, hook) in Self.queryRows(db: db, sql: hookSQL, map: { stmt -> (String, ConnectorWebhookSummary)? in
+          guard let rid = Self.columnText(stmt, 0), let routeID = Self.columnText(stmt, 1) else { return nil }
+          return (rid, ConnectorWebhookSummary(
+            routeID: routeID,
+            eventType: Self.columnText(stmt, 2),
+            url: Self.redactURL(Self.columnText(stmt, 3))
+          ))
+        }) {
+          webhooksByRoutine[rid, default: []].append(hook)
+        }
+      }
+
+      // Last 14 routine runs per routine (oldest -> newest for sparkline strip).
+      var runsByRoutine: [String: [(String, String?, String?)]] = [:]
+      let runCols = Self.tableColumns(db: db, table: "projection_routine_runs")
+      if runCols.contains("routine_id"), runCols.contains("status") {
+        let runSQL = """
+          SELECT routine_id, status, \(Self.colOrNull(runCols, "error")), \(Self.colOrNull(runCols, "created_at"))
+          FROM projection_routine_runs
+          ORDER BY created_at DESC
+          """
+        for (rid, status, err, at) in Self.queryRows(db: db, sql: runSQL, map: { stmt -> (String, String, String?, String?)? in
+          guard let rid = Self.columnText(stmt, 0), let st = Self.columnText(stmt, 1) else { return nil }
+          return (rid, st, Self.columnText(stmt, 2), Self.columnText(stmt, 3))
+        }) {
+          if (runsByRoutine[rid]?.count ?? 0) < 14 {
+            runsByRoutine[rid, default: []].append((status, err, at))
           }
         }
       }
 
       let rCols = Self.tableColumns(db: db, table: "projection_agent_routines")
-      func rColOrNull(_ name: String) -> String {
-        rCols.contains(name.lowercased()) ? name : "NULL"
-      }
       let whereClause = filterAgentID != nil ? "WHERE agent_id = ?1" : ""
       let orderClause = filterAgentID != nil ? "ORDER BY routine_id ASC" : "ORDER BY agent_id ASC, routine_id ASC"
       let sql = """
-        SELECT routine_id, agent_id, \(rColOrNull("name")), \(rColOrNull("instruction")),
-               \(rColOrNull("active")), \(rColOrNull("timezone")),
-               \(rColOrNull("limit_policy")), \(rColOrNull("missed_policy")),
-               \(rColOrNull("run_in")), \(rColOrNull("updated_at")),
-               \(rColOrNull("last_run_at"))
+        SELECT routine_id, agent_id, \(Self.colOrNull(rCols, "name")), \(Self.colOrNull(rCols, "instruction")),
+               \(Self.colOrNull(rCols, "active")), \(Self.colOrNull(rCols, "timezone")),
+               \(Self.colOrNull(rCols, "limit_policy")), \(Self.colOrNull(rCols, "missed_policy")),
+               \(Self.colOrNull(rCols, "run_in")), \(Self.colOrNull(rCols, "updated_at")),
+               \(Self.colOrNull(rCols, "last_run_at"))
         FROM projection_agent_routines
         \(whereClause)
         \(orderClause)
         """
-      var stmt: OpaquePointer?
-      guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-        throw ArisooError.executionFailed(
-          "SQLite prepare failed: \(String(cString: sqlite3_errmsg(db)))"
-        )
-      }
-      defer { sqlite3_finalize(stmt) }
-      if let filterAgentID {
-        sqlite3_bind_text(stmt, 1, filterAgentID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-      }
-
-      var routines: [ConnectorRoutine] = []
-      while sqlite3_step(stmt) == SQLITE_ROW {
-        guard let rid = Self.columnText(stmt, 0),
-          let aid = Self.columnText(stmt, 1)
-        else { continue }
+      return Self.queryRows(db: db, sql: sql, bind: { stmt in
+        if let filterAgentID {
+          sqlite3_bind_text(stmt, 1, filterAgentID, -1, Self.sqliteTransient)
+        }
+      }) { stmt in
+        guard let rid = Self.columnText(stmt, 0), let aid = Self.columnText(stmt, 1) else { return nil }
         let isActive = sqlite3_column_type(stmt, 4) != SQLITE_NULL && sqlite3_column_int(stmt, 4) != 0
         let triggers = triggersByRoutine[rid] ?? []
         let webhooks = webhooksByRoutine[rid] ?? []
-        routines.append(
-          ConnectorRoutine(
-            id: rid,
-            agentID: aid,
-            name: Self.columnText(stmt, 2) ?? rid,
-            instruction: Self.columnText(stmt, 3) ?? "",
-            active: isActive,
-            enabled: isActive,
-            schedule: triggers.first?.scheduleJSON,
-            triggerCount: triggers.count,
-            lastRunAt: Self.columnText(stmt, 10),
-            timezone: Self.columnText(stmt, 5),
-            limitPolicy: Self.columnText(stmt, 6),
-            missedPolicy: Self.columnText(stmt, 7),
-            runIn: Self.columnText(stmt, 8),
-            triggers: triggers,
-            webhooks: webhooks,
-            updatedAt: Self.columnText(stmt, 9),
-            source: .sqliteReadOnly
-          )
+        let runsDesc = runsByRoutine[rid] ?? []
+        let latestRun = runsDesc.first
+        return ConnectorRoutine(
+          id: rid,
+          agentID: aid,
+          name: Self.columnText(stmt, 2) ?? rid,
+          instruction: Self.columnText(stmt, 3) ?? "",
+          active: isActive,
+          enabled: isActive,
+          schedule: triggers.first?.scheduleJSON,
+          triggerCount: triggers.count,
+          lastRunAt: Self.columnText(stmt, 10) ?? latestRun?.2,
+          timezone: Self.columnText(stmt, 5),
+          limitPolicy: Self.columnText(stmt, 6),
+          missedPolicy: Self.columnText(stmt, 7),
+          runIn: Self.columnText(stmt, 8),
+          triggers: triggers,
+          webhooks: webhooks,
+          updatedAt: Self.columnText(stmt, 9),
+          source: .sqliteReadOnly,
+          lastRunStatus: latestRun?.0,
+          lastRunError: latestRun?.1,
+          recentStatuses: runsDesc.reversed().map(\.0)
         )
       }
-      return routines
     }
   }
 

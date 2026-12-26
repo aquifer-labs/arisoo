@@ -37,7 +37,8 @@ public enum QdrantHelpers {
   }
 
   /// Strips noisy markdown headings, leading `[2026-...] Summary:` stamps,
-  /// horizontal-rule wrappers (`---`), and falls back cleanly.
+  /// horizontal-rule wrappers (`---`), raw JSON-serialized objects (`{"key":{"user_id":...`),
+  /// and raw `ps`/`kworker` dump prefixes without mutating stored payloads.
   public static func cleanDisplayTitle(_ raw: String, maxLength: Int = 88) -> String {
     var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     while line.hasPrefix("#") {
@@ -51,6 +52,29 @@ public enum QdrantHelpers {
     }
     if line.hasPrefix("---") && line.hasSuffix("---") && line.count > 6 {
       line = String(line.dropFirst(3).dropLast(3)).trimmingCharacters(in: .whitespaces)
+    }
+    // Scrub raw JSON-serialized objects (e.g. `{"key":{"user_id":...` seen in tg_19).
+    if line.hasPrefix("{") {
+      if let data = line.data(using: .utf8),
+        let obj = try? JSONDecoder().decode(JSONValue.self, from: data).objectValue
+      {
+        let candidate = ["title", "summary", "text", "name", "heading", "message"]
+          .compactMap { obj[$0]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+          .first { !$0.isEmpty }
+        guard let candidate else { return "" }
+        line = candidate
+      } else if line.range(of: #"^\{\s*"[^"]+"\s*:"#, options: .regularExpression) != nil {
+        return ""
+      }
+    }
+    // Scrub raw `ps` / `kworker` dump prefixes.
+    let psPattern = #"^(?:USER\s+PID\s+%CPU\s+%MEM\b.*|\[kworker/[^\]]+\].*|\S+\s+\d+\s+\d+\.\d+\s+\d+\.\d+\s+\d+\s+\d+\s+\S+\s+[A-Z]\+?\s+.*)$"#
+    if line.range(of: psPattern, options: .regularExpression) != nil {
+      if let kworkerRange = line.range(of: #"^\[kworker/[^\]]+\]\s*[:\-]?\s*"#, options: .regularExpression) {
+        line = String(line[kworkerRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+      } else {
+        return ""
+      }
     }
     let nonRule = line.filter { $0 != "-" && $0 != "—" && $0 != "=" && $0 != "*" && !$0.isWhitespace }
     if nonRule.isEmpty { return "" }

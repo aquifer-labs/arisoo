@@ -13,6 +13,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   private struct PointRef: Sendable {
     let collection: String
     let pointID: JSONValue
+    let rawGenerationID: String
+    let rawProject: String?
     let entry: MemoryEntry
   }
 
@@ -188,7 +190,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     for r in results {
       totalEstimate += r.totalEstimate
       for point in r.points {
-        guard let (entry, rawID) = decodePoint(point, collection: r.collection) else { continue }
+        guard let (entry, rawID, rawGenID, rawProject) = decodePoint(point, collection: r.collection) else { continue }
         let entryState = (entry.state ?? (entry.archived ? "archived" : "active")).lowercased()
         switch wantState {
         case "active":
@@ -209,7 +211,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
           }
         }
         cache[CacheKey(collection: r.collection, id: entry.id)] = PointRef(
-          collection: r.collection, pointID: rawID, entry: entry
+          collection: r.collection, pointID: rawID, rawGenerationID: rawGenID, rawProject: rawProject, entry: entry
         )
         collected.append(entry)
       }
@@ -383,7 +385,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         "Direct Qdrant writes are disabled. Configure cli_command to route writes through Artesian."
       )
     }
-    let rawID = try runCLIStore(
+    let receipt = try runCLIStore(
       cli: cli,
       collection: collection,
       namespace: ns,
@@ -391,11 +393,11 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       content: content,
       tags: req.tags,
       recordKind: req.recordKind,
-      evidenceRef: req.evidenceRef,
-      tier: req.tier
+      evidenceRef: req.evidenceRef
     )
-    let resolvedRawID = rawID?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let resolvedRawID = receipt.id?.trimmingCharacters(in: .whitespacesAndNewlines)
     let idSource = (resolvedRawID?.isEmpty == false ? resolvedRawID! : UUID().uuidString.lowercased())
+    let cachedNodeID = receipt.nodeID.map(Self.normalizeNodeID) ?? resolvedRawID
     let entryID = Self.uuid(for: idSource)
     let entry = MemoryEntry(
       id: entryID,
@@ -411,10 +413,10 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       tier: req.tier ?? "long_term",
       createdAt: Date.now.ISO8601Format(),
       accessCount: 0,
-      nodeID: resolvedRawID
+      nodeID: cachedNodeID
     )
     cache[CacheKey(collection: collection, id: entry.id)] = PointRef(
-      collection: collection, pointID: .string(idSource), entry: entry
+      collection: collection, pointID: .string(idSource), rawGenerationID: idSource, rawProject: nil, entry: entry
     )
     invalidateTTLCaches()
     tierSampleCache.removeValue(forKey: collection)
@@ -470,27 +472,44 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         "Metadata-only direct Qdrant payload updates are disabled; supply full content to revise via Artesian."
       )
     }
-    let nodeID = ref.entry.nodeID ?? Self.idString(ref.pointID)
-    let expected = ref.entry.revision.uuidString.lowercased()
-    let returnedID = try runCLIRevise(
+    // When revising a freshly-stored cached entry (rawProject == nil), read the ground-truth
+    // `node_id` and expanded `project` (e.g. `.../personal/general`) from Qdrant once.
+    var liveNodeID: String?
+    var liveProject: String?
+    if ref.rawProject == nil {
+      let lookup = await fetchPointRevisionMeta(collection: ref.collection, pointID: ref.pointID)
+      liveNodeID = lookup.nodeID
+      liveProject = lookup.project
+    }
+    let nodeID = Self.normalizeNodeID(liveNodeID ?? ref.entry.nodeID ?? Self.idString(ref.pointID))
+    let storedProject = liveProject ?? ref.rawProject
+    let project: String
+    if let reqNS = req.namespace, !reqNS.isEmpty, reqNS != ref.entry.namespace {
+      project = reqNS
+    } else {
+      project = storedProject ?? req.namespace ?? ref.entry.namespace
+    }
+    let expected = ref.rawGenerationID
+    let returnedGenID = try runCLIRevise(
       cli: cli,
       collection: ref.collection,
       nodeID: nodeID,
       expected: expected,
       content: content,
-      namespace: req.namespace ?? ref.entry.namespace
+      namespace: project
     )
     var updated = ref.entry
     updated.content = content
+    updated.nodeID = nodeID
     if let title = req.title { updated.title = title }
     if let ns = req.namespace, !ns.isEmpty { updated.namespace = ns }
     if let tags = req.tags { updated.tags = tags }
     if let rk = req.recordKind { updated.recordKind = rk }
     if let ev = req.evidenceRef { updated.evidenceRef = ev.isEmpty ? nil : ev }
-    if let returnedID, !returnedID.isEmpty { updated.nodeID = returnedID }
-    updated.revision = Self.uuid(for: "rev:\(updated.nodeID ?? nodeID):\(content)")
+    let nextGenID = (returnedGenID?.isEmpty == false ? returnedGenID! : expected)
+    updated.revision = Self.uuid(for: "rev:\(nodeID):\(nextGenID):\(content)")
     cache[CacheKey(collection: ref.collection, id: updated.id)] = PointRef(
-      collection: ref.collection, pointID: ref.pointID, entry: updated
+      collection: ref.collection, pointID: ref.pointID, rawGenerationID: nextGenID, rawProject: storedProject, entry: updated
     )
     invalidateTTLCaches()
     tierSampleCache.removeValue(forKey: ref.collection)
@@ -1113,13 +1132,37 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       ),
       let decoded = try? JSONDecoder().decode(JSONValue.self, from: data),
       let first = decoded.objectValue?["result"]?.arrayValue?.first,
-      let (entry, rawID) = decodePoint(first, collection: col)
+      let (entry, rawID, rawGenID, rawProject) = decodePoint(first, collection: col)
       else { continue }
-      let ref = PointRef(collection: col, pointID: rawID, entry: entry)
+      let ref = PointRef(collection: col, pointID: rawID, rawGenerationID: rawGenID, rawProject: rawProject, entry: entry)
       cache[CacheKey(collection: col, id: entry.id)] = ref
       return ref
     }
     return nil
+  }
+
+  private func fetchPointRevisionMeta(
+    collection: String,
+    pointID: JSONValue
+  ) async -> (nodeID: String?, project: String?) {
+    let apiKey = resolveAPIKey()
+    let body: JSONValue = .object([
+      "ids": .array([pointID]),
+      "with_payload": .bool(true),
+      "with_vector": .bool(false),
+    ])
+    guard let data = try? await sendJSON(
+      method: "POST",
+      path: "collections/\(encodePath(collection))/points",
+      body: body,
+      apiKey: apiKey,
+      errorPrefix: "Qdrant point metadata lookup failed"
+    ),
+      let decoded = try? JSONDecoder().decode(JSONValue.self, from: data),
+      let payload = decoded.objectValue?["result"]?.arrayValue?.first?.objectValue?["payload"]?.objectValue
+    else { return (nil, nil) }
+    let rawNode = payload["node_id"]?.stringValue ?? payload["source_node_id"]?.stringValue
+    return (rawNode.map(Self.normalizeNodeID), payload["project"]?.stringValue)
   }
 
   /// Includes `entity_kind` in `{"memory", "okf_concept"}` (or legacy absent `entity_kind`),
@@ -1336,26 +1379,32 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     }
   }
 
-  private func decodePoint(_ point: JSONValue, collection: String) -> (MemoryEntry, JSONValue)? {
+  private func decodePoint(_ point: JSONValue, collection: String) -> (MemoryEntry, JSONValue, String, String?)? {
     guard case .object(let obj) = point,
       let rawID = obj["id"],
       case .object(let payload) = obj["payload"],
       Self.isMemoryPlanePoint(rawID: rawID, payload: payload)
     else { return nil }
     let content = payload["content"]?.stringValue ?? ""
+    let rawProject = payload["project"]?.stringValue
     let ns = payload["namespace_path"]?.stringValue
-      ?? payload["project"]?.stringValue
+      ?? rawProject
       ?? collection
     let rawState = payload["state"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let isArchived = rawState == "archived" || payload["archived"]?.boolValue == true
     let state = (rawState?.isEmpty == false ? rawState : nil) ?? (isArchived ? "archived" : "active")
     let metaObj = payload["metadata"]?.objectValue
-    let title = payload["title"]?.stringValue
+    let rawTitle = payload["title"]?.stringValue
       ?? metaObj?["heading"]?.stringValue
       ?? metaObj?["title"]?.stringValue
-      ?? Self.deriveTitle(from: content, fallback: collection)
-    let id = Self.uuid(for: Self.idString(rawID))
-    let digestSource = payload["point_digest"]?.stringValue ?? Self.idString(rawID) + ":" + content
+    let cleanedTitle = rawTitle.map { QdrantHelpers.cleanDisplayTitle($0) } ?? ""
+    let title = cleanedTitle.isEmpty ? Self.deriveTitle(from: content, fallback: collection) : cleanedTitle
+    let rawIDString = Self.idString(rawID)
+    let rawGenerationID = payload["generation_id"]?.stringValue
+      ?? payload["memory_id"]?.stringValue
+      ?? rawIDString
+    let id = Self.uuid(for: rawIDString)
+    let digestSource = payload["point_digest"]?.stringValue ?? rawIDString + ":" + content
     let revision = Self.uuid(for: "rev:" + digestSource)
     let evidence = payload["evidence_ref"]?.stringValue
       ?? metaObj?["evidence_ref"]?.stringValue
@@ -1455,7 +1504,52 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       sources: sources,
       hasContradiction: hasContradiction
     )
-    return (entry, rawID)
+    return (entry, rawID, rawGenerationID, rawProject)
+  }
+
+  /// Parsed receipt from `artesian memory store` stdout (`stored memory id=<id> node_id=<node_id>` or JSON).
+  public struct CLIStoreReceipt: Sendable, Equatable {
+    public let id: String?
+    public let nodeID: String?
+
+    public init(id: String?, nodeID: String?) {
+      self.id = id
+      self.nodeID = nodeID
+    }
+  }
+
+  /// Ensures Artesian qualified node IDs always carry the `node:` prefix (`artesian 0.8.3` requires it).
+  public static func normalizeNodeID(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return trimmed }
+    if trimmed.lowercased().hasPrefix("node:") {
+      return "node:" + trimmed.dropFirst(5)
+    }
+    return "node:" + trimmed
+  }
+
+  /// Builds exact `artesian 0.8.3 memory revise` CLI arguments with normalized `node:` prefix.
+  public static func buildCLIReviseArgs(
+    collection: String,
+    nodeID: String,
+    expected: String,
+    content: String,
+    namespace: String,
+    requestID: String = UUID().uuidString.lowercased(),
+    configPath: String? = ("~/.config/artesian/artesian.toml" as NSString).expandingTildeInPath
+  ) -> [String] {
+    var args = [
+      "memory", "revise",
+      "--collection", collection,
+      "--project", namespace,
+      "--expected", expected,
+      "--request-id", requestID,
+    ]
+    if let configPath, FileManager.default.fileExists(atPath: configPath) {
+      args += ["--config", configPath]
+    }
+    args += ["--", normalizeNodeID(nodeID), content]
+    return args
   }
 
   private func runCLIStore(
@@ -1466,9 +1560,9 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     content: String,
     tags: [String],
     recordKind: String?,
-    evidenceRef: String?,
-    tier: String?
-  ) throws -> String? {
+    evidenceRef: String?
+  ) throws -> CLIStoreReceipt {
+    // Matches `artesian 0.8.3` CLI verbatim (`--tier` is not accepted; `--` guards leading-dash content).
     var args = ["memory", "store", "--collection", collection, "--project", namespace, "--title", title]
     for tag in tags where !tag.isEmpty {
       args += ["--tag", tag]
@@ -1479,16 +1573,13 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     if let evidenceRef, !evidenceRef.isEmpty {
       args += ["--evidence-ref", evidenceRef]
     }
-    if let tier, !tier.isEmpty {
-      args += ["--tier", tier]
-    }
     let defaultCfg = ("~/.config/artesian/artesian.toml" as NSString).expandingTildeInPath
     if FileManager.default.fileExists(atPath: defaultCfg) {
       args += ["--config", defaultCfg]
     }
-    args.append(content)
+    args += ["--", content]
     let outData = try executeCLI(cli: cli, args: args, errorPrefix: "Memory CLI store failed.")
-    return Self.extractRawMemoryID(from: outData)
+    return Self.extractCLIStoreReceipt(from: outData)
   }
 
   private func runCLIRevise(
@@ -1499,20 +1590,26 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     content: String,
     namespace: String
   ) throws -> String? {
-    var args = [
-      "memory", "revise",
-      "--collection", collection,
-      "--project", namespace,
-      "--expected", expected,
-      "--request-id", UUID().uuidString.lowercased(),
-    ]
-    let defaultCfg = ("~/.config/artesian/artesian.toml" as NSString).expandingTildeInPath
-    if FileManager.default.fileExists(atPath: defaultCfg) {
-      args += ["--config", defaultCfg]
+    let args = Self.buildCLIReviseArgs(
+      collection: collection,
+      nodeID: nodeID,
+      expected: expected,
+      content: content,
+      namespace: namespace
+    )
+    do {
+      let outData = try executeCLI(cli: cli, args: args, errorPrefix: "Memory CLI revise failed.")
+      return Self.extractGenerationID(from: outData) ?? Self.extractRawMemoryID(from: outData)
+    } catch {
+      let msg = error.localizedDescription
+      let lower = msg.lowercased()
+      if lower.contains("conflict") || lower.contains("expected") || lower.contains("mismatch")
+        || lower.contains("stale") || lower.contains("generation_id")
+      {
+        throw ArisooError.invalidData("Memory revision conflict: reload entry and retry. (\(msg))")
+      }
+      throw error
     }
-    args += [nodeID, content]
-    let outData = try executeCLI(cli: cli, args: args, errorPrefix: "Memory CLI revise failed.")
-    return Self.extractRawMemoryID(from: outData)
   }
 
   private func executeCLI(cli: String, args: [String], errorPrefix: String) throws -> Data {
@@ -1534,6 +1631,49 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     return outData
   }
 
+  /// Extracts both `id` and `node_id` from `artesian memory store` stdout (`stored memory id=... node_id=node:...`) or JSON.
+  public static func extractCLIStoreReceipt(from data: Data) -> CLIStoreReceipt {
+    if let json = try? JSONDecoder().decode(JSONValue.self, from: data),
+      let obj = json.objectValue
+    {
+      let id = ["memory_id", "id"].compactMap {
+        obj[$0]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+      }.first { !$0.isEmpty }
+      let rawNodeID = obj["node_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let nodeID = (rawNodeID?.isEmpty == false) ? normalizeNodeID(rawNodeID!) : nil
+      return CLIStoreReceipt(id: id, nodeID: nodeID)
+    }
+    let text = String(decoding: data, as: UTF8.self)
+    var foundID: String?
+    var foundNodeID: String?
+    if let idRange = text.range(of: #"\bid=([A-Fa-f0-9]{64}|[A-Fa-f0-9\-]{36})"#, options: .regularExpression) {
+      foundID = String(text[idRange]).replacingOccurrences(of: "id=", with: "").lowercased()
+    }
+    if let nodeRange = text.range(of: #"\bnode_id=([^\s,"']+)"#, options: .regularExpression) {
+      let rawNode = String(text[nodeRange]).replacingOccurrences(of: "node_id=", with: "")
+      foundNodeID = normalizeNodeID(rawNode)
+    }
+    if foundID == nil {
+      foundID = extractRawMemoryID(from: data)
+    }
+    return CLIStoreReceipt(id: foundID, nodeID: foundNodeID)
+  }
+
+  /// Extracts `generation_id` from an `artesian memory revise` JSON receipt or key=value text.
+  static func extractGenerationID(from data: Data) -> String? {
+    if let json = try? JSONDecoder().decode(JSONValue.self, from: data),
+      let gen = json.objectValue?["generation_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !gen.isEmpty
+    {
+      return gen
+    }
+    let text = String(decoding: data, as: UTF8.self)
+    if let range = text.range(of: #"generation_id=([A-Za-z0-9\-]+)"#, options: .regularExpression) {
+      return String(text[range]).replacingOccurrences(of: "generation_id=", with: "")
+    }
+    return nil
+  }
+
   /// Preserves raw 64-hex `MemoryId` or UUID strings without coercing via `UUID(uuidString:)`.
   static func extractRawMemoryID(from data: Data) -> String? {
     if let json = try? JSONDecoder().decode(JSONValue.self, from: data),
@@ -1548,6 +1688,9 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       }
     }
     let text = String(decoding: data, as: UTF8.self)
+    if let range = text.range(of: #"\bid=([A-Fa-f0-9]{64}|[A-Fa-f0-9\-]{36})"#, options: .regularExpression) {
+      return String(text[range]).replacingOccurrences(of: "id=", with: "").lowercased()
+    }
     for token in text.split(whereSeparator: { $0.isWhitespace || $0 == "\"" || $0 == "'" || $0 == "," }) {
       let s = String(token)
       if s.count == 64 && s.allSatisfy(\.isHexDigit) {

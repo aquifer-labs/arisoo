@@ -111,19 +111,73 @@ enum EmbeddedUIScript {
       const toast = (msg, isErr = false) => {
         const t = byId('toast');
         if (!t) return;
-        t.textContent = msg;
+        const hide = () => { clearTimeout(toast._t); t.hidden = true; };
+        const txt = el('span', String(msg ?? ''), 'toast-msg');
+        const close = el('button', '×', 'toast-x');
+        close.type = 'button';
+        close.setAttribute('aria-label', 'Dismiss notification');
+        close.addEventListener('click', e => { e.stopPropagation(); hide(); });
+        t.onclick = hide;
+        t.replaceChildren(txt, close);
         t.className = 'toast glass-strong' + (isErr ? ' err' : '');
         t.hidden = false;
         clearTimeout(toast._t);
-        toast._t = setTimeout(() => { t.hidden = true; }, 2800);
+        toast._t = setTimeout(hide, isErr ? 7000 : 3200);
+      };
+      const evidenceQuery = rawRef => {
+        const esc = String(rawRef || '').replace(/^doc:/, '').trim().replaceAll("'", "''");
+        return `SELECT doc_id, doc_title, corpus, source_uri, sha256, ingest_status, _loaded_at FROM raw.docs__evidence WHERE doc_id = '${esc}' OR sha256 = '${esc}' LIMIT 25;`;
+      };
+      const pickJsonReadable = obj => {
+        if (!obj || typeof obj !== 'object') return '';
+        const keys = ['title', 'name', 'summary', 'label', 'text', 'value', 'content', 'message', 'fact', 'note', 'description'];
+        for (const k of keys) {
+          const v = obj[k];
+          if (typeof v === 'string' && v.trim() && !/^[a-f0-9-]{24,}$/i.test(v.trim())) return v.trim();
+          if (v && typeof v === 'object') { const nested = pickJsonReadable(v); if (nested) return nested; }
+        }
+        const skip = new Set(['key', 'user_id', 'id', 'node_id', 'scope', 'thread', 'namespace', 'collection']);
+        for (const [k, v] of Object.entries(obj)) {
+          if (skip.has(k)) continue;
+          if (typeof v === 'string' && v.trim().length > 3 && !/^[a-f0-9-]{24,}$/i.test(v.trim())) return v.trim();
+          if (v && typeof v === 'object') { const nested = pickJsonReadable(v); if (nested) return nested; }
+        }
+        return '';
       };
       const cleanDisplayTitle = (raw, fallback = 'Untitled') => {
         let s = String(raw || '').trim();
         while (s.startsWith('#')) s = s.slice(1).trim();
         s = s.replace(/^\[\d{4}-\d{2}-\d{2}[^\]]*\]\s*(?:Summary:\s*)?/i, '').trim();
+        s = s.replace(/^(?:ps\s+(?:aux|-ef)\b|kworker\/\S+|root\s+\d+\s+[\d.]+\s+[\d.]+\s+)/i, '').trim();
         if (s.startsWith('---') && s.endsWith('---') && s.length > 6) s = s.slice(3, -3).trim();
-        if (!s.replace(/[-—=*\s]/g, '')) return fallback;
+        if (/^[\[{]/.test(s) && /"\w+"\s*:/.test(s)) {
+          try {
+            const parsed = JSON.parse(s);
+            const extracted = pickJsonReadable(parsed);
+            s = extracted || '';
+          } catch (_) {
+            const m = s.match(/"(?:title|name|summary|label|text|value|content)"\s*:\s*"([^"\\]{2,})"/i);
+            s = m ? m[1].trim() : '';
+          }
+        }
+        if (/^\{"?key"?\s*:/.test(s) || /^[a-f0-9]{20,}$/i.test(s)) s = '';
+        if (!s.replace(/[-—=*\s{}[\]":,]/g, '')) return fallback;
         return s.length > 96 ? s.slice(0, 95) + '…' : s;
+      };
+      const cleanDisplayText = (raw, maxLen = 200) => {
+        let s = String(raw || '').trim();
+        if (!s) return '';
+        if (/^[\[{]/.test(s) && /"\w+"\s*:/.test(s)) {
+          try {
+            s = pickJsonReadable(JSON.parse(s)) || '';
+          } catch (_) {
+            const m = s.match(/"(?:title|name|summary|label|text|value|content|fact|message)"\s*:\s*"([^"\\]{2,})"/i);
+            s = m ? m[1].trim() : '';
+          }
+        }
+        if (/^\{"?key"?\s*:/.test(s) || /^\{[^}]*"user_id"\s*:/.test(s)) s = '';
+        s = s.replace(/\{"key":\{[^}]*\}[^}]*\}/g, '').trim();
+        return s.length > maxLen ? s.slice(0, maxLen - 1) + '…' : s;
       };
       const runElapsedLabel = r => {
         if (!r) return 'no runs';
@@ -135,9 +189,16 @@ enum EmbeddedUIScript {
         }
         return relTime(ts);
       };
-      const emptyBox = (target, title, text) => {
+      const emptyBox = (target, title, text, retryFn) => {
+        if (!target) return;
         const box = el('div', null, 'empty-state');
         box.append(el('h3', title), el('p', text));
+        if (typeof retryFn === 'function') {
+          const btn = el('button', 'Retry', 'btn capsule prominent sm');
+          btn.type = 'button';
+          btn.addEventListener('click', retryFn);
+          box.append(btn);
+        }
         target.replaceChildren(box);
       };
 
@@ -198,7 +259,25 @@ enum EmbeddedUIScript {
         };
         const close = () => {
           open = false; menu.hidden = true; btn.setAttribute('aria-expanded', 'false');
+          menu.classList.remove('align-right'); menu.style.transform = '';
           if (activeListbox && activeListbox.wrap === wrap) activeListbox = null;
+        };
+        const placeMenu = () => {
+          menu.classList.remove('align-right');
+          menu.style.transform = '';
+          const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+          const r = menu.getBoundingClientRect();
+          if (r.right > vw - 12) {
+            menu.classList.add('align-right');
+            const r2 = menu.getBoundingClientRect();
+            if (r2.left < 12) {
+              menu.classList.remove('align-right');
+              const shift = Math.max(12 - r.left, (vw - 12) - r.right);
+              menu.style.transform = `translateX(${Math.round(shift)}px)`;
+            }
+          } else if (r.left < 12) {
+            menu.style.transform = `translateX(${Math.round(12 - r.left)}px)`;
+          }
         };
         const entry = { wrap, close };
         const draw = () => menu.replaceChildren(...safe.map((o, i) => {
@@ -215,7 +294,7 @@ enum EmbeddedUIScript {
           if (activeListbox) activeListbox.close();
           open = true; menu.hidden = false; btn.setAttribute('aria-expanded', 'true');
           activeListbox = entry;
-          fIdx = Math.max(0, safe.findIndex(o => o.value === cur)); draw();
+          fIdx = Math.max(0, safe.findIndex(o => o.value === cur)); draw(); placeMenu();
         });
         btn.addEventListener('keydown', e => {
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -226,7 +305,7 @@ enum EmbeddedUIScript {
               activeListbox = entry;
             }
             fIdx = (fIdx + (e.key === 'ArrowDown' ? 1 : -1) + safe.length) % safe.length;
-            draw();
+            draw(); placeMenu();
           } else if (e.key === 'Enter' && open) {
             e.preventDefault(); cur = safe[fIdx].value; close(); sync(); onChange(cur);
           } else if (e.key === 'Escape' && open) { e.preventDefault(); close(); }
@@ -442,6 +521,7 @@ enum EmbeddedUIScript {
         memGraphFocus: null,
         memGraphSource: 'memory',
         memGraphMode: 'type',
+        memGraphLoading: false,
         memRAGMode: 'hybrid',
         memCommOpen: false,
         memCommunities: null,
@@ -469,6 +549,16 @@ enum EmbeddedUIScript {
         obAgentFilter: '',
         obAgents: [],
         obRoutines: [],
+        obOverview: null,
+        obRuns: [],
+        obRunsFilter: { routineID: '', agentID: '' },
+        obExpandedRunId: null,
+        obMcp: null,
+        obUsage: null,
+        obUsageDays: 30,
+        obAgentInstructions: null,
+        obPending: null,
+        obDelivery: null,
         obSelectedId: null,
         obLoading: false,
         obError: null,
@@ -480,6 +570,7 @@ enum EmbeddedUIScript {
         memFacetsCache: new Map(),
         memSseLastRefresh: 0,
         memSseTimer: null,
+        memSseConnectTimer: null,
         memGraphAutoClustered: false,
         memEdgeTypes: { relation: true, supersedes: true, evidence: true, shared_tag: false, clusters: false },
         memTelemetry: null,
@@ -3711,6 +3802,7 @@ enum EmbeddedUIScript {
         txt.textContent = label;
       }
       function stopMemStream() {
+        if (state.memSseConnectTimer) { clearTimeout(state.memSseConnectTimer); state.memSseConnectTimer = null; }
         if (state.memSse) {
           try { state.memSse.close(); } catch (_) {}
           state.memSse = null;
@@ -3724,20 +3816,28 @@ enum EmbeddedUIScript {
           setMemLiveBadge('idle', 'Locked');
           return;
         }
-        if (typeof EventSource === 'undefined') { setMemLiveBadge('idle', 'Polling off'); return; }
+        if (typeof EventSource === 'undefined') { setMemLiveBadge('idle', 'Polling'); return; }
         if (state.memSse && state.memSse.readyState !== 2) return;
         stopMemStream();
         setMemLiveBadge('connecting', 'Connecting');
+        state.memSseConnectTimer = setTimeout(() => {
+          state.memSseConnectTimer = null;
+          if (state.space === 'memory' && state.memSseStatus !== 'live') {
+            state.memSseStatus = 'polling';
+            setMemLiveBadge('idle', 'Polling');
+          }
+        }, 8000);
         try {
           const es = new EventSource('/api/memory/stream');
           state.memSse = es;
-          es.addEventListener('open', () => {
+          const markLive = () => {
+            if (state.memSseConnectTimer) { clearTimeout(state.memSseConnectTimer); state.memSseConnectTimer = null; }
             state.memSseStatus = 'live';
             setMemLiveBadge('live', 'Live');
-          });
+          };
+          es.addEventListener('open', markLive);
           es.addEventListener('memory_update', ev => {
-            state.memSseStatus = 'live';
-            setMemLiveBadge('live', 'Live');
+            markLive();
             let data = null;
             try { data = JSON.parse(ev.data || '{}'); } catch (_) {}
             const fp = data?.fingerprint || '';
@@ -3770,9 +3870,10 @@ enum EmbeddedUIScript {
             runSoft();
           });
           es.addEventListener('error', () => {
+            if (state.memSseConnectTimer) { clearTimeout(state.memSseConnectTimer); state.memSseConnectTimer = null; }
             if (state.space !== 'memory') { stopMemStream(); return; }
-            state.memSseStatus = 'reconnecting';
-            setMemLiveBadge('reconnecting', 'Reconnecting');
+            state.memSseStatus = 'polling';
+            setMemLiveBadge('warn', 'Polling');
           });
         } catch (_) {
           setMemLiveBadge('reconnecting', 'Offline');
@@ -4447,9 +4548,11 @@ enum EmbeddedUIScript {
           ctx.font = `500 13px ${GRAPH_FONT_STACK}`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          const msg = state.memGraphSource === 'wiki'
-            ? (state.wikiUnlocked ? 'No wiki pages built yet. Switch to Wiki and click Rebuild Wiki.' : 'Wiki is locked. Unlock to inspect the knowledge graph.')
-            : 'No memory nodes match the current filters.';
+          const msg = state.memGraphLoading
+            ? (state.memGraphSource === 'wiki' ? 'Loading wiki graph…' : 'Loading memory graph…')
+            : (state.memGraphSource === 'wiki'
+              ? (state.wikiUnlocked ? 'No wiki pages built yet. Switch to Wiki and click Rebuild Wiki.' : 'Wiki is locked. Unlock to inspect the knowledge graph.')
+              : 'No memory nodes match the current filters.');
           ctx.fillText(msg, width / 2, height / 2);
           return;
         }
@@ -4805,8 +4908,12 @@ enum EmbeddedUIScript {
           const tw = measureGraphLabel(ctx, txt, font);
           const bh = (bold ? 15 : 14) + padY * 2;
           const bw = tw + padX * 2;
-          const bx = c.sx - bw / 2;
-          const by = c.sy + c.sr + 4;
+          const pad = 8;
+          let bx = c.sx - bw / 2;
+          if (bx < pad) bx = pad;
+          if (bx + bw > width - pad) bx = Math.max(pad, width - pad - bw);
+          let by = c.sy + c.sr + 4;
+          if (by + bh > height - pad) by = Math.max(pad, c.sy - c.sr - 4 - bh);
           const box = { x: bx - 3, y: by - 2, w: bw + 6, h: bh + 4 };
           // Selected node label is GUARANTEED visible (never culled)
           if (collideAndInsert(box, c.isSel)) {
@@ -4989,8 +5096,7 @@ enum EmbeddedUIScript {
                   syncMemGraphControls();
                   if (isCompact()) openSheet('Memory Reader', byId('mem-inspector'), { borrow: true, restoreFocus: canvas, kind: 'mem-reader' });
                 } else if (n.kind === 'evidence' || n.kind === 'evidence_chunk') {
-                  const docId = String(n.label).replace(/^doc:/, '').replaceAll("'", "''");
-                  openInWorkbench(`SELECT document_id, digest, kind FROM raw.docs__evidence WHERE document_id = '${docId}';`, 'evidence.sql');
+                  openInWorkbench(evidenceQuery(n.label), 'evidence.sql');
                 }
               }
             } else if (n && wasMoved) {
@@ -5160,12 +5266,16 @@ enum EmbeddedUIScript {
         return [];
       }
 
-      function renderMemoryTelemetry() {
+      function renderMemoryTelemetry(err) {
         const host = byId('mem-telemetry-wrap');
         if (!host) return;
+        if (err) {
+          emptyBox(host, 'Telemetry failed to load', err.message || 'Could not reach /api/memory/telemetry.', () => renderMemory());
+          return;
+        }
         const t = state.memTelemetry;
         if (!t) {
-          emptyBox(host, 'Telemetry unavailable', 'Memory telemetry endpoint (/api/memory/telemetry) has not responded yet.');
+          emptyBox(host, 'Telemetry unavailable', 'Memory telemetry endpoint (/api/memory/telemetry) has not responded yet.', () => renderMemory());
           return;
         }
         const stateFacets = normalizeFacetArray(t.facets?.state || t.states);
@@ -5440,20 +5550,40 @@ enum EmbeddedUIScript {
       }
 
       // ARI-08 View 3: Dreaming & Consolidation Queue (read-only diffs + CLI copy actions)
-      function renderMemoryDreams() {
+      function renderMemoryDreams(err) {
         const host = byId('mem-dreams-wrap');
         if (!host) return;
-        const t = state.memTelemetry;
-        if (!t) {
-          emptyBox(host, 'Dream queue unavailable', 'Waiting for /api/memory/telemetry.');
+        if (err) {
+          emptyBox(host, 'Dream queue failed to load', err.message || 'Could not reach /api/memory/telemetry.', () => renderMemory());
           return;
         }
+        const t = state.memTelemetry;
+        if (!t) {
+          emptyBox(host, 'Loading dreams…', 'Fetching upkeep snapshots, qualify queue, and dream proposals.');
+          return;
+        }
+        const mkCliBtn = (label, cmd) => {
+          const b = el('button', label, 'btn capsule sm'); b.type = 'button';
+          b.title = 'Copies Artesian CLI command to clipboard.';
+          b.addEventListener('click', () => copyText(cmd, `Copied: ${label}`));
+          return b;
+        };
         const parts = [];
         const upCard = el('div', null, 'obs-card');
-        upCard.append(el('h3', 'Upkeep State Snapshots (upkeep-state*.json)'));
+        const upHead = el('div', null, 'pd-strip-head');
+        upHead.append(el('h3', 'Upkeep State Snapshots (upkeep-state*.json)'), mkCliBtn('Copy Status CLI', 'artesian memory stats'));
+        upCard.append(upHead);
         const ups = t.upkeep_states || [];
         if (!ups.length) {
-          upCard.append(el('div', 'No upkeep-state*.json files found.', 'muted'));
+          const emptyRow = el('div', null, 'obs-stage');
+          emptyRow.append(
+            el('div', 'No upkeep snapshots found yet.', 'muted'),
+            el('div', 'Run Artesian upkeep to scan candidates and generate consolidation stats.', 'dim')
+          );
+          const acts = el('div', null, 'insp-foot');
+          acts.append(mkCliBtn('Copy Upkeep CLI', 'artesian memory consolidate --dry-run'));
+          emptyRow.append(acts);
+          upCard.append(emptyRow);
         } else {
           const sc = el('div', null, 'table-scroll hug');
           const tbl = el('table', null, 'dt');
@@ -5486,7 +5616,12 @@ enum EmbeddedUIScript {
         qCard.append(qHead);
         const qRecent = q.recent || [];
         if (!qRecent.length) {
-          qCard.append(el('div', 'No qualify.jsonl entries found.', 'muted'));
+          const emptyQ = el('div', null, 'obs-stage');
+          emptyQ.append(el('div', 'No qualify.jsonl entries queued.', 'muted'));
+          const acts = el('div', null, 'insp-foot');
+          acts.append(mkCliBtn('Copy Qualify CLI', 'artesian memory find --limit 10'));
+          emptyQ.append(acts);
+          qCard.append(emptyQ);
         } else {
           qRecent.slice(0, 20).forEach(item => {
             const box = el('div', null, 'obs-stage');
@@ -6027,8 +6162,8 @@ enum EmbeddedUIScript {
             entries.push({
               kind: isDream ? 'dream' : (m.archived ? 'archived' : 'memory'),
               ts: tsVal,
-              title: m.title || m.id.slice(0, 10),
-              desc: String(m.content || '').slice(0, 200),
+              title: cleanDisplayTitle(m.title, m.collection || m.id.slice(0, 10)),
+              desc: cleanDisplayText(m.content, 200),
               col: m.collection || '',
               ns: m.display_namespace || cleanDisplayNs(m.namespace, m.collection),
               item: m,
@@ -6064,7 +6199,7 @@ enum EmbeddedUIScript {
               m.revision_of ? `revision_of → ${m.revision_of}` : '',
               m.derived_from ? `derived_from → ${m.derived_from}` : '',
             ].filter(Boolean).join(' · ');
-            cn.append(el('strong', m.title), el('span', links, 'mono muted'));
+            cn.append(el('strong', cleanDisplayTitle(m.title, m.id.slice(0, 10))), el('span', links, 'mono muted'));
             chCard.append(cn);
           });
           parts.push(chCard);
@@ -6271,8 +6406,7 @@ enum EmbeddedUIScript {
         if (m.evidence_ref) {
           const ev = el('button', 'Evidence: ' + m.evidence_ref, 'mem-link'); ev.type = 'button';
           ev.addEventListener('click', () => {
-            const id = String(m.evidence_ref).replace(/^doc:/, '').replaceAll("'", "''");
-            openInWorkbench(`SELECT document_id, digest, kind FROM raw.docs__evidence WHERE document_id = '${id}';`, 'evidence.sql');
+            openInWorkbench(evidenceQuery(m.evidence_ref), 'evidence.sql');
           });
           parts.push(ev);
         }
@@ -6287,8 +6421,7 @@ enum EmbeddedUIScript {
             chip.addEventListener('click', () => {
               if (n.kind === 'memory') { state.memSelectedId = n.id; loadMemoryDetail(n.id, m.collection); }
               else if (n.kind === 'evidence') {
-                const id = String(n.id).replace(/^doc:/, '').replaceAll("'", "''");
-                openInWorkbench(`SELECT document_id, digest, kind FROM raw.docs__evidence WHERE document_id = '${id}';`, 'evidence.sql');
+                openInWorkbench(evidenceQuery(n.id), 'evidence.sql');
               }
             });
             nlist.append(chip);
@@ -6913,8 +7046,11 @@ enum EmbeddedUIScript {
         }
 
         if (state.memView === 'graph' && state.memGraphSource === 'wiki') {
+          state.memGraphLoading = !soft;
+          if (!soft) { memSim.nodes = []; memSim.edges = []; drawMemCanvas(); }
           await Promise.allSettled([loadWikiTree(), loadWikiGraph(), loadGraphifySummary()]);
           if (seq !== state.memoryRenderSeq) return;
+          state.memGraphLoading = false;
           byId('mem-count').textContent = `${fmtNum(state.wikiGraph?.nodes?.length || 0)} wiki nodes`;
           renderMemoryGraph({ preservePositions: soft });
           const selNode = state.wikiGraph?.nodes?.find(n => n.id === state.memSelectedId) || state.wikiGraph?.nodes?.[0];
@@ -6923,9 +7059,35 @@ enum EmbeddedUIScript {
         }
 
         const list = byId('mem-list');
+        const memCountEl = byId('mem-count');
+        if (memCountEl && /wiki nodes/i.test(memCountEl.textContent || '')) memCountEl.textContent = '';
+        const activeMemHost = () => {
+          if (state.memView === 'telemetry') return telWrap;
+          if (state.memView === 'dreams') return dreamsWrap;
+          if (state.memView === 'timeline') return tlWrap;
+          if (state.memView === 'okf') return okfWrap;
+          return list;
+        };
+        const showMemError = (title, msg) => {
+          state.memGraphLoading = false;
+          if (state.memView === 'graph') {
+            const note = byId('mem-graph-note');
+            if (note) note.textContent = `${title}: ${msg}`;
+            memSim.nodes = []; memSim.edges = [];
+            drawMemCanvas();
+            return;
+          }
+          emptyBox(activeMemHost(), title, msg, () => renderMemory());
+        };
         if (!soft && state.memView === 'list') emptyBox(list, 'Loading memory…', 'Fetching context entries.');
         if (!soft && state.memView === 'telemetry' && telWrap && !state.memTelemetry) emptyBox(telWrap, 'Loading telemetry…', 'Querying lifecycle and token savings.');
+        if (!soft && state.memView === 'dreams' && dreamsWrap && !state.memTelemetry) emptyBox(dreamsWrap, 'Loading dreams…', 'Fetching upkeep snapshots, qualify queue, and dream proposals.');
         if (!soft && state.memView === 'timeline' && tlWrap && !state.memItems.length) emptyBox(tlWrap, 'Loading timeline…', 'Fetching recent memories and events.');
+        if (!soft && state.memView === 'graph') {
+          state.memGraphLoading = true;
+          memSim.nodes = []; memSim.edges = [];
+          drawMemCanvas();
+        }
 
         const fQs = new URLSearchParams();
         if (state.memCol) fQs.set('collection', state.memCol);
@@ -6982,8 +7144,8 @@ enum EmbeddedUIScript {
           }
           if (pRes.status === 'rejected') {
             const e = pRes.reason;
-            if (e?.status === 404 || e?.status === 400) emptyBox(list, 'Memory store not configured', 'Attach a MemoryStoreProvider in your daemon config to browse context entries.');
-            else emptyBox(list, 'Memory unavailable', e?.message || 'Error');
+            if (e?.status === 404 || e?.status === 400) showMemError('Memory store not configured', 'Attach a MemoryStoreProvider in your daemon config to browse context entries.');
+            else showMemError('Memory unavailable', e?.message || 'Error');
             return;
           }
           const raw = pRes.value;
@@ -6994,6 +7156,7 @@ enum EmbeddedUIScript {
           state.memUnlocked = Array.isArray(raw) ? true : (raw.unlocked !== false);
           state.memLockedCols = Array.isArray(raw) ? [] : (raw.lockedCollections || []);
           if (fRes.status === 'fulfilled') state.memFacets = fRes.value;
+          const tErr = tRes && tRes.status === 'rejected' ? tRes.reason : null;
           if (tRes && tRes.status === 'fulfilled') state.memTelemetry = tRes.value;
           renderMemoryFacets();
           ensureMemStream();
@@ -7011,14 +7174,14 @@ enum EmbeddedUIScript {
             lockBar.hidden = true;
           }
 
-          byId('mem-count').textContent = `${fmtNum(state.memTotal)} entr${state.memTotal === 1 ? 'y' : 'ies'}`;
+          if (memCountEl) memCountEl.textContent = `${fmtNum(state.memTotal)} entr${state.memTotal === 1 ? 'y' : 'ies'}`;
 
           if (state.memView === 'telemetry') {
-            renderMemoryTelemetry();
+            renderMemoryTelemetry(tErr);
             return;
           }
           if (state.memView === 'dreams') {
-            renderMemoryDreams();
+            renderMemoryDreams(tErr);
             return;
           }
           if (state.memView === 'okf') {
@@ -7030,6 +7193,7 @@ enum EmbeddedUIScript {
             return;
           }
           if (state.memView === 'graph') {
+            state.memGraphLoading = false;
             if (gRes && gRes.status === 'fulfilled') {
               state.memGraph = gRes.value;
             } else if (gRes && gRes.status === 'rejected') {
@@ -7099,7 +7263,7 @@ enum EmbeddedUIScript {
           }
           loadMemoryDetail(state.memSelectedId, items.find(x => x.id === state.memSelectedId)?.collection);
         } catch (err) {
-          if (seq === state.memoryRenderSeq) emptyBox(list, 'Memory unavailable', err.message);
+          if (seq === state.memoryRenderSeq) showMemError('Memory unavailable', err?.message || 'Error');
         }
       }
 
@@ -7131,8 +7295,13 @@ enum EmbeddedUIScript {
         state.obsSidebarSrc = b.dataset.gsrc === 'wiki' ? 'wiki' : 'memory';
         state.memGraphFocus = null;
         state.memSelectedId = null;
+        state.memGraphLoading = true;
         memSim.lastShownLabels.clear();
         memSim.labelWidthCache.clear();
+        memSim.nodes = [];
+        memSim.edges = [];
+        syncMemGraphControls();
+        drawMemCanvas();
         renderMemory();
       }));
       async function renderCommunitiesOverlay() {
@@ -8270,10 +8439,60 @@ enum EmbeddedUIScript {
         return String(raw);
       }
 
+      const obRunTone = s => {
+        const k = String(s || '').toLowerCase();
+        if (['succeeded', 'ok', 'completed', 'active', 'enabled'].includes(k)) return 'ok';
+        if (['failed', 'error', 'interrupted', 'needs-attention'].includes(k)) return 'err';
+        if (['running', 'queued'].includes(k)) return 'run';
+        if (['cancelled', 'warning', 'stale', 'paused'].includes(k)) return 'warn';
+        return '';
+      };
+      const obSparkline = (statuses = []) => {
+        const list = (Array.isArray(statuses) ? statuses : []).slice(-14);
+        const pad = Math.max(0, 14 - list.length);
+        const wrap = el('span', null, 'ob-spark');
+        wrap.title = list.length ? `Last ${list.length} run(s): ${list.join(', ')}` : 'No run history';
+        for (let i = 0; i < pad; i++) wrap.append(el('span', null, 'ob-spark-bar'));
+        list.forEach(st => {
+          const b = el('span', null, 'ob-spark-bar ' + obRunTone(st));
+          b.title = String(st);
+          wrap.append(b);
+        });
+        return wrap;
+      };
+      const obFmtUsd = v => {
+        const n = Number(v || 0);
+        if (!Number.isFinite(n) || n === 0) return '$0.00';
+        return n < 0.01 ? ('$' + n.toFixed(4)) : ('$' + n.toFixed(2));
+      };
+      const obGetInst = id => state.obInstances.find(i => i.id === id) || null;
+      const obInstanceWritable = (inst, agentId) => {
+        if (!inst || inst.mode !== 'http_api' || inst.allowMutations !== true) return false;
+        const allow = Array.isArray(inst.allowedAgentIDs) ? inst.allowedAgentIDs : [];
+        if (agentId && allow.length && !allow.includes(agentId)) return false;
+        return true;
+      };
+      const obSelectedInsts = () => (state.obSelectedInstance === 'all' ? state.obInstances : state.obInstances.filter(i => i.id === state.obSelectedInstance));
+      const obStopDeliveryPoll = () => {
+        if (state.obDeliveryPollId) { clearInterval(state.obDeliveryPollId); state.obDeliveryPollId = null; }
+      };
+
+      async function loadOpenBotUsageOnly() {
+        const days = Number(state.obUsageDays || 30);
+        const insts = obSelectedInsts().filter(i => i.available);
+        if (!(state.obUsages instanceof Map)) state.obUsages = new Map();
+        await Promise.allSettled(insts.map(async inst => {
+          const res = await api(`connectors/${encodeURIComponent(inst.id)}/usage?days=${days}`);
+          state.obUsages.set(inst.id, res);
+        }));
+        renderOpenBotWorkspace();
+      }
+
       async function loadOpenBotWorkspace() {
         const seq = ++state.obRenderSeq;
         state.obLoading = true;
         state.obError = null;
+        obStopDeliveryPoll();
         renderOpenBotWorkspace();
         try {
           const cRes = await api('connectors');
@@ -8287,22 +8506,38 @@ enum EmbeddedUIScript {
           }
           const agentsOut = [];
           const routinesOut = [];
+          const runsOut = [];
+          const overviews = new Map();
+          const mcps = new Map();
+          const usages = new Map();
+          const days = Number(state.obUsageDays || 30);
+
           await Promise.allSettled(obList.map(async inst => {
             if (!inst.available) return;
-            const [aR, rR] = await Promise.allSettled([
-              api('connectors/' + encodeURIComponent(inst.id) + '/agents'),
-              api('connectors/' + encodeURIComponent(inst.id) + '/routines'),
+            const base = 'connectors/' + encodeURIComponent(inst.id);
+            const [oR, aR, rR, runR, mR, uR] = await Promise.allSettled([
+              api(base + '/overview'),
+              api(base + '/agents'),
+              api(base + '/routines'),
+              api(base + '/runs?limit=100'),
+              api(base + '/mcp'),
+              api(base + '/usage?days=' + days),
             ]);
-            if (aR.status === 'fulfilled') {
-              (aR.value?.agents || []).forEach(a => agentsOut.push({ ...a, _instanceId: inst.id, _instanceName: inst.displayName || inst.id, _mode: inst.mode }));
-            }
-            if (rR.status === 'fulfilled') {
-              (rR.value?.routines || []).forEach(r => routinesOut.push({ ...r, _instanceId: inst.id, _instanceName: inst.displayName || inst.id, _mode: inst.mode }));
-            }
+            const instName = inst.displayName || inst.id;
+            if (oR.status === 'fulfilled') overviews.set(inst.id, oR.value);
+            if (aR.status === 'fulfilled') (aR.value?.agents || []).forEach(a => agentsOut.push({ ...a, _instanceId: inst.id, _instanceName: instName, _mode: inst.mode }));
+            if (rR.status === 'fulfilled') (rR.value?.routines || []).forEach(r => routinesOut.push({ ...r, _instanceId: inst.id, _instanceName: instName, _mode: inst.mode }));
+            if (runR.status === 'fulfilled') (runR.value?.runs || []).forEach(rn => runsOut.push({ ...rn, _instanceId: inst.id, _instanceName: instName }));
+            if (mR.status === 'fulfilled') mcps.set(inst.id, mR.value);
+            if (uR.status === 'fulfilled') usages.set(inst.id, uR.value);
           }));
           if (seq !== state.obRenderSeq) return;
           state.obAgents = agentsOut;
           state.obRoutines = routinesOut;
+          state.obRuns = runsOut.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+          state.obOverviews = overviews;
+          state.obMcps = mcps;
+          state.obUsages = usages;
           state.obLoading = false;
           renderOpenBotWorkspace();
         } catch (err) {
@@ -8325,9 +8560,13 @@ enum EmbeddedUIScript {
           if (state.obAgentFilter && r.agentID !== state.obAgentFilter) return false;
           if (state.obStatusFilter === 'active' || state.obActiveOnly) { if (!r.active) return false; }
           else if (state.obStatusFilter === 'paused') { if (r.active) return false; }
+          else if (state.obStatusFilter === 'failed') {
+            const st = String(r.lastRunStatus || '').toLowerCase();
+            if (!['failed', 'error', 'interrupted', 'needs-attention'].includes(st) && !r.lastRunError) return false;
+          }
           if (!q) return true;
           const ag = obAgentName(r.agentID, r._instanceId);
-          return [r.name, r.id, r.instruction, ag, r.agentID, r._instanceName, obFormatSchedule(r), r.timezone]
+          return [r.name, r.id, r.instruction, ag, r.agentID, r._instanceName, obFormatSchedule(r), r.timezone, r.lastRunStatus]
             .some(v => String(v || '').toLowerCase().includes(q));
         });
       }
@@ -8337,13 +8576,27 @@ enum EmbeddedUIScript {
         return state.obAgents.filter(a => {
           if (state.obSelectedInstance !== 'all' && a._instanceId !== state.obSelectedInstance) return false;
           if (state.obActiveOnly) {
-            const hasActive = state.obRoutines.some(r => r._instanceId === a._instanceId && r.agentID === a.id && r.active);
+            const hasActive = (a.activeRoutineCount || 0) > 0 || state.obRoutines.some(r => r._instanceId === a._instanceId && r.agentID === a.id && r.active);
             if (!hasActive && String(a.status || '').toLowerCase() !== 'active') return false;
           }
           if (!q) return true;
-          return [a.name, a.id, a.model, a.provider, a.workspace, a.title, a.description, a._instanceName]
+          return [a.name, a.id, a.model, a.provider, a.reasoningEffort, a.workspace, a.title, a.description, a._instanceName]
             .some(v => String(v || '').toLowerCase().includes(q));
         });
+      }
+
+      function obAllMcpServers() {
+        const q = (state.obSearch || '').trim().toLowerCase();
+        const out = [];
+        obSelectedInsts().forEach(inst => {
+          const data = state.obMcps?.get?.(inst.id);
+          (data?.servers || []).forEach(s => {
+            if (state.obActiveOnly && !s.enabled) return;
+            if (q && ![s.name, s.id, s.command, s.url, s.transport, s.staleBinaryWarning, inst.displayName].some(v => String(v || '').toLowerCase().includes(q))) return;
+            out.push({ ...s, _instanceId: inst.id, _instanceName: inst.displayName || inst.id, _revision: data?.revision });
+          });
+        });
+        return out;
       }
 
       function renderOpenBotInstances() {
@@ -8366,7 +8619,7 @@ enum EmbeddedUIScript {
           nameGrp.append(el('span', null, 'ob-dot ' + (inst.available ? 'ok' : 'warn')), el('span', inst.displayName || inst.id));
           top.append(nameGrp);
           const meta = el('div'); meta.style.display = 'flex'; meta.style.alignItems = 'center'; meta.style.gap = '6px'; meta.style.flexWrap = 'wrap';
-          meta.append(el('span', inst.mode || 'unavailable', 'ob-mode-pill'));
+          meta.append(el('span', inst.mode === 'http_api' ? 'HTTP API' : (inst.mode || 'unavailable'), 'ob-mode-pill'));
           const rCnt = state.obRoutines.filter(r => r._instanceId === inst.id).length;
           if (inst.available) meta.append(el('span', `${rCnt} rt`, 'dim num'));
           btn.append(top, meta);
@@ -8386,6 +8639,183 @@ enum EmbeddedUIScript {
         return kv;
       }
 
+      function obBarSection(title, rows, labelFn, valFn, pctBase) {
+        const panel = el('div', null, 'ob-panel');
+        panel.append(el('h4', title, 'ob-panel-title'));
+        if (!rows.length) {
+          panel.append(el('div', 'No recorded usage in this window.', 'dim'));
+          return panel;
+        }
+        const list = el('div', null, 'ob-bar-list');
+        const max = Math.max(pctBase || 0, ...rows.map(r => Number(r.costUsd || r.inputTokens || 0)), 0.0001);
+        rows.forEach(r => {
+          const line = el('div', null, 'ob-bar-row');
+          const lbl = el('span', labelFn(r), 'ob-bar-lbl');
+          lbl.title = labelFn(r);
+          const track = el('div', null, 'ob-bar-track');
+          const fill = el('div', null, 'ob-bar-fill');
+          const metric = Number(r.costUsd || r.inputTokens || 0);
+          fill.style.width = `${Math.max(metric > 0 ? 3 : 0, Math.min(100, Math.round((metric / max) * 100)))}%`;
+          track.append(fill);
+          line.append(lbl, track, el('span', valFn(r), 'ob-bar-val'));
+          list.append(line);
+        });
+        panel.append(list);
+        return panel;
+      }
+
+      async function obMutate(instId, path, body, okMsg) {
+        try {
+          const res = await api(`connectors/${encodeURIComponent(instId)}/${path}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body || {}),
+          });
+          if (okMsg) toast(okMsg);
+          return res;
+        } catch (err) {
+          toast(err?.message || 'Action failed', true);
+          return null;
+        }
+      }
+
+      function openRoutineDrawer(existing, instId) {
+        const targetInst = instId || (state.obSelectedInstance !== 'all' ? state.obSelectedInstance : state.obInstances.find(i => obInstanceWritable(i))?.id);
+        if (!targetInst) { toast('No writable OpenBot HTTP API instance available.', true); return; }
+        const agents = state.obAgents.filter(a => a._instanceId === targetInst);
+        const f = el('form', null, 'ob-form');
+        let agentIdVal = existing?.agentID || agents[0]?.id || '';
+        const agField = el('div', null, 'field');
+        agField.append(el('span', 'Agent', 'kv-k'));
+        const agHost = el('div');
+        if (existing) {
+          agHost.append(el('div', `${obAgentName(agentIdVal, targetInst)} (${agentIdVal})`, 'mono muted'));
+        } else {
+          mountListbox(agHost, agents.map(a => ({ value: a.id, label: a.name || a.id })), agentIdVal, v => { agentIdVal = v; });
+        }
+        agField.append(agHost);
+
+        const nameIn = el('input', null, 'input'); nameIn.required = true; nameIn.placeholder = 'Morning brief'; nameIn.value = existing?.name || '';
+        const nameF = el('label', 'Name', 'field'); nameF.append(nameIn);
+        const tzIn = el('input', null, 'input'); tzIn.placeholder = 'UTC or Europe/Moscow'; tzIn.value = existing?.timezone || 'UTC';
+        const tzF = el('label', 'Timezone', 'field'); tzF.append(tzIn);
+        const schedIn = el('textarea', null, 'input');
+        schedIn.value = existing?.schedule
+          ? (typeof existing.schedule === 'string' ? existing.schedule : JSON.stringify(existing.schedule, null, 2))
+          : JSON.stringify({ kind: 'daily', hour: 9, minute: 0 }, null, 2);
+        const schedF = el('label', 'Schedule (JSON)', 'field'); schedF.append(schedIn);
+        const instIn = el('textarea', null, 'input'); instIn.required = true; instIn.value = existing?.instruction || '';
+        const instF = el('label', 'Instruction / Prompt', 'field'); instF.append(instIn);
+
+        let activeVal = existing ? Boolean(existing.active) : true;
+        const actBtn = el('button', activeVal ? 'Active: Yes' : 'Active: Paused', 'btn capsule sm'); actBtn.type = 'button';
+        actBtn.addEventListener('click', () => { activeVal = !activeVal; actBtn.textContent = activeVal ? 'Active: Yes' : 'Active: Paused'; });
+        const save = el('button', existing ? 'Save Routine' : 'Create Routine', 'btn prominent sm'); save.type = 'submit';
+        const row = el('div', null, 'ob-act-bar'); row.append(actBtn, save);
+        f.append(agField, nameF, tzF, schedF, instF, row);
+
+        f.addEventListener('submit', async e => {
+          e.preventDefault();
+          let schedObj;
+          try { schedObj = JSON.parse(schedIn.value.trim()); } catch (_) { toast('Schedule must be valid JSON.', true); return; }
+          save.disabled = true;
+          const path = existing ? `routines/${encodeURIComponent(existing.id)}` : 'routines';
+          const res = await obMutate(targetInst, path, {
+            agentID: agentIdVal,
+            name: nameIn.value.trim(),
+            instruction: instIn.value,
+            schedule: schedObj,
+            timezone: tzIn.value.trim() || 'UTC',
+            active: activeVal,
+          }, existing ? 'Routine updated' : 'Routine created');
+          save.disabled = false;
+          if (res) { closeDrawer(); loadOpenBotWorkspace(); }
+        });
+        openDrawer(existing ? 'Edit Routine' : 'New Routine', f);
+      }
+
+      function openAgentEditDrawer(ag, mode) {
+        const f = el('form', null, 'ob-form');
+        const save = el('button', 'Save Changes', 'btn prominent sm'); save.type = 'submit';
+        if (mode === 'settings') {
+          const mIn = el('input', null, 'input'); mIn.value = ag.model || '';
+          const pIn = el('input', null, 'input'); pIn.value = ag.provider || '';
+          const eIn = el('input', null, 'input'); eIn.value = ag.reasoningEffort || ''; eIn.placeholder = 'low | medium | high';
+          const f1 = el('label', 'Model', 'field'); f1.append(mIn);
+          const f2 = el('label', 'Provider', 'field'); f2.append(pIn);
+          const f3 = el('label', 'Reasoning Effort', 'field'); f3.append(eIn);
+          f.append(f1, f2, f3, save);
+          f.addEventListener('submit', async e => {
+            e.preventDefault(); save.disabled = true;
+            const res = await obMutate(ag._instanceId, `agents/${encodeURIComponent(ag.id)}/settings`, {
+              model: mIn.value.trim() || undefined,
+              provider: pIn.value.trim() || undefined,
+              reasoningEffort: eIn.value.trim() || undefined,
+            }, 'Agent settings updated');
+            save.disabled = false;
+            if (res) { closeDrawer(); loadOpenBotWorkspace(); }
+          });
+          openDrawer(`Settings · ${ag.name || ag.id}`, f);
+          return;
+        }
+        const nIn = el('input', null, 'input'); nIn.value = ag.name || '';
+        const tIn = el('input', null, 'input'); tIn.value = ag.title || '';
+        const dIn = el('textarea', null, 'input'); dIn.value = ag.description || '';
+        const f1 = el('label', 'Name', 'field'); f1.append(nIn);
+        const f2 = el('label', 'Title', 'field'); f2.append(tIn);
+        const f3 = el('label', 'Description', 'field'); f3.append(dIn);
+        f.append(f1, f2, f3, save);
+        f.addEventListener('submit', async e => {
+          e.preventDefault(); save.disabled = true;
+          const res = await obMutate(ag._instanceId, `agents/${encodeURIComponent(ag.id)}/profile`, {
+            name: nIn.value.trim() || undefined,
+            title: tIn.value.trim(),
+            description: dIn.value.trim(),
+          }, 'Agent profile updated');
+          save.disabled = false;
+          if (res) { closeDrawer(); loadOpenBotWorkspace(); }
+        });
+        openDrawer(`Profile · ${ag.name || ag.id}`, f);
+      }
+
+      async function obLoadAgentExtras(ag, instWrap, pendWrap) {
+        const key = `${ag._instanceId}:${ag.id}`;
+        if (instWrap) {
+          instWrap.replaceChildren(el('div', 'Loading instructions…', 'dim'));
+          try {
+            const d = await api(`connectors/${encodeURIComponent(ag._instanceId)}/agents/${encodeURIComponent(ag.id)}/instructions`);
+            if (state.obSelectedId !== key) return;
+            const writable = obInstanceWritable(obGetInst(ag._instanceId), ag.id);
+            const hdr = el('div', d.fileName ? `Instructions (${d.fileName})` : 'Instructions', 'ob-section-lbl');
+            if (writable) {
+              const ta = el('textarea', null, 'input'); ta.value = d.text || ''; ta.style.minHeight = '140px'; ta.style.fontFamily = 'var(--font-mono)'; ta.style.fontSize = '12.5px';
+              const sb = el('button', 'Save Instructions', 'btn capsule sm'); sb.type = 'button';
+              sb.addEventListener('click', async () => {
+                sb.disabled = true;
+                await obMutate(ag._instanceId, `agents/${encodeURIComponent(ag.id)}/instructions`, { text: ta.value }, 'Instructions saved');
+                sb.disabled = false;
+              });
+              instWrap.replaceChildren(hdr, ta, sb);
+            } else {
+              instWrap.replaceChildren(hdr, el('pre', d.text || '(Empty)', 'ob-prompt'));
+            }
+          } catch (err) {
+            if (state.obSelectedId !== key) return;
+            instWrap.replaceChildren(el('div', 'Instructions', 'ob-section-lbl'), el('div', err?.message || 'Unavailable via current transport.', 'dim'));
+          }
+        }
+        if (pendWrap) {
+          try {
+            const p = await api(`connectors/${encodeURIComponent(ag._instanceId)}/agents/${encodeURIComponent(ag.id)}/pending`);
+            if (state.obSelectedId !== key) return;
+            const total = (p.approvals?.length || 0) + (p.prompts?.length || 0) + (p.browserTakeovers?.length || 0);
+            pendWrap.replaceChildren(el('div', `Pending (${total})`, 'ob-section-lbl'), el('div', total ? `${p.approvals?.length || 0} approvals · ${p.prompts?.length || 0} prompts · ${p.browserTakeovers?.length || 0} takeovers` : 'No pending approvals or prompts.', 'muted'));
+          } catch (_) {
+            pendWrap.replaceChildren();
+          }
+        }
+      }
+
       function renderOpenBotReader() {
         const host = byId('ob-reader');
         if (!host) return;
@@ -8393,51 +8823,112 @@ enum EmbeddedUIScript {
           if (state.obError.status === 403) {
             const box = el('div', null, 'empty-state');
             const ub = el('button', 'Unlock Session', 'btn capsule prominent sm'); ub.type = 'button';
-            ub.addEventListener('click', () => openUnlockDrawer({ reason: 'Unlock this session to view OpenBot agents and routines.', onUnlocked: loadOpenBotWorkspace }));
+            ub.addEventListener('click', () => openUnlockDrawer({ reason: 'Unlock this session to view OpenBot workspace.', onUnlocked: loadOpenBotWorkspace }));
             box.append(el('h3', 'OpenBot locked'), el('p', 'Private access is required to read OpenBot connector data.'), ub);
             host.replaceChildren(box);
           } else {
-            emptyBox(host, 'Unavailable', state.obError.message || 'Could not load OpenBot data.');
+            emptyBox(host, 'Unavailable', state.obError.message || 'Could not load OpenBot data.', loadOpenBotWorkspace);
           }
           return;
         }
-        if (state.obView === 'overview') {
-          const insts = state.obSelectedInstance === 'all' ? state.obInstances : state.obInstances.filter(i => i.id === state.obSelectedInstance);
+
+        if (state.obView === 'overview' || state.obView === 'usage') {
+          const insts = obSelectedInsts();
           const wrap = el('div', null, 'ob-reader-inner');
-          wrap.append(el('h3', 'Read-Only Workspace', 'ob-reader-title'));
-          wrap.append(el('p', 'Arisoo inspects OpenBot strictly read-only (loopback automation API or WAL-aware SQLite fallback). Webhook secret ciphertexts and tokens are never read or exposed.', 'muted'));
+          wrap.append(el('h3', state.obView === 'usage' ? 'Cost & Telemetry Notes' : 'Transport & Security', 'ob-reader-title'));
+          wrap.append(el('p', 'Arisoo uses OpenBot’s official Local HTTP Automation API (POST) when unlocked and enabled, falling back to strictly read-only WAL-aware SQLite inspection. Env/header secret values and webhook tokens are never read or returned.', 'muted'));
           insts.forEach(inst => {
+            const ov = state.obOverviews?.get?.(inst.id);
             wrap.append(obMetaGrid([
               ['Instance', inst.displayName || inst.id],
-              ['Mode', inst.mode || '-'],
-              ['Status', inst.available ? 'Available' : 'Unavailable'],
-              ['Policy', inst.readOnly !== false ? 'Read-only' : 'Allowlisted'],
+              ['Transport', inst.mode === 'http_api' ? 'HTTP API Live' : (inst.mode || '-')],
+              ['Mutations', obInstanceWritable(inst) ? 'Enabled' : 'Read-Only'],
+              ['Local Scripts', ov?.localScriptsReady ? 'Ready' : 'Not Ready'],
+              ['Agents', ov?.counts?.agents != null ? String(ov.counts.agents) : '-'],
+              ['Routines', ov?.counts?.routines != null ? `${ov.counts.activeRoutines ?? 0}/${ov.counts.routines}` : '-'],
             ]));
           });
           host.replaceChildren(wrap);
           return;
         }
+
+        if (state.obView === 'mcp') {
+          const servers = obAllMcpServers();
+          const srv = servers.find(s => `${s._instanceId}:${s.id}` === state.obSelectedId) || servers[0];
+          if (!srv) { emptyBox(host, 'No MCP server selected', 'Pick an MCP server to inspect transport, redacted key names, and ACLs.'); return; }
+          state.obSelectedId = `${srv._instanceId}:${srv.id}`;
+          const wrap = el('div', null, 'ob-reader-inner');
+          const head = el('div', null, 'ob-reader-head');
+          const tCol = el('div'); tCol.append(el('h3', srv.name || srv.id, 'ob-reader-title'), el('div', srv.id, 'dim mono'));
+          head.append(tCol, el('span', srv.enabled ? 'enabled' : 'disabled', 'ob-badge ' + (srv.enabled ? 'ok' : '')));
+          wrap.append(head);
+          if (srv.staleBinaryWarning) {
+            const warn = el('div', null, 'ob-banner');
+            warn.append(el('strong', 'Stale binary warning: '), el('span', srv.staleBinaryWarning));
+            wrap.append(warn);
+          }
+          wrap.append(obMetaGrid([
+            ['Transport', srv.transport || '-'],
+            ['Instance', srv._instanceName],
+            ['Command', srv.command || '-'],
+            ['URL', srv.url || '-'],
+            ['Everyone', srv.everyone || 'restricted'],
+            ['Allowed Agents', String(srv.allowedAgentIDs?.length || 0)],
+          ]));
+          if (srv.args?.length) {
+            wrap.append(el('div', 'Arguments', 'ob-section-lbl'), el('pre', srv.args.join(' '), 'ob-prompt'));
+          }
+          const envKeys = srv.envKeys || [];
+          const hdrKeys = srv.headerKeys || [];
+          wrap.append(el('div', 'Redacted Keys (names only)', 'ob-section-lbl'));
+          const keyRow = el('div', null, 'ob-badges');
+          if (!envKeys.length && !hdrKeys.length) keyRow.append(el('span', 'None', 'dim'));
+          envKeys.forEach(k => keyRow.append(el('span', `env:${k}`, 'ob-badge')));
+          hdrKeys.forEach(k => keyRow.append(el('span', `hdr:${k}`, 'ob-badge')));
+          wrap.append(keyRow);
+          if (srv.allowedAgentIDs?.length) {
+            wrap.append(el('div', 'Explicitly Allowed Agents', 'ob-section-lbl'));
+            const agBadges = el('div', null, 'ob-badges');
+            srv.allowedAgentIDs.forEach(aid => agBadges.append(el('span', obAgentName(aid, srv._instanceId), 'ob-badge accent')));
+            wrap.append(agBadges);
+          }
+          host.replaceChildren(wrap);
+          return;
+        }
+
         if (state.obView === 'agents') {
           const list = obFilteredAgents();
           const ag = list.find(a => `${a._instanceId}:${a.id}` === state.obSelectedId) || list[0];
-          if (!ag) { emptyBox(host, 'No agent selected', 'Pick an agent from the list to inspect model, workspace, and routines.'); return; }
+          if (!ag) { emptyBox(host, 'No agent selected', 'Pick an agent from the list to inspect model, instructions, and controls.'); return; }
           state.obSelectedId = `${ag._instanceId}:${ag.id}`;
+          const inst = obGetInst(ag._instanceId);
+          const writable = obInstanceWritable(inst, ag.id);
           const wrap = el('div', null, 'ob-reader-inner');
           const head = el('div', null, 'ob-reader-head');
           const tCol = el('div'); tCol.append(el('h3', ag.name || ag.id, 'ob-reader-title'), el('div', ag.id, 'dim mono'));
-          const actRow = el('div'); actRow.style.display = 'flex'; actRow.style.gap = '6px';
-          const fltBtn = el('button', 'Filter Routines', 'btn capsule prominent sm'); fltBtn.type = 'button';
-          fltBtn.addEventListener('click', () => {
-            state.obAgentFilter = ag.id;
-            state.obView = 'routines';
-            if (sheetState?.kind === 'ob-reader') closeSheet(true);
-            renderOpenBotWorkspace();
-          });
+          const actRow = el('div', null, 'ob-act-bar');
+          const fltBtn = el('button', 'Routines', 'btn capsule prominent sm'); fltBtn.type = 'button';
+          fltBtn.addEventListener('click', () => { state.obAgentFilter = ag.id; state.obView = 'routines'; if (sheetState?.kind === 'ob-reader') closeSheet(true); renderOpenBotWorkspace(); });
           const copyId = el('button', 'Copy ID', 'btn capsule sm'); copyId.type = 'button';
           copyId.addEventListener('click', () => copyText(ag.id, 'Copied agent ID'));
           actRow.append(fltBtn, copyId);
+          if (writable) {
+            const setBtn = el('button', 'Settings', 'btn capsule sm'); setBtn.type = 'button';
+            setBtn.addEventListener('click', () => openAgentEditDrawer(ag, 'settings'));
+            const profBtn = el('button', 'Profile', 'btn capsule sm'); profBtn.type = 'button';
+            profBtn.addEventListener('click', () => openAgentEditDrawer(ag, 'profile'));
+            actRow.append(setBtn, profBtn);
+          }
           head.append(tCol, actRow);
           wrap.append(head);
+
+          const badges = el('div', null, 'ob-badges');
+          if (ag.reasoningEffort) badges.append(el('span', `effort:${ag.reasoningEffort}`, 'ob-badge accent'));
+          if (ag.memoryEnabled) badges.append(el('span', 'memory', 'ob-badge ok'));
+          if (ag.computerUse) badges.append(el('span', 'computerUse', 'ob-badge warn'));
+          if (ag.accessMode) badges.append(el('span', ag.accessMode, 'ob-badge'));
+          if (ag.notifications) badges.append(el('span', 'notifications', 'ob-badge'));
+          if (badges.childNodes.length) wrap.append(badges);
 
           const assigned = state.obRoutines.filter(r => r._instanceId === ag._instanceId && r.agentID === ag.id);
           wrap.append(obMetaGrid([
@@ -8445,45 +8936,106 @@ enum EmbeddedUIScript {
             ['Provider', ag.provider || '-'],
             ['Workspace', ag.workspace || '-'],
             ['MCP Servers', ag.mcpCount != null ? String(ag.mcpCount) : '-'],
-            ['Instance', ag._instanceName],
-            ['Routines', String(assigned.length)],
-            ['Updated', ag.updatedAt ? relTime(ag.updatedAt) : '-'],
-            ['Source', ag.source || ag._mode || '-'],
+            ['Active Routines', String(ag.activeRoutineCount ?? assigned.filter(r => r.active).length)],
+            ['Total Runs', String(ag.totalRunCount ?? 0)],
+            ['Last Active', ag.lastActiveAt || ag.updatedAt ? relTime(ag.lastActiveAt || ag.updatedAt) : '-'],
+            ['Transport', writable ? 'HTTP API Live' : (ag._mode || 'read-only')],
           ]));
-          if (ag.title || ag.description) {
-            wrap.append(el('div', 'Description', 'ob-section-lbl'));
-            wrap.append(el('div', ag.description || ag.title, 'ob-prompt'));
+          if (ag.backupModels?.length) {
+            wrap.append(el('div', 'Backup Models', 'ob-section-lbl'));
+            const bm = el('div', null, 'ob-badges');
+            ag.backupModels.forEach(b => bm.append(el('span', `${b.provider ? b.provider + '/' : ''}${b.model || ''}${b.reasoningEffort ? ' (' + b.reasoningEffort + ')' : ''}`, 'ob-badge')));
+            wrap.append(bm);
           }
-          wrap.append(el('div', `Assigned Routines (${assigned.length})`, 'ob-section-lbl'));
-          if (!assigned.length) {
-            wrap.append(el('div', 'No routines assigned to this agent.', 'dim'));
-          } else {
-            assigned.forEach(rt => {
-              const row = el('button', null, 'ob-row');
-              row.type = 'button';
-              const rh = el('div', null, 'ob-row-head');
-              rh.append(el('span', rt.name || rt.id, 'ob-row-title'), stInline(rt.active ? 'active' : 'paused', rt.active ? 'ok' : ''));
-              row.append(rh, el('div', obFormatSchedule(rt), 'ob-row-meta'));
-              row.addEventListener('click', () => {
-                state.obView = 'routines';
-                state.obSelectedId = `${rt._instanceId}:${rt.id}`;
-                renderOpenBotWorkspace();
-              });
-              wrap.append(row);
+          if (ag.title || ag.description) {
+            wrap.append(el('div', 'Profile', 'ob-section-lbl'), el('div', ag.description || ag.title, 'ob-prompt'));
+          }
+
+          if (writable) {
+            const taskBox = el('div', null, 'ob-panel');
+            taskBox.append(el('h4', 'Run Ad-Hoc Task', 'ob-panel-title'));
+            const ta = el('textarea', null, 'input'); ta.placeholder = 'Send a direct prompt to this agent…'; ta.style.minHeight = '76px';
+            const delivEl = el('div');
+            const bar = el('div', null, 'ob-act-bar');
+            const sendBtn = el('button', 'Send Task', 'btn capsule prominent sm'); sendBtn.type = 'button';
+            let clearArmed = false;
+            const clrBtn = el('button', 'Clear Context', 'btn capsule sm'); clrBtn.type = 'button';
+            clrBtn.addEventListener('click', async () => {
+              if (!clearArmed) { clearArmed = true; clrBtn.textContent = 'Confirm Clear'; clrBtn.classList.add('danger'); return; }
+              clearArmed = false; clrBtn.textContent = 'Clear Context'; clrBtn.classList.remove('danger');
+              await obMutate(ag._instanceId, `agents/${encodeURIComponent(ag.id)}/context/clear`, {}, 'Agent context cleared');
+            });
+            sendBtn.addEventListener('click', async () => {
+              const text = ta.value.trim(); if (!text) return;
+              sendBtn.disabled = true;
+              const res = await obMutate(ag._instanceId, `agents/${encodeURIComponent(ag.id)}/messages`, { text }, 'Task queued');
+              sendBtn.disabled = false;
+              if (!res?.deliveryId) return;
+              ta.value = '';
+              obStopDeliveryPoll();
+              const dCard = el('div', null, 'ob-delivery');
+              const renderDeliv = d => {
+                dCard.replaceChildren(
+                  el('strong', `Delivery ${d.status || 'queued'}`),
+                  el('div', d.answer || d.error || 'Waiting for agent response…', d.error ? 'err-text mono' : 'muted')
+                );
+              };
+              renderDeliv({ status: res.status || 'queued' });
+              delivEl.replaceChildren(dCard);
+              state.obDeliveryPollId = setInterval(async () => {
+                try {
+                  const d = await api(`connectors/${encodeURIComponent(ag._instanceId)}/agents/${encodeURIComponent(ag.id)}/deliveries/${encodeURIComponent(res.deliveryId)}`);
+                  renderDeliv(d);
+                  if (['completed', 'succeeded', 'delivered', 'failed', 'error', 'cancelled'].includes(String(d.status || '').toLowerCase())) {
+                    obStopDeliveryPoll();
+                  }
+                } catch (_) { obStopDeliveryPoll(); }
+              }, 1500);
+            });
+            bar.append(sendBtn, clrBtn);
+            taskBox.append(ta, bar, delivEl);
+            wrap.append(taskBox);
+          }
+
+          const pendWrap = el('div');
+          const instWrap = el('div');
+          wrap.append(pendWrap, instWrap);
+          const ov = state.obOverviews?.get?.(ag._instanceId);
+          const agThreads = (ov?.threads || []).filter(th => th.agentID === ag.id).slice(0, 8);
+          if (agThreads.length) {
+            wrap.append(el('div', `Recent Threads (${agThreads.length})`, 'ob-section-lbl'));
+            agThreads.forEach(th => {
+              const c = el('div', null, 'conn-item');
+              c.append(el('div', th.title || th.id, 'conn-item-head'), el('div', `${th.origin || '-'} · ${th.outcome || 'open'} · ${relTime(th.updatedAt)}`, 'conn-item-meta'));
+              wrap.append(c);
             });
           }
+          wrap.append(el('div', `Assigned Routines (${assigned.length})`, 'ob-section-lbl'));
+          if (!assigned.length) wrap.append(el('div', 'No routines assigned to this agent.', 'dim'));
+          else assigned.forEach(rt => {
+            const row = el('button', null, 'ob-row'); row.type = 'button';
+            const rh = el('div', null, 'ob-row-head');
+            rh.append(el('span', rt.name || rt.id, 'ob-row-title'), obSparkline(rt.recentStatuses));
+            row.append(rh, el('div', `${rt.active ? 'active' : 'paused'} · ${obFormatSchedule(rt)}`, 'ob-row-meta'));
+            row.addEventListener('click', () => { state.obView = 'routines'; state.obSelectedId = `${rt._instanceId}:${rt.id}`; renderOpenBotWorkspace(); });
+            wrap.append(row);
+          });
           host.replaceChildren(wrap);
+          if (inst?.mode === 'http_api') obLoadAgentExtras(ag, instWrap, pendWrap);
           return;
         }
-        // Routines reader
+
+        // Routines & Runs reader
         const list = obFilteredRoutines();
         const rt = list.find(r => `${r._instanceId}:${r.id}` === state.obSelectedId) || list[0];
-        if (!rt) { emptyBox(host, 'No routine selected', 'Select a routine to read its full prompt, schedule, and trigger metadata.'); return; }
+        if (!rt) { emptyBox(host, 'No routine selected', 'Select a routine to inspect its prompt, sparkline, and run history.'); return; }
         state.obSelectedId = `${rt._instanceId}:${rt.id}`;
+        const inst = obGetInst(rt._instanceId);
+        const writable = obInstanceWritable(inst, rt.agentID);
         const wrap = el('div', null, 'ob-reader-inner');
         const head = el('div', null, 'ob-reader-head');
-        const tCol = el('div');
-        tCol.append(el('h3', rt.name || rt.id, 'ob-reader-title'), el('div', rt.id, 'dim mono'));
+        const tCol = el('div'); tCol.append(el('h3', rt.name || rt.id, 'ob-reader-title'), el('div', rt.id, 'dim mono'));
+        const actBar = el('div', null, 'ob-act-bar');
         const copyBtn = el('button', 'Copy Prompt', 'btn capsule prominent sm'); copyBtn.type = 'button';
         copyBtn.addEventListener('click', async () => {
           const ok = await copyText(rt.instruction || '', 'Prompt copied');
@@ -8494,65 +9046,84 @@ enum EmbeddedUIScript {
             copyBtn._ct = setTimeout(() => { copyBtn.textContent = 'Copy Prompt'; copyBtn.classList.remove('ob-copied'); }, 1600);
           }
         });
-        head.append(tCol, copyBtn);
+        actBar.append(copyBtn);
+        if (writable) {
+          const togBtn = el('button', rt.active ? 'Pause' : 'Resume', 'btn capsule sm'); togBtn.type = 'button';
+          togBtn.addEventListener('click', async () => {
+            togBtn.disabled = true;
+            const res = await obMutate(rt._instanceId, `routines/${encodeURIComponent(rt.id)}`, { agentID: rt.agentID, active: !rt.active }, rt.active ? 'Routine paused' : 'Routine resumed');
+            togBtn.disabled = false;
+            if (res) loadOpenBotWorkspace();
+          });
+          const editBtn = el('button', 'Edit', 'btn capsule sm'); editBtn.type = 'button';
+          editBtn.addEventListener('click', () => openRoutineDrawer(rt, rt._instanceId));
+          let delArmed = false;
+          const delBtn = el('button', 'Delete', 'btn capsule sm'); delBtn.type = 'button';
+          delBtn.addEventListener('click', async () => {
+            if (!delArmed) { delArmed = true; delBtn.textContent = 'Confirm Delete'; delBtn.classList.add('danger'); return; }
+            delBtn.disabled = true;
+            const res = await obMutate(rt._instanceId, `routines/${encodeURIComponent(rt.id)}/delete`, { agentID: rt.agentID }, 'Routine deleted');
+            if (res) { if (sheetState?.kind === 'ob-reader') closeSheet(true); state.obSelectedId = null; loadOpenBotWorkspace(); }
+            else delBtn.disabled = false;
+          });
+          actBar.append(togBtn, editBtn, delBtn);
+        }
+        head.append(tCol, actBar);
         wrap.append(head);
 
         const agBtn = el('button', obAgentName(rt.agentID, rt._instanceId), 'ob-agent-link'); agBtn.type = 'button';
-        agBtn.title = 'Filter routines by this agent';
-        agBtn.addEventListener('click', () => {
-          state.obAgentFilter = rt.agentID;
-          state.obView = 'routines';
-          if (sheetState?.kind === 'ob-reader') closeSheet(true);
-          renderOpenBotWorkspace();
-        });
+        agBtn.addEventListener('click', () => { state.obAgentFilter = rt.agentID; state.obView = 'routines'; if (sheetState?.kind === 'ob-reader') closeSheet(true); renderOpenBotWorkspace(); });
         wrap.append(obMetaGrid([
           ['Agent', agBtn],
           ['Instance', rt._instanceName],
           ['Schedule', obFormatSchedule(rt)],
           ['Timezone', rt.timezone || 'UTC'],
-          ['Triggers', String(rt.triggerCount ?? rt.triggers?.length ?? 0)],
-          ['Status', rt.active ? 'Active' : 'Paused'],
+          ['Missed Policy', rt.missedPolicy || '-'],
+          ['Limit Policy', rt.limitPolicy || '-'],
+          ['Last Status', rt.lastRunStatus || '-'],
           ['Last Run', rt.lastRunAt ? relTime(rt.lastRunAt) : '-'],
-          ['Read-Only', 'Yes'],
         ]));
+        const spRow = el('div', null, 'ob-panel');
+        const spHead = el('div', null, 'ob-panel-head');
+        spHead.append(el('span', 'Last 14 Runs', 'ob-section-lbl'), obSparkline(rt.recentStatuses));
+        spRow.append(spHead);
+        if (rt.lastRunError) spRow.append(el('pre', rt.lastRunError, 'ob-run-err'));
+        wrap.append(spRow);
 
-        wrap.append(el('div', 'Prompt / Instruction', 'ob-section-lbl'));
-        wrap.append(el('pre', rt.instruction || '(No prompt instruction recorded)', 'ob-prompt'));
+        wrap.append(el('div', 'Prompt / Instruction', 'ob-section-lbl'), el('pre', rt.instruction || '(No prompt instruction recorded)', 'ob-prompt'));
 
-        if (rt.triggers?.length) {
-          wrap.append(el('div', `Triggers (${rt.triggers.length})`, 'ob-section-lbl'));
-          rt.triggers.forEach(tr => {
-            const c = el('div', null, 'conn-item');
-            const humanSched = obFormatSchedule({ schedule: tr.scheduleJSON, timezone: rt.timezone });
-            let nextLabel = '';
-            if (rt.active && tr.nextRunAt) {
-              const deltaMs = new Date(tr.nextRunAt).getTime() - Date.now();
-              if (Number.isFinite(deltaMs) && deltaMs > 0) {
-                const totalMin = Math.max(1, Math.round(deltaMs / 60000));
-                const d = Math.floor(totalMin / 1440);
-                const h = Math.floor((totalMin % 1440) / 60);
-                const m = totalMin % 60;
-                if (d > 0) nextLabel = ` · next in ${d}d ${h}h`;
-                else if (h > 0) nextLabel = ` · next in ${h}h ${m}m`;
-                else nextLabel = ` · next in ${m}m`;
-              }
-            }
-            c.append(
-              el('div', tr.triggerID || 'trigger', 'conn-item-head'),
-              el('div', `${humanSched}${nextLabel}`, 'conn-item-meta')
-            );
-            wrap.append(c);
-          });
-        }
         if (rt.webhooks?.length) {
           wrap.append(el('div', `Webhooks (Redacted · ${rt.webhooks.length})`, 'ob-section-lbl'));
           rt.webhooks.forEach(wh => {
             const c = el('div', null, 'conn-item');
-            c.append(
-              el('div', wh.eventType || wh.routeID || 'webhook', 'conn-item-head'),
-              el('div', wh.url || wh.routeID || '-', 'conn-item-meta')
-            );
+            c.append(el('div', wh.eventType || wh.routeID || 'webhook', 'conn-item-head'), el('div', wh.url || wh.routeID || '-', 'conn-item-meta'));
             wrap.append(c);
+          });
+        }
+
+        const rtRuns = state.obRuns.filter(rn => rn._instanceId === rt._instanceId && rn.routineID === rt.id);
+        wrap.append(el('div', `Run History (${rtRuns.length})`, 'ob-section-lbl'));
+        if (!rtRuns.length) {
+          wrap.append(el('div', 'No recorded runs for this routine yet.', 'dim'));
+        } else {
+          rtRuns.slice(0, 25).forEach(rn => {
+            const card = el('div', null, 'conn-item');
+            const top = el('div', null, 'ob-row-head');
+            top.append(stInline(rn.status || 'unknown', obRunTone(rn.status)), el('span', rn.createdAt ? relTime(rn.createdAt) : '-', 'dim num'));
+            const meta = [rn.runKind || 'scheduled', rn.runSource].filter(Boolean).join(' · ');
+            card.append(top, el('div', meta + (rn.missedCount ? ` · missed ${rn.missedCount}` : ''), 'conn-item-meta'));
+            if (rn.error) {
+              const toggle = el('button', state.obExpandedRunId === rn.id ? 'Hide Error' : 'Inspect Error', 'btn ghost sm'); toggle.type = 'button';
+              const pre = el('pre', rn.error, 'ob-run-err'); pre.hidden = state.obExpandedRunId !== rn.id;
+              toggle.addEventListener('click', () => {
+                const show = pre.hidden;
+                state.obExpandedRunId = show ? rn.id : null;
+                pre.hidden = !show;
+                toggle.textContent = show ? 'Hide Error' : 'Inspect Error';
+              });
+              card.append(toggle, pre);
+            }
+            wrap.append(card);
           });
         }
         host.replaceChildren(wrap);
@@ -8564,11 +9135,28 @@ enum EmbeddedUIScript {
             b.classList.toggle('active', b.dataset.obview === state.obView);
           });
         });
+        const selInsts = obSelectedInsts();
+        const anyWritable = selInsts.some(i => obInstanceWritable(i));
+        const modeBadge = byId('ob-mode-badge');
+        if (modeBadge) {
+          modeBadge.textContent = anyWritable ? 'HTTP API Live' : 'SQLite Read-Only';
+          modeBadge.classList.toggle('live', anyWritable);
+        }
+        const newRtBtn = byId('ob-new-routine-btn');
+        if (newRtBtn) newRtBtn.hidden = !(state.obView === 'routines' && anyWritable);
+
         const statusPills = byId('ob-status-pills');
         if (statusPills) {
           statusPills.hidden = state.obView !== 'routines';
           statusPills.querySelectorAll('button[data-obstatus]').forEach(b => {
             b.classList.toggle('active', b.dataset.obstatus === state.obStatusFilter);
+          });
+        }
+        const usageDays = byId('ob-usage-days');
+        if (usageDays) {
+          usageDays.hidden = state.obView !== 'usage';
+          usageDays.querySelectorAll('button[data-obdays]').forEach(b => {
+            b.classList.toggle('active', Number(b.dataset.obdays) === Number(state.obUsageDays || 30));
           });
         }
         const agChip = byId('ob-agent-chip');
@@ -8580,10 +9168,7 @@ enum EmbeddedUIScript {
         if (mobLB) {
           const opts = [{ value: 'all', label: `All Instances (${state.obInstances.length})` }];
           state.obInstances.forEach(inst => {
-            opts.push({
-              value: inst.id,
-              label: `${inst.displayName || inst.id}${inst.available ? '' : ' (offline)'}`,
-            });
+            opts.push({ value: inst.id, label: `${inst.displayName || inst.id}${inst.available ? '' : ' (offline)'}` });
           });
           mountListbox(mobLB, opts, state.obSelectedInstance, v => {
             state.obSelectedInstance = v || 'all';
@@ -8593,15 +9178,16 @@ enum EmbeddedUIScript {
         }
         const aoBtn = byId('ob-active-only');
         if (aoBtn) aoBtn.setAttribute('aria-checked', String(state.obActiveOnly || state.obStatusFilter === 'active'));
+        const headings = { overview: 'Overview', routines: 'Routines & Runs', agents: 'Agents', mcp: 'MCP & ACLs', usage: 'Usage & Costs' };
         const headEl = byId('ob-heading');
-        if (headEl) headEl.textContent = state.obView === 'agents' ? 'Agents' : (state.obView === 'overview' ? 'Overview' : 'Routines');
+        if (headEl) headEl.textContent = headings[state.obView] || 'Routines & Runs';
         renderOpenBotInstances();
 
         const listEl = byId('ob-list');
         const countEl = byId('ob-count');
         if (!listEl) return;
         if (state.obLoading) {
-          emptyBox(listEl, 'Loading OpenBot…', 'Reading instances, agents, and routines.');
+          emptyBox(listEl, 'Loading OpenBot…', 'Reading overview, routines, runs, agents, MCP servers, and usage.');
           if (countEl) countEl.textContent = '';
           return;
         }
@@ -8613,7 +9199,7 @@ enum EmbeddedUIScript {
             box.append(el('h3', 'OpenBot locked'), el('p', 'Private access is required to inspect OpenBot instances.'), ub);
             listEl.replaceChildren(box);
           } else {
-            emptyBox(listEl, 'OpenBot unavailable', state.obError.message || 'Error');
+            emptyBox(listEl, 'OpenBot unavailable', state.obError.message || 'Error', loadOpenBotWorkspace);
           }
           renderOpenBotReader();
           return;
@@ -8626,39 +9212,267 @@ enum EmbeddedUIScript {
         }
 
         if (state.obView === 'overview') {
-          const insts = state.obSelectedInstance === 'all' ? state.obInstances : state.obInstances.filter(i => i.id === state.obSelectedInstance);
-          const instIDs = new Set(insts.map(i => i.id));
-          const rts = state.obRoutines.filter(r => instIDs.has(r._instanceId));
-          const ags = state.obAgents.filter(a => instIDs.has(a._instanceId));
-          const activeRts = rts.filter(r => r.active).length;
-          const pausedRts = rts.length - activeRts;
-          const trigCnt = rts.reduce((s, r) => s + (r.triggerCount ?? r.triggers?.length ?? 0), 0);
-          const freshTs = [...ags.map(a => a.updatedAt), ...rts.map(r => r.lastRunAt)].filter(Boolean).sort().pop();
+          const insts = selInsts;
+          const parts = [];
+          const roInst = insts.find(i => { const ov = state.obOverviews?.get?.(i.id); return ov && !ov.localScriptsReady; });
+          if (roInst) {
+            const ov = state.obOverviews.get(roInst.id);
+            const banner = el('div', null, 'ob-banner');
+            const txt = el('div');
+            txt.append(el('strong', 'Local Scripts Control Banner: '), el('span', ov.localScriptsHint || 'Enable Local scripts on an agent in OpenBot Settings to unlock live controls.'));
+            banner.append(txt);
+            parts.push(banner);
+          }
+          let totalAgs = 0, totalRts = 0, activeRts = 0, failedRuns = 0, staleMcps = 0, workflowsCnt = 0, threadsCnt = 0, memsCnt = 0, followUpsCnt = 0;
+          const msgConns = [];
+          const workflows = [];
+          const threads = [];
+          insts.forEach(inst => {
+            const ov = state.obOverviews?.get?.(inst.id);
+            const c = ov?.counts || {};
+            totalAgs += c.agents ?? state.obAgents.filter(a => a._instanceId === inst.id).length;
+            totalRts += c.routines ?? state.obRoutines.filter(r => r._instanceId === inst.id).length;
+            activeRts += c.activeRoutines ?? state.obRoutines.filter(r => r._instanceId === inst.id && r.active).length;
+            failedRuns += c.failedRuns ?? 0;
+            staleMcps += c.staleMcpWarnings ?? 0;
+            workflowsCnt += c.workflows ?? (ov?.workflows?.length || 0);
+            threadsCnt += c.threads ?? (ov?.threads?.length || 0);
+            memsCnt += ov?.agentMemoriesCount ?? c.agentMemories ?? 0;
+            followUpsCnt += ov?.followUpsCount ?? c.followUps ?? 0;
+            (ov?.messagingConnections || []).forEach(mc => msgConns.push({ ...mc, _inst: inst.displayName || inst.id }));
+            (ov?.workflows || []).forEach(wf => workflows.push({ ...wf, _inst: inst.displayName || inst.id }));
+            (ov?.threads || []).forEach(th => threads.push({ ...th, _inst: inst.displayName || inst.id }));
+          });
           if (countEl) countEl.textContent = `${insts.length} instance${insts.length === 1 ? '' : 's'}`;
           const stats = el('div', null, 'ob-overview-stats');
           [
             ['Instances', insts.length],
-            ['Agents', ags.length],
-            ['Active', activeRts],
-            ['Paused', pausedRts],
-            ['Triggers', trigCnt],
-            ['DB Freshness', freshTs ? relTime(freshTs) : 'live'],
+            ['Agents', totalAgs],
+            ['Active Routines', `${activeRts}/${totalRts}`],
+            ['Failed Runs', failedRuns],
+            ['Stale MCP', staleMcps],
+            ['Workflows', workflowsCnt],
+            ['Threads', threadsCnt],
+            ['Memories', memsCnt],
+            ['Follow-ups', followUpsCnt],
           ].forEach(([l, v]) => {
             const c = el('div', null, 'ob-stat-card');
             c.append(el('span', typeof v === 'number' ? fmtNum(v) : String(v), 'ob-stat-v'), el('span', l, 'ob-stat-l'));
             stats.append(c);
           });
-          const cards = insts.map(inst => {
-            const c = el('div', null, 'conn-card');
-            const h = el('div', null, 'conn-head');
-            const iRts = rts.filter(r => r._instanceId === inst.id);
-            const iAgs = ags.filter(a => a._instanceId === inst.id);
-            h.append(el('span', inst.displayName || inst.id, 'kv-card-title'), stInline(inst.available ? 'healthy' : 'unavailable', inst.available ? 'ok' : 'warn'));
-            c.append(h, el('div', `mode: ${inst.mode || '-'} · ${iAgs.length} agents · ${iRts.filter(r => r.active).length}/${iRts.length} active routines`, 'muted'));
+          parts.push(stats);
+
+          if (failedRuns > 0 || staleMcps > 0) {
+            const qa = el('div', null, 'ob-quick-actions');
+            if (failedRuns > 0) {
+              const b = el('button', `Jump to ${failedRuns} Failed Run(s)`, 'btn capsule sm'); b.type = 'button';
+              b.addEventListener('click', () => { state.obView = 'routines'; state.obStatusFilter = 'failed'; renderOpenBotWorkspace(); });
+              qa.append(b);
+            }
+            if (staleMcps > 0) {
+              const b = el('button', `Inspect ${staleMcps} Stale MCP Warning(s)`, 'btn capsule sm'); b.type = 'button';
+              b.addEventListener('click', () => { state.obView = 'mcp'; renderOpenBotWorkspace(); });
+              qa.append(b);
+            }
+            parts.push(qa);
+          }
+
+          insts.forEach(inst => {
+            const c = el('div', null, 'ob-panel');
+            const h = el('div', null, 'ob-panel-head');
+            h.append(el('h4', inst.displayName || inst.id, 'ob-panel-title'), el('span', inst.mode === 'http_api' ? 'HTTP API Live' : 'SQLite Read-Only', 'ob-badge ' + (inst.mode === 'http_api' ? 'ok' : '')));
+            c.append(h);
             if (inst.detail) c.append(el('div', inst.detail, 'dim mono'));
-            return c;
+            parts.push(c);
           });
-          listEl.replaceChildren(stats, ...cards);
+
+          if (msgConns.length) {
+            const mp = el('div', null, 'ob-panel');
+            mp.append(el('h4', `Messaging Connections (${msgConns.length})`, 'ob-panel-title'));
+            msgConns.forEach(mc => {
+              const r = el('div', null, 'ob-row-head');
+              r.append(el('span', `${mc.provider || 'conn'} · ${mc.label || mc.id}`, 'ob-row-title'), el('span', mc.lastErrorCode ? `${mc.status} (${mc.lastErrorCode})` : (mc.status || '-'), 'ob-badge ' + (mc.lastErrorCode ? 'err' : (mc.status === 'enabled' ? 'ok' : ''))));
+              mp.append(r);
+            });
+            parts.push(mp);
+          }
+          if (workflows.length) {
+            const wp = el('div', null, 'ob-panel');
+            wp.append(el('h4', `Workflows (${workflows.length})`, 'ob-panel-title'));
+            workflows.forEach(wf => {
+              const r = el('div', null, 'ob-row-head');
+              r.append(el('span', wf.name || wf.id, 'ob-row-title'), el('span', wf.enabled ? 'enabled' : 'disabled', 'ob-badge ' + (wf.enabled ? 'ok' : '')));
+              wp.append(r);
+            });
+            parts.push(wp);
+          }
+          if (threads.length) {
+            const tp = el('div', null, 'ob-panel');
+            tp.append(el('h4', `Recent Threads (${Math.min(20, threads.length)})`, 'ob-panel-title'));
+            threads.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))).slice(0, 20).forEach(th => {
+              const r = el('div', null, 'ob-row-head');
+              const left = el('div'); left.style.minWidth = '0';
+              left.append(el('div', th.title || th.id, 'ob-row-title'), el('div', `${th.agentName || th.agentID || '-'} · ${th.origin || '-'} · ${relTime(th.updatedAt)}`, 'ob-row-meta'));
+              r.append(left, el('span', th.outcome || 'open', 'ob-badge ' + obRunTone(th.outcome)));
+              tp.append(r);
+            });
+            parts.push(tp);
+          }
+          listEl.replaceChildren(...parts);
+          renderOpenBotReader();
+          return;
+        }
+
+        if (state.obView === 'mcp') {
+          const servers = obAllMcpServers();
+          if (countEl) countEl.textContent = `${fmtNum(servers.length)} server${servers.length === 1 ? '' : 's'}`;
+          if (!servers.length) {
+            emptyBox(listEl, 'No MCP servers found', 'Adjust search or Active Only filter.');
+            renderOpenBotReader();
+            return;
+          }
+          if (!state.obSelectedId || !servers.some(s => `${s._instanceId}:${s.id}` === state.obSelectedId)) {
+            state.obSelectedId = `${servers[0]._instanceId}:${servers[0].id}`;
+          }
+          const srvNodes = servers.map(s => {
+            const key = `${s._instanceId}:${s.id}`;
+            const row = el('button', null, 'ob-row' + (state.obSelectedId === key ? ' sel' : '')); row.type = 'button';
+            const head = el('div', null, 'ob-row-head');
+            const badges = el('span', null, 'ob-badges');
+            badges.append(el('span', s.transport || '-', 'ob-badge'), el('span', s.enabled ? 'on' : 'off', 'ob-badge ' + (s.enabled ? 'ok' : '')));
+            if (s.staleBinaryWarning) badges.append(el('span', 'stale', 'ob-badge warn'));
+            head.append(el('span', s.name || s.id, 'ob-row-title'), badges);
+            const meta = [s.command || s.url || '-', s.everyone === 'use' ? 'everyone' : `${s.allowedAgentIDs?.length || 0} allowed`];
+            if (s.envKeys?.length) meta.push(`env:${s.envKeys.join(',')}`);
+            if (s.headerKeys?.length) meta.push(`hdr:${s.headerKeys.join(',')}`);
+            row.append(head, el('div', meta.join(' · '), 'ob-row-meta'));
+            if (s.staleBinaryWarning) row.append(el('div', s.staleBinaryWarning, 'ob-row-snip err-text'));
+            row.addEventListener('click', () => {
+              state.obSelectedId = key;
+              listEl.querySelectorAll('.ob-row').forEach(r => r.classList.toggle('sel', r === row));
+              renderOpenBotReader();
+              if (isCompact()) openSheet(s.name || s.id, byId('ob-reader'), { borrow: true, restoreFocus: row, kind: 'ob-reader' });
+            });
+            return row;
+          });
+
+          const agents = state.obAgents.filter(a => selInsts.some(i => i.id === a._instanceId));
+          const matrixPanel = el('div', null, 'ob-panel');
+          matrixPanel.append(el('h4', 'Per-Agent MCP Access Matrix', 'ob-panel-title'));
+          if (!agents.length) {
+            matrixPanel.append(el('div', 'No agents available.', 'dim'));
+          } else {
+            const mw = el('div', null, 'ob-matrix-wrap');
+            const tbl = el('table', null, 'dt');
+            const hr = tbl.createTHead().insertRow();
+            hr.append(el('th', 'Agent'));
+            servers.slice(0, 12).forEach(s => hr.append(el('th', (s.name || s.id).slice(0, 14))));
+            const tb = tbl.createTBody();
+            agents.forEach(ag => {
+              const tr = tb.insertRow();
+              tr.append(el('td', ag.name || ag.id, 'mono'));
+              servers.slice(0, 12).forEach(s => {
+                const sameInst = s._instanceId === ag._instanceId;
+                const allowed = sameInst && (s.everyone === 'use' || (s.allowedAgentIDs || []).includes(ag.id));
+                const td = el('td', sameInst ? (allowed ? (s.everyone === 'use' ? 'All' : 'Allow') : '—') : 'n/a', 'ob-matrix-cell');
+                if (allowed) td.style.color = 'var(--ok)';
+                tr.append(td);
+              });
+            });
+            mw.append(tbl);
+            matrixPanel.append(mw);
+          }
+          listEl.replaceChildren(...srvNodes, matrixPanel);
+          renderOpenBotReader();
+          return;
+        }
+
+        if (state.obView === 'usage') {
+          const days = Number(state.obUsageDays || 30);
+          const wins = { '24h': { costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, requestCount: 0 }, '7d': { costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, requestCount: 0 }, '30d': { costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, requestCount: 0 } };
+          const agentMap = new Map();
+          const modelMap = new Map();
+          const skillMap = new Map();
+          let turns = 0, userMsgs = 0, asstMsgs = 0, lastAt = null;
+          selInsts.forEach(inst => {
+            const u = state.obUsages?.get?.(inst.id);
+            if (!u) return;
+            ['24h', '7d', '30d'].forEach(k => {
+              const w = u.windows?.[k]; if (!w) return;
+              wins[k].costUsd += Number(w.costUsd || 0);
+              wins[k].inputTokens += Number(w.inputTokens || 0);
+              wins[k].outputTokens += Number(w.outputTokens || 0);
+              wins[k].cacheReadTokens += Number(w.cacheReadTokens || 0);
+              wins[k].requestCount += Number(w.requestCount || 0);
+            });
+            (u.byAgent || []).forEach(a => {
+              const k = `${inst.id}:${a.agentID}`;
+              const prev = agentMap.get(k) || { label: a.agentName || a.agentID, costUsd: 0, inputTokens: 0, outputTokens: 0, requestCount: 0 };
+              prev.costUsd += Number(a.costUsd || 0); prev.inputTokens += Number(a.inputTokens || 0); prev.outputTokens += Number(a.outputTokens || 0); prev.requestCount += Number(a.requestCount || 0);
+              agentMap.set(k, prev);
+            });
+            (u.byModel || []).forEach(m => {
+              const k = `${m.provider || ''}/${m.model || '-'}`;
+              const prev = modelMap.get(k) || { label: k, costUsd: 0, inputTokens: 0, outputTokens: 0, requestCount: 0 };
+              prev.costUsd += Number(m.costUsd || 0); prev.inputTokens += Number(m.inputTokens || 0); prev.outputTokens += Number(m.outputTokens || 0); prev.requestCount += Number(m.requestCount || 0);
+              modelMap.set(k, prev);
+            });
+            (u.topSkills || []).forEach(sk => {
+              const prev = skillMap.get(sk.skill) || { skill: sk.skill, loads: 0, tokens: 0, costUsd: 0 };
+              prev.loads += Number(sk.loads || 0); prev.tokens += Number(sk.tokens || 0); prev.costUsd += Number(sk.costUsd || 0);
+              skillMap.set(sk.skill, prev);
+            });
+            if (u.recentActivity) {
+              turns += Number(u.recentActivity.turns || 0);
+              userMsgs += Number(u.recentActivity.userMessages || 0);
+              asstMsgs += Number(u.recentActivity.assistantMessages || 0);
+              if (u.recentActivity.lastOccurredAt && (!lastAt || u.recentActivity.lastOccurredAt > lastAt)) lastAt = u.recentActivity.lastOccurredAt;
+            }
+          });
+          if (countEl) countEl.textContent = `${days}d window`;
+          const kpiGrid = el('div', null, 'ob-overview-stats ob-usage-kpis');
+          ['24h', '7d', '30d'].forEach(k => {
+            const w = wins[k];
+            const card = el('div', null, 'ob-stat-card');
+            card.append(
+              el('span', obFmtUsd(w.costUsd), 'ob-stat-v'),
+              el('span', `${k} · ${fmtCompact(w.inputTokens + w.outputTokens)} tok · ${fmtNum(w.requestCount)} req`, 'ob-stat-l num')
+            );
+            kpiGrid.append(card);
+          });
+          const actCard = el('div', null, 'ob-stat-card');
+          actCard.append(
+            el('span', `${fmtNum(turns)} turns`, 'ob-stat-v'),
+            el('span', `${fmtNum(userMsgs)} user · ${fmtNum(asstMsgs)} assistant${lastAt ? ' · ' + relTime(lastAt) : ''}`, 'ob-stat-l num')
+          );
+          kpiGrid.append(actCard);
+
+          const byAg = [...agentMap.values()].sort((a, b) => (b.costUsd - a.costUsd) || (b.inputTokens - a.inputTokens));
+          const byMd = [...modelMap.values()].sort((a, b) => (b.costUsd - a.costUsd) || (b.inputTokens - a.inputTokens));
+          const skills = [...skillMap.values()].sort((a, b) => (b.loads - a.loads) || (b.tokens - a.tokens));
+
+          const skPanel = el('div', null, 'ob-panel');
+          skPanel.append(el('h4', `Top Loaded Skills (${skills.length})`, 'ob-panel-title'));
+          if (!skills.length) skPanel.append(el('div', 'No skill loads recorded.', 'dim'));
+          else {
+            const sw = el('div', null, 'ob-matrix-wrap');
+            const tbl = el('table', null, 'dt');
+            const hr = tbl.createTHead().insertRow();
+            ['Skill', 'Loads', 'Tokens', 'Cost'].forEach(h => hr.append(el('th', h)));
+            const tb = tbl.createTBody();
+            skills.slice(0, 20).forEach(sk => {
+              const tr = tb.insertRow();
+              tr.append(el('td', sk.skill, 'mono'), el('td', fmtNum(sk.loads), 'num'), el('td', fmtCompact(sk.tokens), 'num'), el('td', obFmtUsd(sk.costUsd), 'num'));
+            });
+            sw.append(tbl); skPanel.append(sw);
+          }
+
+          listEl.replaceChildren(
+            kpiGrid,
+            obBarSection('By Agent', byAg, r => r.label, r => `${obFmtUsd(r.costUsd)} · ${fmtCompact(r.inputTokens + r.outputTokens)}`),
+            obBarSection('By Model', byMd, r => r.label, r => `${obFmtUsd(r.costUsd)} · ${fmtNum(r.requestCount)} req`),
+            skPanel
+          );
           renderOpenBotReader();
           return;
         }
@@ -8666,24 +9480,26 @@ enum EmbeddedUIScript {
         if (state.obView === 'agents') {
           const items = obFilteredAgents();
           if (countEl) countEl.textContent = `${fmtNum(items.length)} agent${items.length === 1 ? '' : 's'}`;
-          if (!items.length) {
-            emptyBox(listEl, 'No matching agents', 'Adjust search or instance filters.');
-            renderOpenBotReader();
-            return;
-          }
+          if (!items.length) { emptyBox(listEl, 'No matching agents', 'Adjust search or instance filters.'); renderOpenBotReader(); return; }
           if (!state.obSelectedId || !items.some(a => `${a._instanceId}:${a.id}` === state.obSelectedId)) {
             state.obSelectedId = `${items[0]._instanceId}:${items[0].id}`;
           }
           listEl.replaceChildren(...items.map(a => {
             const key = `${a._instanceId}:${a.id}`;
-            const row = el('button', null, 'ob-row' + (state.obSelectedId === key ? ' sel' : ''));
-            row.type = 'button';
+            const row = el('button', null, 'ob-row' + (state.obSelectedId === key ? ' sel' : '')); row.type = 'button';
             const head = el('div', null, 'ob-row-head');
             head.append(el('span', a.name || a.id, 'ob-row-title'), el('span', a.model || a.provider || '', 'dim mono'));
-            const rCnt = state.obRoutines.filter(r => r._instanceId === a._instanceId && r.agentID === a.id).length;
-            const meta = [a._instanceName, `${rCnt} routine${rCnt === 1 ? '' : 's'}`];
+            const rCnt = a.activeRoutineCount ?? state.obRoutines.filter(r => r._instanceId === a._instanceId && r.agentID === a.id && r.active).length;
+            const meta = [a._instanceName, `${rCnt} active rt`];
+            if (a.totalRunCount != null) meta.push(`${a.totalRunCount} runs`);
             if (a.workspace) meta.push(a.workspace.split('/').pop());
+            const badges = el('div', null, 'ob-badges');
+            if (a.reasoningEffort) badges.append(el('span', a.reasoningEffort, 'ob-badge accent'));
+            if (a.memoryEnabled) badges.append(el('span', 'mem', 'ob-badge ok'));
+            if (a.computerUse) badges.append(el('span', 'gui', 'ob-badge warn'));
+            if (a.accessMode) badges.append(el('span', a.accessMode, 'ob-badge'));
             row.append(head, el('div', meta.join(' · '), 'ob-row-meta'));
+            if (badges.childNodes.length) row.append(badges);
             if (a.title || a.description) row.append(el('div', a.title || a.description, 'ob-row-snip'));
             row.addEventListener('click', () => {
               state.obSelectedId = key;
@@ -8697,36 +9513,29 @@ enum EmbeddedUIScript {
           return;
         }
 
-        // Routines list
+        // Routines & Runs list
         const items = obFilteredRoutines();
         if (countEl) countEl.textContent = `${fmtNum(items.length)} routine${items.length === 1 ? '' : 's'}`;
-        if (!items.length) {
-          emptyBox(listEl, 'No matching routines', 'Adjust search, Active Only, or instance filters.');
-          renderOpenBotReader();
-          return;
-        }
+        if (!items.length) { emptyBox(listEl, 'No matching routines', 'Adjust search, status pills, or instance filters.'); renderOpenBotReader(); return; }
         if (!state.obSelectedId || !items.some(r => `${r._instanceId}:${r.id}` === state.obSelectedId)) {
           state.obSelectedId = `${items[0]._instanceId}:${items[0].id}`;
         }
         listEl.replaceChildren(...items.map(rt => {
           const key = `${rt._instanceId}:${rt.id}`;
-          const row = el('button', null, 'ob-row' + (state.obSelectedId === key ? ' sel' : ''));
-          row.type = 'button';
+          const row = el('button', null, 'ob-row' + (state.obSelectedId === key ? ' sel' : '')); row.type = 'button';
           const head = el('div', null, 'ob-row-head');
           const left = el('span'); left.style.display = 'inline-flex'; left.style.alignItems = 'center'; left.style.gap = '7px'; left.style.minWidth = '0';
           left.append(el('span', null, 'ob-dot ' + (rt.active ? 'ok' : '')), el('span', rt.name || rt.id, 'ob-row-title'));
-          head.append(left, el('span', rt.active ? 'active' : 'paused', 'dim mono'));
+          const right = el('span'); right.style.display = 'inline-flex'; right.style.alignItems = 'center'; right.style.gap = '8px'; right.style.flexShrink = '0';
+          right.append(obSparkline(rt.recentStatuses), el('span', rt.active ? 'active' : 'paused', 'dim mono'));
+          head.append(left, right);
           const meta = el('div', null, 'ob-row-meta');
           const agLink = el('button', obAgentName(rt.agentID, rt._instanceId), 'ob-agent-link'); agLink.type = 'button';
-          agLink.addEventListener('click', e => {
-            e.stopPropagation();
-            state.obAgentFilter = rt.agentID;
-            state.obView = 'routines';
-            renderOpenBotWorkspace();
-          });
+          agLink.addEventListener('click', e => { e.stopPropagation(); state.obAgentFilter = rt.agentID; state.obView = 'routines'; renderOpenBotWorkspace(); });
           meta.append(agLink, el('span', ' · ' + obFormatSchedule(rt) + (state.obSelectedInstance === 'all' ? ' · ' + rt._instanceName : '')));
           row.append(head, meta);
-          if (rt.instruction) row.append(el('div', rt.instruction, 'ob-row-snip'));
+          if (rt.lastRunError) row.append(el('div', rt.lastRunError, 'ob-row-snip err-text'));
+          else if (rt.instruction) row.append(el('div', rt.instruction, 'ob-row-snip'));
           row.addEventListener('click', () => {
             state.obSelectedId = key;
             listEl.querySelectorAll('.ob-row').forEach(r => r.classList.toggle('sel', r === row));
@@ -8740,6 +9549,7 @@ enum EmbeddedUIScript {
 
       ['ob-view-tabs', 'ob-mobile-views'].forEach(tid => {
         byId(tid)?.querySelectorAll('button[data-obview]').forEach(b => b.addEventListener('click', () => {
+          obStopDeliveryPoll();
           state.obView = b.dataset.obview;
           state.obSelectedId = null;
           renderOpenBotWorkspace();
@@ -8750,14 +9560,13 @@ enum EmbeddedUIScript {
         state.obActiveOnly = b.dataset.obstatus === 'active';
         renderOpenBotWorkspace();
       }));
-      byId('ob-agent-chip')?.addEventListener('click', () => {
-        state.obAgentFilter = '';
-        renderOpenBotWorkspace();
-      });
-      byId('ob-search')?.addEventListener('input', e => {
-        state.obSearch = e.target.value;
-        renderOpenBotWorkspace();
-      });
+      byId('ob-usage-days')?.querySelectorAll('button[data-obdays]').forEach(b => b.addEventListener('click', () => {
+        state.obUsageDays = Number(b.dataset.obdays) || 30;
+        loadOpenBotUsageOnly();
+      }));
+      byId('ob-new-routine-btn')?.addEventListener('click', () => openRoutineDrawer(null));
+      byId('ob-agent-chip')?.addEventListener('click', () => { state.obAgentFilter = ''; renderOpenBotWorkspace(); });
+      byId('ob-search')?.addEventListener('input', e => { state.obSearch = e.target.value; renderOpenBotWorkspace(); });
       byId('ob-active-only')?.addEventListener('click', () => {
         state.obActiveOnly = !state.obActiveOnly;
         state.obStatusFilter = state.obActiveOnly ? 'active' : 'all';

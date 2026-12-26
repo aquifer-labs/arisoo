@@ -170,6 +170,23 @@ struct ArisooWebTests {
     #expect(html.contains("api('plugins/pin'"))
     #expect(!html.contains(".attn-row > div {"))
     #expect(html.contains(".attn-row > :first-child"))
+    // v0.5.3 Telegram UX/UI fixes + 5-tab OpenBot workspace
+    #expect(html.contains(".sheet-body > .ob-reader"))
+    #expect(html.contains("lb-menu.align-right"))
+    #expect(html.contains("toast-msg"))
+    #expect(html.contains("SELECT doc_id, doc_title, corpus, source_uri, sha256, ingest_status, _loaded_at FROM raw.docs__evidence"))
+    #expect(!html.contains("SELECT document_id, digest, kind FROM raw.docs__evidence"))
+    for view in ["overview", "routines", "agents", "mcp", "usage"] {
+      #expect(html.contains("data-obview=\"\(view)\""))
+    }
+    for route in ["/overview", "/runs?limit=100", "/mcp", "/usage?days=", "/instructions", "/settings", "/profile", "/messages", "/deliveries/", "/pending", "/context/clear"] {
+      #expect(html.contains(route))
+    }
+    #expect(html.contains("ob-spark"))
+    #expect(html.contains("ob-matrix-wrap"))
+    #expect(html.contains("ob-new-routine-btn"))
+    #expect(html.contains("Loading memory graph…"))
+    #expect(html.contains("Loading dreams…"))
 
   }
 
@@ -205,7 +222,7 @@ struct ArisooWebTests {
     #expect(swReply.headers["x-content-type-options"] == "nosniff")
     let sw = String(decoding: swReply.body, as: UTF8.self)
     for required in [
-      "arisoo-shell-v7", "arisoo-api-v2", "SKIP_WAITING", "PURGE_RUNTIME",
+      "arisoo-shell-v8", "arisoo-api-v2", "SKIP_WAITING", "PURGE_RUNTIME",
       "req.method !== 'GET'", "url.origin !== self.location.origin",
       "NEVER_CACHE_PREFIXES", "READ_API_ALLOWLIST",
       "/api/memory", "/api/wiki", "/api/connectors", "/api/semantic", "/api/catalog",

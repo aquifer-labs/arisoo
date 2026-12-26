@@ -121,6 +121,21 @@ public protocol ArisooWebBackend: Sendable {
   func listConnectors() async -> JSONValue
   func connectorAgents(id: String) async throws -> JSONValue
   func connectorRoutines(id: String, agentID: String?) async throws -> JSONValue
+  func connectorOverview(id: String) async throws -> JSONValue
+  func connectorRuns(id: String, routineID: String?, agentID: String?, limit: Int) async throws -> JSONValue
+  func connectorMCP(id: String) async throws -> JSONValue
+  func connectorUsage(id: String, days: Int) async throws -> JSONValue
+  func connectorCreateRoutine(id: String, body: JSONValue) async throws -> JSONValue
+  func connectorUpdateRoutine(id: String, routineID: String, body: JSONValue) async throws -> JSONValue
+  func connectorDeleteRoutine(id: String, routineID: String, agentID: String) async throws -> JSONValue
+  func connectorUpdateAgentSettings(id: String, agentID: String, body: JSONValue) async throws -> JSONValue
+  func connectorUpdateAgentProfile(id: String, agentID: String, body: JSONValue) async throws -> JSONValue
+  func connectorGetAgentInstructions(id: String, agentID: String) async throws -> JSONValue
+  func connectorSetAgentInstructions(id: String, agentID: String, text: String) async throws -> JSONValue
+  func connectorSendAgentMessage(id: String, agentID: String, body: JSONValue) async throws -> JSONValue
+  func connectorGetDelivery(id: String, agentID: String, deliveryID: String) async throws -> JSONValue
+  func connectorGetPending(id: String, agentID: String) async throws -> JSONValue
+  func connectorClearAgentContext(id: String, agentID: String) async throws -> JSONValue
   func graphifySummary() async throws -> JSONValue
 
   // v0.5.1 Official Arisoo Plugin System
@@ -545,6 +560,66 @@ public extension ArisooWebBackend {
   }
 
   func connectorRoutines(id: String, agentID: String?) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorOverview(id: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorRuns(id: String, routineID: String?, agentID: String?, limit: Int) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorMCP(id: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorUsage(id: String, days: Int) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorCreateRoutine(id: String, body: JSONValue) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorUpdateRoutine(id: String, routineID: String, body: JSONValue) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorDeleteRoutine(id: String, routineID: String, agentID: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorUpdateAgentSettings(id: String, agentID: String, body: JSONValue) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorUpdateAgentProfile(id: String, agentID: String, body: JSONValue) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorGetAgentInstructions(id: String, agentID: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorSetAgentInstructions(id: String, agentID: String, text: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorSendAgentMessage(id: String, agentID: String, body: JSONValue) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorGetDelivery(id: String, agentID: String, deliveryID: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorGetPending(id: String, agentID: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorClearAgentContext(id: String, agentID: String) async throws -> JSONValue {
     throw ArisooError.notFound("Connector '\(id)' not found.")
   }
 

@@ -467,18 +467,20 @@ enum EmbeddedUI {
                 </span>
                 <h2 class="side-title" style="margin:0;">OpenBot</h2>
               </div>
-              <span class="ob-ro-pill">Read-Only</span>
+              <span id="ob-mode-badge" class="ob-ro-pill">Read-Only</span>
             </div>
             <div class="mem-facet-lbl">Instances</div>
             <div class="side-list ob-instance-list" id="ob-instances"></div>
             <div class="mem-facet-lbl">Workspace</div>
-            <div class="capsule-group seg ob-view-tabs" id="ob-view-tabs" role="group" aria-label="OpenBot view">
-              <button type="button" class="cap-btn active" data-obview="routines">Routines</button>
-              <button type="button" class="cap-btn" data-obview="agents">Agents</button>
-              <button type="button" class="cap-btn" data-obview="overview">Overview</button>
+            <div class="ob-view-tabs" id="ob-view-tabs" role="group" aria-label="OpenBot view">
+              <button type="button" class="side-item" data-obview="overview">Overview</button>
+              <button type="button" class="side-item active" data-obview="routines">Routines &amp; Runs</button>
+              <button type="button" class="side-item" data-obview="agents">Agents</button>
+              <button type="button" class="side-item" data-obview="mcp">MCP &amp; ACLs</button>
+              <button type="button" class="side-item" data-obview="usage">Usage &amp; Costs</button>
             </div>
             <div class="mem-search-wrap">
-              <input type="search" id="ob-search" class="side-search" placeholder="Search routines or agents..." aria-label="Search OpenBot">
+              <input type="search" id="ob-search" class="side-search" placeholder="Search OpenBot..." aria-label="Search OpenBot">
             </div>
             <button type="button" class="ob-toggle-row" id="ob-active-only" role="switch" aria-checked="false">
               <span>Active Only</span>
@@ -489,16 +491,23 @@ enum EmbeddedUI {
           <div class="ob-center">
             <div class="capsule-bar ob-topbar">
               <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
-                <span id="ob-heading" class="ob-heading">Routines</span>
+                <span id="ob-heading" class="ob-heading">Routines &amp; Runs</span>
                 <span id="ob-count" class="muted num" style="font-size:var(--text-sub);"></span>
                 <div class="capsule-group glass seg ob-status-pills" id="ob-status-pills" role="group" aria-label="Filter routines by status">
                   <button type="button" class="cap-btn active" data-obstatus="all">All</button>
                   <button type="button" class="cap-btn" data-obstatus="active">Active</button>
                   <button type="button" class="cap-btn" data-obstatus="paused">Paused</button>
+                  <button type="button" class="cap-btn" data-obstatus="failed">Failed</button>
+                </div>
+                <div class="capsule-group glass seg ob-usage-pills" id="ob-usage-days" role="group" aria-label="Usage timeframe" hidden>
+                  <button type="button" class="cap-btn" data-obdays="1">24h</button>
+                  <button type="button" class="cap-btn" data-obdays="7">7d</button>
+                  <button type="button" class="cap-btn active" data-obdays="30">30d</button>
                 </div>
                 <button type="button" class="btn capsule sm ob-agent-chip" id="ob-agent-chip" hidden aria-label="Clear agent filter"></button>
               </div>
-              <div style="display:flex;align-items:center;gap:6px;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="btn capsule prominent sm" id="ob-new-routine-btn" hidden>+ New Routine</button>
                 <button type="button" class="btn capsule sm mobile-toggle" id="ob-reader-btn" aria-controls="sheet-panel">Details</button>
                 <button type="button" class="btn capsule sm" id="ob-refresh-btn">Refresh</button>
               </div>
@@ -506,9 +515,11 @@ enum EmbeddedUI {
             <div class="ob-mobile-bar" id="ob-mobile-bar">
               <div id="ob-mobile-inst-lb" class="ob-mobile-inst-lb"></div>
               <div class="capsule-group glass seg ob-mobile-views" id="ob-mobile-views" role="group" aria-label="OpenBot view">
+                <button type="button" class="cap-btn" data-obview="overview">Overview</button>
                 <button type="button" class="cap-btn active" data-obview="routines">Routines</button>
                 <button type="button" class="cap-btn" data-obview="agents">Agents</button>
-                <button type="button" class="cap-btn" data-obview="overview">Overview</button>
+                <button type="button" class="cap-btn" data-obview="mcp">MCP</button>
+                <button type="button" class="cap-btn" data-obview="usage">Usage</button>
               </div>
             </div>
             <div id="ob-list" class="ob-list"></div>
