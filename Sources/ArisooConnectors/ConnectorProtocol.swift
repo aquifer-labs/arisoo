@@ -50,6 +50,23 @@ public struct ConnectorStatus: Sendable, Codable, Equatable {
   public var allowedAgentIDs: [String]
   public var detail: String
   public var checkedAt: Date
+  public var httpAPIConnected: Bool
+  public var mutationsEnabled: Bool
+  public var controlState: String
+
+  public static func isAgentAllowed(_ agentID: String, allowlist: [String]) -> Bool {
+    allowlist.isEmpty || allowlist.contains("*") || allowlist.contains(agentID)
+  }
+
+  public static func computeControlState(
+    mode: ConnectorTransportMode,
+    allowMutations: Bool
+  ) -> (httpAPIConnected: Bool, mutationsEnabled: Bool, controlState: String) {
+    let connected = (mode == .httpAPI)
+    let enabled = connected && allowMutations
+    let state = !connected ? "local_scripts_off" : (enabled ? "live_control" : "mutations_disabled")
+    return (connected, enabled, state)
+  }
 
   public init(
     id: String,
@@ -61,8 +78,12 @@ public struct ConnectorStatus: Sendable, Codable, Equatable {
     allowMutations: Bool,
     allowedAgentIDs: [String],
     detail: String,
-    checkedAt: Date = .now
+    checkedAt: Date = .now,
+    httpAPIConnected: Bool? = nil,
+    mutationsEnabled: Bool? = nil,
+    controlState: String? = nil
   ) {
+    let computed = Self.computeControlState(mode: mode, allowMutations: allowMutations)
     self.id = id
     self.kind = kind
     self.displayName = displayName
@@ -73,6 +94,35 @@ public struct ConnectorStatus: Sendable, Codable, Equatable {
     self.allowedAgentIDs = allowedAgentIDs
     self.detail = detail
     self.checkedAt = checkedAt
+    self.httpAPIConnected = httpAPIConnected ?? computed.httpAPIConnected
+    self.mutationsEnabled = mutationsEnabled ?? computed.mutationsEnabled
+    self.controlState = controlState ?? computed.controlState
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case id, kind, displayName, available, mode, readOnly, allowMutations
+    case allowedAgentIDs, detail, checkedAt
+    case httpAPIConnected, mutationsEnabled, controlState
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let mode = try c.decode(ConnectorTransportMode.self, forKey: .mode)
+    let allowMutations = try c.decode(Bool.self, forKey: .allowMutations)
+    let computed = Self.computeControlState(mode: mode, allowMutations: allowMutations)
+    self.id = try c.decode(String.self, forKey: .id)
+    self.kind = try c.decode(ConnectorKind.self, forKey: .kind)
+    self.displayName = try c.decode(String.self, forKey: .displayName)
+    self.available = try c.decode(Bool.self, forKey: .available)
+    self.mode = mode
+    self.readOnly = try c.decode(Bool.self, forKey: .readOnly)
+    self.allowMutations = allowMutations
+    self.allowedAgentIDs = try c.decode([String].self, forKey: .allowedAgentIDs)
+    self.detail = try c.decode(String.self, forKey: .detail)
+    self.checkedAt = try c.decode(Date.self, forKey: .checkedAt)
+    self.httpAPIConnected = try c.decodeIfPresent(Bool.self, forKey: .httpAPIConnected) ?? computed.httpAPIConnected
+    self.mutationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .mutationsEnabled) ?? computed.mutationsEnabled
+    self.controlState = try c.decodeIfPresent(String.self, forKey: .controlState) ?? computed.controlState
   }
 }
 
@@ -408,31 +458,337 @@ public struct ConnectorWorkflowSummary: Sendable, Codable, Equatable {
   }
 }
 
+public struct ConnectorContextUsage: Sendable, Codable, Equatable {
+  public var usedTokens: Int
+  public var windowTokens: Int
+  public var autoCompactAt: Double?
+  public var estimated: Bool?
+  public var nativeManaged: Bool?
+
+  public init(
+    usedTokens: Int,
+    windowTokens: Int,
+    autoCompactAt: Double? = nil,
+    estimated: Bool? = nil,
+    nativeManaged: Bool? = nil
+  ) {
+    self.usedTokens = usedTokens
+    self.windowTokens = windowTokens
+    self.autoCompactAt = autoCompactAt
+    self.estimated = estimated
+    self.nativeManaged = nativeManaged
+  }
+}
+
 public struct ConnectorThreadSummary: Sendable, Codable, Equatable {
   public var id: String
   public var agentID: String
   public var agentName: String?
   public var title: String
+  public var activeTurnID: String?
+  public var messageCount: Int?
+  public var lastMessagePreview: String?
   public var origin: String?
   public var outcome: String?
   public var updatedAt: String?
+  public var contextUsage: ConnectorContextUsage?
 
   public init(
     id: String,
     agentID: String,
     agentName: String? = nil,
     title: String,
+    activeTurnID: String? = nil,
+    messageCount: Int? = nil,
+    lastMessagePreview: String? = nil,
     origin: String? = nil,
     outcome: String? = nil,
-    updatedAt: String? = nil
+    updatedAt: String? = nil,
+    contextUsage: ConnectorContextUsage? = nil
   ) {
     self.id = id
     self.agentID = agentID
     self.agentName = agentName
     self.title = title
+    self.activeTurnID = activeTurnID
+    self.messageCount = messageCount
+    self.lastMessagePreview = lastMessagePreview
     self.origin = origin
     self.outcome = outcome
     self.updatedAt = updatedAt
+    self.contextUsage = contextUsage
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case id, threadID, agentID, agentName, title, activeTurnID
+    case messageCount, lastMessagePreview, origin, outcome, updatedAt, contextUsage
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.id = try c.decodeIfPresent(String.self, forKey: .id)
+      ?? c.decode(String.self, forKey: .threadID)
+    self.agentID = try c.decode(String.self, forKey: .agentID)
+    self.agentName = try c.decodeIfPresent(String.self, forKey: .agentName)
+    self.title = try c.decode(String.self, forKey: .title)
+    self.activeTurnID = try c.decodeIfPresent(String.self, forKey: .activeTurnID)
+    self.messageCount = try c.decodeIfPresent(Int.self, forKey: .messageCount)
+    self.lastMessagePreview = try c.decodeIfPresent(String.self, forKey: .lastMessagePreview)
+    self.origin = try c.decodeIfPresent(String.self, forKey: .origin)
+    self.outcome = try c.decodeIfPresent(String.self, forKey: .outcome)
+    self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+    self.contextUsage = try c.decodeIfPresent(ConnectorContextUsage.self, forKey: .contextUsage)
+  }
+
+  public func encode(to encoder: any Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(id, forKey: .id)
+    try c.encode(id, forKey: .threadID)
+    try c.encode(agentID, forKey: .agentID)
+    try c.encodeIfPresent(agentName, forKey: .agentName)
+    try c.encode(title, forKey: .title)
+    try c.encodeIfPresent(activeTurnID, forKey: .activeTurnID)
+    try c.encodeIfPresent(messageCount, forKey: .messageCount)
+    try c.encodeIfPresent(lastMessagePreview, forKey: .lastMessagePreview)
+    try c.encodeIfPresent(origin, forKey: .origin)
+    try c.encodeIfPresent(outcome, forKey: .outcome)
+    try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
+    try c.encodeIfPresent(contextUsage, forKey: .contextUsage)
+  }
+}
+
+public struct ConnectorThreadMessage: Sendable, Codable, Equatable {
+  public var id: String
+  public var turnID: String?
+  public var author: String
+  public var status: String
+  public var itemType: String?
+  public var text: String
+  public var createdAt: String
+  public var ordinal: Int
+  public var deliveryID: String?
+  public var deliveryStatus: String?
+  public var attachmentsCount: Int
+  public var hasPlan: Bool
+
+  public init(
+    id: String,
+    turnID: String? = nil,
+    author: String,
+    status: String,
+    itemType: String? = nil,
+    text: String,
+    createdAt: String,
+    ordinal: Int,
+    deliveryID: String? = nil,
+    deliveryStatus: String? = nil,
+    attachmentsCount: Int = 0,
+    hasPlan: Bool = false
+  ) {
+    self.id = id
+    self.turnID = turnID
+    self.author = author
+    self.status = status
+    self.itemType = itemType
+    self.text = text
+    self.createdAt = createdAt
+    self.ordinal = ordinal
+    self.deliveryID = deliveryID
+    self.deliveryStatus = deliveryStatus
+    self.attachmentsCount = attachmentsCount
+    self.hasPlan = hasPlan
+  }
+}
+
+public struct ConnectorThreadTurn: Sendable, Codable, Equatable {
+  public var id: String
+  public var status: String
+  public var startedAt: String
+  public var completedAt: String?
+
+  public init(id: String, status: String, startedAt: String, completedAt: String? = nil) {
+    self.id = id
+    self.status = status
+    self.startedAt = startedAt
+    self.completedAt = completedAt
+  }
+}
+
+public struct ConnectorThreadActivity: Sendable, Codable, Equatable {
+  public var id: String
+  public var turnID: String?
+  public var activityType: String
+  public var summary: String
+  public var createdAt: String
+
+  public init(
+    id: String,
+    turnID: String? = nil,
+    activityType: String,
+    summary: String,
+    createdAt: String
+  ) {
+    self.id = id
+    self.turnID = turnID
+    self.activityType = activityType
+    self.summary = summary
+    self.createdAt = createdAt
+  }
+}
+
+public struct ConnectorThreadFileHistory: Sendable, Codable, Equatable {
+  public var paths: [String]
+  public var folders: [String]
+  public var updatedAt: String?
+
+  public init(paths: [String] = [], folders: [String] = [], updatedAt: String? = nil) {
+    self.paths = paths
+    self.folders = folders
+    self.updatedAt = updatedAt
+  }
+}
+
+public struct ConnectorThreadTranscript: Sendable, Codable, Equatable {
+  public var thread: ConnectorThreadSummary
+  public var messages: [ConnectorThreadMessage]
+  public var turns: [ConnectorThreadTurn]
+  public var activities: [ConnectorThreadActivity]
+  public var fileHistory: ConnectorThreadFileHistory?
+  public var contextUsage: ConnectorContextUsage?
+
+  public init(
+    thread: ConnectorThreadSummary,
+    messages: [ConnectorThreadMessage] = [],
+    turns: [ConnectorThreadTurn] = [],
+    activities: [ConnectorThreadActivity] = [],
+    fileHistory: ConnectorThreadFileHistory? = nil,
+    contextUsage: ConnectorContextUsage? = nil
+  ) {
+    self.thread = thread
+    self.messages = messages
+    self.turns = turns
+    self.activities = activities
+    self.fileHistory = fileHistory
+    self.contextUsage = contextUsage
+  }
+}
+
+public struct ConnectorFlowStep: Sendable, Codable, Equatable {
+  public var stepID: String
+  public var runID: String
+  public var agentID: String
+  public var agentName: String?
+  public var deliveryID: String?
+  public var input: String
+  public var output: String?
+  public var status: String
+  public var error: String?
+  public var createdAt: String
+  public var updatedAt: String
+
+  public init(
+    stepID: String,
+    runID: String,
+    agentID: String,
+    agentName: String? = nil,
+    deliveryID: String? = nil,
+    input: String,
+    output: String? = nil,
+    status: String,
+    error: String? = nil,
+    createdAt: String,
+    updatedAt: String
+  ) {
+    self.stepID = stepID
+    self.runID = runID
+    self.agentID = agentID
+    self.agentName = agentName
+    self.deliveryID = deliveryID
+    self.input = input
+    self.output = output
+    self.status = status
+    self.error = error
+    self.createdAt = createdAt
+    self.updatedAt = updatedAt
+  }
+}
+
+public struct ConnectorRunDetail: Sendable, Codable, Equatable {
+  public var run: ConnectorRoutineRun
+  public var threadID: String?
+  public var flowSteps: [ConnectorFlowStep]
+
+  public init(run: ConnectorRoutineRun, threadID: String? = nil, flowSteps: [ConnectorFlowStep] = []) {
+    self.run = run
+    self.threadID = threadID
+    self.flowSteps = flowSteps
+  }
+}
+
+/// Redacted webhook delivery receipt from `projection_webhook_receipts` (zero secrets).
+public struct ConnectorWebhookReceipt: Sendable, Codable, Equatable {
+  public var id: String
+  public var ownerKind: String
+  public var routineID: String
+  public var deliveryID: String
+  public var eventType: String
+  public var status: String
+  public var reason: String?
+  public var runID: String?
+  public var receivedAt: String
+
+  public init(
+    id: String,
+    ownerKind: String,
+    routineID: String,
+    deliveryID: String,
+    eventType: String,
+    status: String,
+    reason: String? = nil,
+    runID: String? = nil,
+    receivedAt: String
+  ) {
+    self.id = id
+    self.ownerKind = ownerKind
+    self.routineID = routineID
+    self.deliveryID = deliveryID
+    self.eventType = eventType
+    self.status = status
+    self.reason = reason
+    self.runID = runID
+    self.receivedAt = receivedAt
+  }
+}
+
+/// Payload for creating a teammate agent via `POST /v1/agents/{parentAgentId}/agents`.
+public struct ConnectorAgentCreate: Sendable, Codable, Equatable {
+  public var name: String
+  public var description: String
+  public var initialMessage: String
+  public var operationId: String?
+  public var title: String?
+  public var model: String?
+  public var provider: String?
+  public var reasoningEffort: String?
+
+  public init(
+    name: String,
+    description: String,
+    initialMessage: String,
+    operationId: String? = nil,
+    title: String? = nil,
+    model: String? = nil,
+    provider: String? = nil,
+    reasoningEffort: String? = nil
+  ) {
+    self.name = name
+    self.description = description
+    self.initialMessage = initialMessage
+    self.operationId = operationId
+    self.title = title
+    self.model = model
+    self.provider = provider
+    self.reasoningEffort = reasoningEffort
   }
 }
 
@@ -448,6 +804,7 @@ public struct ConnectorOverviewCounts: Sendable, Codable, Equatable {
   public var workflows: Int
   public var agentMemories: Int
   public var followUps: Int
+  public var webhookReceipts: Int
 
   public init(
     agents: Int = 0,
@@ -460,7 +817,8 @@ public struct ConnectorOverviewCounts: Sendable, Codable, Equatable {
     threads: Int = 0,
     workflows: Int = 0,
     agentMemories: Int = 0,
-    followUps: Int = 0
+    followUps: Int = 0,
+    webhookReceipts: Int = 0
   ) {
     self.agents = agents
     self.routines = routines
@@ -473,6 +831,7 @@ public struct ConnectorOverviewCounts: Sendable, Codable, Equatable {
     self.workflows = workflows
     self.agentMemories = agentMemories
     self.followUps = followUps
+    self.webhookReceipts = webhookReceipts
   }
 }
 
@@ -484,7 +843,11 @@ public struct ConnectorOverview: Sendable, Codable, Equatable {
   public var followUpsCount: Int
   public var agentMemoriesCount: Int
   public var threads: [ConnectorThreadSummary]
+  public var webhookReceipts: [ConnectorWebhookReceipt]
+  public var httpAPIConnected: Bool
   public var localScriptsReady: Bool
+  public var mutationsEnabled: Bool
+  public var controlState: String
   public var localScriptsHint: String
 
   public init(
@@ -495,9 +858,17 @@ public struct ConnectorOverview: Sendable, Codable, Equatable {
     followUpsCount: Int = 0,
     agentMemoriesCount: Int = 0,
     threads: [ConnectorThreadSummary] = [],
+    webhookReceipts: [ConnectorWebhookReceipt] = [],
+    httpAPIConnected: Bool? = nil,
     localScriptsReady: Bool,
+    mutationsEnabled: Bool? = nil,
+    controlState: String? = nil,
     localScriptsHint: String
   ) {
+    let computed = ConnectorStatus.computeControlState(
+      mode: status.mode,
+      allowMutations: status.allowMutations
+    )
     self.status = status
     self.counts = counts
     self.messagingConnections = messagingConnections
@@ -505,7 +876,11 @@ public struct ConnectorOverview: Sendable, Codable, Equatable {
     self.followUpsCount = followUpsCount
     self.agentMemoriesCount = agentMemoriesCount
     self.threads = threads
+    self.webhookReceipts = webhookReceipts
+    self.httpAPIConnected = httpAPIConnected ?? computed.httpAPIConnected
     self.localScriptsReady = localScriptsReady
+    self.mutationsEnabled = mutationsEnabled ?? computed.mutationsEnabled
+    self.controlState = controlState ?? computed.controlState
     self.localScriptsHint = localScriptsHint
   }
 }
@@ -853,6 +1228,24 @@ public protocol AgentRuntimeConnector: Sendable {
   func getDelivery(agentID: String, deliveryID: String) async throws -> JSONValue
   func getPending(agentID: String) async throws -> JSONValue
   func clearAgentContext(agentID: String, callerRole: MCPAccessMode) async throws
+
+  // Deep v0.5.4 thread, run flow-step, webhook receipt, trigger, and teammate APIs
+  func listThreads(agentID: String?, limit: Int) async throws -> [ConnectorThreadSummary]
+  func threadTranscript(threadID: String, limit: Int) async throws -> ConnectorThreadTranscript
+  func runDetail(runID: String) async throws -> ConnectorRunDetail
+  func listWebhookReceipts(limit: Int) async throws -> [ConnectorWebhookReceipt]
+  func triggerRoutine(
+    routineID: String,
+    agentID: String?,
+    instruction: String?,
+    clientMessageID: String?,
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue
+  func createAgent(
+    parentAgentID: String,
+    create: ConnectorAgentCreate,
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue
 }
 
 public extension AgentRuntimeConnector {
@@ -861,8 +1254,47 @@ public extension AgentRuntimeConnector {
     return ConnectorOverview(
       status: st,
       counts: ConnectorOverviewCounts(),
-      localScriptsReady: st.mode == .httpAPI && st.allowMutations,
+      httpAPIConnected: st.httpAPIConnected,
+      localScriptsReady: st.mode == .httpAPI,
+      mutationsEnabled: st.mutationsEnabled,
+      controlState: st.controlState,
       localScriptsHint: st.detail
+    )
+  }
+
+  func listThreads(agentID: String?, limit: Int) async throws -> [ConnectorThreadSummary] { [] }
+
+  func threadTranscript(threadID: String, limit: Int) async throws -> ConnectorThreadTranscript {
+    throw ArisooError.notFound("Thread '\(threadID)' not found on connector '\(id)'.")
+  }
+
+  func runDetail(runID: String) async throws -> ConnectorRunDetail {
+    throw ArisooError.notFound("Run '\(runID)' not found on connector '\(id)'.")
+  }
+
+  func listWebhookReceipts(limit: Int) async throws -> [ConnectorWebhookReceipt] { [] }
+
+  func triggerRoutine(
+    routineID: String,
+    agentID: String?,
+    instruction: String?,
+    clientMessageID: String?,
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    throw ConnectorConflictError(
+      code: "unsupported",
+      message: "Connector '\(id)' does not support triggering routines."
+    )
+  }
+
+  func createAgent(
+    parentAgentID: String,
+    create: ConnectorAgentCreate,
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    throw ConnectorConflictError(
+      code: "unsupported",
+      message: "Connector '\(id)' does not support creating teammate agents."
     )
   }
 

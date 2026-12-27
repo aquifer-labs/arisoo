@@ -161,6 +161,34 @@ public struct WikiVault: Sendable {
     public let score: Int
   }
 
+  public struct PageDetail: Codable, Sendable, Equatable {
+    public let path: String
+    public let markdown: String
+    public let title: String
+    public let type: String
+    public let wikilinks: [String]
+    public let backlinks: [String]
+    public let relatedMemoryIDs: [String]
+
+    public init(
+      path: String,
+      markdown: String,
+      title: String,
+      type: String,
+      wikilinks: [String] = [],
+      backlinks: [String] = [],
+      relatedMemoryIDs: [String] = []
+    ) {
+      self.path = path
+      self.markdown = markdown
+      self.title = title
+      self.type = type
+      self.wikilinks = wikilinks
+      self.backlinks = backlinks
+      self.relatedMemoryIDs = relatedMemoryIDs
+    }
+  }
+
   public struct LintIssue: Codable, Sendable, Equatable {
     public let page: String
     public let detail: String
@@ -743,6 +771,68 @@ public struct WikiVault: Sendable {
       throw ArisooError.notFound("Wiki page not found: \(relativePath)")
     }
     return content
+  }
+
+  /// Reads a page together with resolved outgoing `wikilinks`, incoming `backlinks`,
+  /// and linked `relatedMemoryIDs` extracted from frontmatter (`related_memory_ids`,
+  /// `sources`, `evidence_refs`).
+  public func readPageDetail(path relativePath: String) throws -> PageDetail {
+    guard let detail = try rootAnchor.withExistingRootFD({ rootFD -> PageDetail in
+      let markdown = try readPage(rootFD: rootFD, relativePath: relativePath)
+      let targetPage = Self.parsePage(relativePath: relativePath, content: markdown)
+      var allPages: [ParsedPage] = []
+      var bySlug: [String: ParsedPage] = [:]
+      var byTitle: [String: ParsedPage] = [:]
+      for rel in try Self.listMarkdownRelativePaths(rootFD: rootFD, includeNotes: includeNotes) {
+        let raw = rel == relativePath ? markdown : ((try? readPage(rootFD: rootFD, relativePath: rel)) ?? "")
+        guard !raw.isEmpty else { continue }
+        let p = Self.parsePage(relativePath: rel, content: raw)
+        allPages.append(p)
+        bySlug[p.slug.lowercased()] = p
+        byTitle[p.title.precomposedStringWithCanonicalMapping.lowercased()] = p
+      }
+      var outgoing = Set<String>()
+      for link in targetPage.wikilinks {
+        let key = Self.normalizeLinkTarget(link)
+        if let resolved = bySlug[key] ?? byTitle[key], resolved.path != targetPage.path {
+          outgoing.insert(resolved.path)
+        }
+      }
+      var backlinks = Set<String>()
+      let targetSlug = targetPage.slug.lowercased()
+      let targetTitle = targetPage.title.precomposedStringWithCanonicalMapping.lowercased()
+      for other in allPages where other.path != targetPage.path {
+        for link in other.wikilinks {
+          let key = Self.normalizeLinkTarget(link)
+          if key == targetSlug || key == targetTitle {
+            backlinks.insert(other.path)
+            break
+          }
+        }
+      }
+      var relatedMemories = Set<String>()
+      for explicit in targetPage.arrayField("related_memory_ids") where !explicit.isEmpty {
+        relatedMemories.insert(explicit)
+      }
+      for ref in targetPage.arrayField("sources") + targetPage.arrayField("evidence_refs") {
+        let lower = ref.lowercased()
+        if lower.hasPrefix("artesian:") || lower.hasPrefix("memory:") || lower.hasPrefix("node:") {
+          relatedMemories.insert(ref)
+        }
+      }
+      return PageDetail(
+        path: relativePath,
+        markdown: markdown,
+        title: targetPage.title,
+        type: targetPage.typeString,
+        wikilinks: outgoing.sorted(),
+        backlinks: backlinks.sorted(),
+        relatedMemoryIDs: relatedMemories.sorted()
+      )
+    }) else {
+      throw ArisooError.notFound("Wiki page not found: \(relativePath)")
+    }
+    return detail
   }
 
   private func readPage(rootFD: Int32, relativePath: String) throws -> String {

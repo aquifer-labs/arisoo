@@ -740,8 +740,17 @@ extension LiveWebBackend {
       throw ArisooError.notFound("Wiki is disabled in arisoo.toml.")
     }
     let vault = try WikiVault(rootURL: WikiCommand.vaultURL(for: config, tenant: "shared"))
-    let markdown = try vault.readPage(path: path)
-    return .object(["path": .string(path), "markdown": .string(markdown), "unlocked": .bool(true)])
+    let detail = try vault.readPageDetail(path: path)
+    return .object([
+      "path": .string(detail.path),
+      "markdown": .string(detail.markdown),
+      "title": .string(detail.title),
+      "type": .string(detail.type),
+      "wikilinks": .array(detail.wikilinks.map(JSONValue.string)),
+      "backlinks": .array(detail.backlinks.map(JSONValue.string)),
+      "relatedMemoryIDs": .array(detail.relatedMemoryIDs.map(JSONValue.string)),
+      "unlocked": .bool(true),
+    ])
   }
 
   func wikiGraph(unlocked: Bool) async throws -> JSONValue {

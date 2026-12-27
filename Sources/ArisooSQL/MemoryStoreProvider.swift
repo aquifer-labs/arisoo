@@ -799,6 +799,7 @@ public protocol MemoryStoreProvider: Sendable {
   func communities(collections: [String]?) async throws -> [MemoryCommunityReport]
   func telemetry(collections: [String]?) async throws -> MemoryStoreTelemetry
   func invalidateCaches() async
+  func warmCaches() async
   func streamCollectionCounts(collections: [String]?) async throws -> [String: Int]
   func workItems(_ filter: WorkItemQuery) async throws -> WorkItemListResponse
   func workItemDetail(
@@ -824,6 +825,7 @@ public extension MemoryStoreProvider {
   var configuredCollections: [String] { [] }
   var supportsLinkAndRetract: Bool { true }
   func invalidateCaches() async {}
+  func warmCaches() async {}
   func communities(collections: [String]?) async throws -> [MemoryCommunityReport] { [] }
   func retract(
     id: UUID, collection: String?, allowedCollections: [String]?
@@ -1211,7 +1213,7 @@ public enum MemoryGraphBuilder {
       if nodes[fKey] != nil {
         let maxHops = max(1, min(focusHops, 2))
         var adj: [String: Set<String>] = [:]
-        for edge in edges {
+        for edge in edges where edge.kind != "cluster" {
           adj[edge.from, default: []].insert(edge.to)
           adj[edge.to, default: []].insert(edge.from)
         }
@@ -1228,7 +1230,7 @@ public enum MemoryGraphBuilder {
           frontier = nextFrontier
           if frontier.isEmpty { break }
         }
-        edges = edges.filter { keep.contains($0.from) && keep.contains($0.to) }
+        edges = edges.filter { $0.kind != "cluster" && keep.contains($0.from) && keep.contains($0.to) }
         nodes = nodes.filter { keep.contains($0.key) }
       }
     }

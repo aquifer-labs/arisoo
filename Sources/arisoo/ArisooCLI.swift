@@ -655,6 +655,7 @@ struct ArisooCLI {
       allowNonLoopback: config.webAllowNonLoopback
     )
     let bound = try server.start()
+    Task { await backend.memoryStore?.warmCaches() }
     print("Arisoo UI listening on http://\(host):\(bound)")
     try await Task.sleep(for: .seconds(365 * 86_400))
   }
@@ -676,6 +677,7 @@ struct ArisooCLI {
       print("Reconciled \(reconciled) orphaned running job(s) from prior process.")
     }
     let bound = try webServer.start()
+    Task { await webBackend.memoryStore?.warmCaches() }
     await scheduler.start()
     print("Arisoo daemon started (project=\(config.projectName), ui=http://\(config.webHost):\(bound))")
     await waitForShutdownSignal()

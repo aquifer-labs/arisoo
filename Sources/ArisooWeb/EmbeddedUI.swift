@@ -78,6 +78,7 @@ enum EmbeddedUI {
 
       <header id="mobile-topbar" class="mobile-topbar glass" aria-label="Mobile header">
         <div class="mobile-brand">
+          <button type="button" class="btn ghost sm nav-back-btn" id="mobile-back-btn" hidden aria-label="Go back">← Back</button>
           <button type="button" class="brand-home-btn mobile-brand-btn" id="brand-home-mobile" aria-label="Arisoo Home">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="28" height="28" fill="none" role="img" aria-hidden="true"><defs><linearGradient id="am-tile" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FCFDFE"/><stop offset="100%" stop-color="#EBF0F6"/></linearGradient><linearGradient id="am-c1" x1="10" y1="10" x2="48" y2="36" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2F6FD4"/><stop offset="55%" stop-color="#1D56B8"/><stop offset="100%" stop-color="#0047A0"/></linearGradient><linearGradient id="am-c2" x1="12" y1="30" x2="54" y2="54" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2463C7"/><stop offset="55%" stop-color="#1650B0"/><stop offset="100%" stop-color="#003E8F"/></linearGradient><linearGradient id="am-cr" x1="34" y1="10" x2="54" y2="18" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#E04352"/><stop offset="100%" stop-color="#CD2E3A"/></linearGradient><clipPath id="am-clip"><rect x="10" y="10" width="44" height="44" rx="12.5"/></clipPath></defs><rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="url(#am-tile)" stroke="#1C1F26" stroke-opacity="0.10" stroke-width="1"/><g clip-path="url(#am-clip)"><path d="M9 9 L30.0 9 L30.0 16.4 C30.0 19.8 32.8 22.6 36.2 22.6 L55 22.6 L55 31.8 C46.2 31.2 41.8 24.2 32.4 24.2 C22.2 24.2 17.8 35.2 9 36.4 Z" fill="url(#am-c1)"/><path d="M9 45.0 C19.4 43.8 23.6 32.4 33.2 32.4 C42.2 32.4 46.8 38.6 55 39.2 L55 55 L9 55 Z" fill="url(#am-c2)"/><path d="M34.4 10 L54 10 L54 18.2 L36.6 18.2 C35.38 18.2 34.4 17.22 34.4 16.0 Z" fill="url(#am-cr)"/></g></svg>
           </button>
@@ -384,6 +385,10 @@ enum EmbeddedUI {
                       <button type="button" class="cap-btn" id="mg-focus-btn" hidden>Focus</button>
                     </div>
                   </div>
+                  <div class="mem-edge-filters glass seg" id="mg-ego-hops" role="group" aria-label="Ego network hops" hidden>
+                    <button type="button" class="cap-btn active" data-hops="1">1-hop</button>
+                    <button type="button" class="cap-btn" data-hops="2">2-hop</button>
+                  </div>
                 </div>
                 <div class="mem-graph-nav">
                   <button type="button" class="btn capsule sm glass" id="mg-back-all" hidden aria-label="Back to all nodes">
@@ -475,6 +480,7 @@ enum EmbeddedUI {
             <div class="ob-view-tabs" id="ob-view-tabs" role="group" aria-label="OpenBot view">
               <button type="button" class="side-item" data-obview="overview">Overview</button>
               <button type="button" class="side-item active" data-obview="routines">Routines &amp; Runs</button>
+              <button type="button" class="side-item" data-obview="threads">Threads</button>
               <button type="button" class="side-item" data-obview="agents">Agents</button>
               <button type="button" class="side-item" data-obview="mcp">MCP &amp; ACLs</button>
               <button type="button" class="side-item" data-obview="usage">Usage &amp; Costs</button>
@@ -517,6 +523,7 @@ enum EmbeddedUI {
               <div class="capsule-group glass seg ob-mobile-views" id="ob-mobile-views" role="group" aria-label="OpenBot view">
                 <button type="button" class="cap-btn" data-obview="overview">Overview</button>
                 <button type="button" class="cap-btn active" data-obview="routines">Routines</button>
+                <button type="button" class="cap-btn" data-obview="threads">Threads</button>
                 <button type="button" class="cap-btn" data-obview="agents">Agents</button>
                 <button type="button" class="cap-btn" data-obview="mcp">MCP</button>
                 <button type="button" class="cap-btn" data-obview="usage">Usage</button>

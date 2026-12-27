@@ -136,6 +136,12 @@ public protocol ArisooWebBackend: Sendable {
   func connectorGetDelivery(id: String, agentID: String, deliveryID: String) async throws -> JSONValue
   func connectorGetPending(id: String, agentID: String) async throws -> JSONValue
   func connectorClearAgentContext(id: String, agentID: String) async throws -> JSONValue
+  func connectorThreads(id: String, agentID: String?, limit: Int) async throws -> JSONValue
+  func connectorThreadTranscript(id: String, threadID: String, limit: Int) async throws -> JSONValue
+  func connectorRunDetail(id: String, runID: String) async throws -> JSONValue
+  func connectorWebhooks(id: String, limit: Int) async throws -> JSONValue
+  func connectorTriggerRoutine(id: String, routineID: String, body: JSONValue) async throws -> JSONValue
+  func connectorCreateAgent(id: String, parentAgentID: String, body: JSONValue) async throws -> JSONValue
   func graphifySummary() async throws -> JSONValue
 
   // v0.5.1 Official Arisoo Plugin System
@@ -620,6 +626,30 @@ public extension ArisooWebBackend {
   }
 
   func connectorClearAgentContext(id: String, agentID: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorThreads(id: String, agentID: String?, limit: Int) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorThreadTranscript(id: String, threadID: String, limit: Int) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorRunDetail(id: String, runID: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorWebhooks(id: String, limit: Int) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorTriggerRoutine(id: String, routineID: String, body: JSONValue) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorCreateAgent(id: String, parentAgentID: String, body: JSONValue) async throws -> JSONValue {
     throw ArisooError.notFound("Connector '\(id)' not found.")
   }
 

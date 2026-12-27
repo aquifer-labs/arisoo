@@ -869,7 +869,7 @@ private struct HTTPRequest {
         let ns = queryItems.first { $0.name == "namespace" }?.value
         let q = queryItems.first { $0.name == "q" }?.value ?? ""
         let focus = queryItems.first { $0.name == "focus" }?.value.flatMap(UUID.init(uuidString:))
-        let hops = queryItems.first { $0.name == "hops" }?.value.flatMap(Self.decimal) ?? 1
+        let hops = queryItems.first { $0.name == "ego_hops" || $0.name == "hops" }?.value.flatMap(Self.decimal) ?? 1
         let sharedTags = queryItems.first { $0.name == "shared_tags" }?.value == "1"
         let clustersParam = queryItems.first { $0.name == "clusters" }?.value
         let includeClusters: Bool? = clustersParam.flatMap {
@@ -1492,15 +1492,44 @@ private struct HTTPRequest {
         try require("GET")
         let days = max(1, min(queryItems.first { $0.name == "days" }?.value.flatMap(Self.decimal) ?? 30, 365))
         return try await .json(backend.connectorUsage(id: connectorID, days: days))
+      case "threads":
+        try require("GET")
+        let agentID = queryItems.first { $0.name == "agent_id" }?.value
+        let limit = max(1, min(queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 50, 200))
+        return try await .json(backend.connectorThreads(id: connectorID, agentID: agentID, limit: limit))
+      case "webhooks":
+        try require("GET")
+        let limit = max(1, min(queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 50, 200))
+        return try await .json(backend.connectorWebhooks(id: connectorID, limit: limit))
       default:
         throw HTTPFailure(404, "Route not found.")
       }
+    }
+
+    if segments.count == 6, resource == "threads" {
+      try require("GET")
+      let tid = try Self.safeConnectorSegment(segments[5])
+      let limit = max(1, min(queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 80, 200))
+      return try await .json(backend.connectorThreadTranscript(id: connectorID, threadID: tid, limit: limit))
+    }
+
+    if segments.count == 6, resource == "runs" {
+      try require("GET")
+      let runID = try Self.safeConnectorSegment(segments[5])
+      return try await .json(backend.connectorRunDetail(id: connectorID, runID: runID))
     }
 
     if segments.count == 6, resource == "routines" {
       try require("POST")
       let rid = try Self.safeConnectorSegment(segments[5])
       return try await .json(backend.connectorUpdateRoutine(id: connectorID, routineID: rid, body: parseJSONBody()))
+    }
+
+    if segments.count == 7, resource == "routines", segments[6] == "trigger" {
+      try require("POST")
+      let rid = try Self.safeConnectorSegment(segments[5])
+      let payload = body.isEmpty ? JSONValue.object([:]) : try parseJSONBody()
+      return try await .json(backend.connectorTriggerRoutine(id: connectorID, routineID: rid, body: payload))
     }
 
     if segments.count == 7, resource == "routines", segments[6] == "delete" {
@@ -1542,6 +1571,9 @@ private struct HTTPRequest {
         case "pending":
           try require("GET")
           return try await .json(backend.connectorGetPending(id: connectorID, agentID: aid))
+        case "agents":
+          try require("POST")
+          return try await .json(backend.connectorCreateAgent(id: connectorID, parentAgentID: aid, body: parseJSONBody()))
         default:
           throw HTTPFailure(404, "Route not found.")
         }

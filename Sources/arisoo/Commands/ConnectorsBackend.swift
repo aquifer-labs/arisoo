@@ -292,4 +292,76 @@ extension LiveWebBackend {
     try await resolveConnector(id).clearAgentContext(agentID: agentID, callerRole: .admin)
     return .object(["ok": .bool(true), "cleared": .bool(true)])
   }
+
+  func connectorThreads(id: String, agentID: String?, limit: Int) async throws -> JSONValue {
+    let threads = try await resolveConnector(id).listThreads(agentID: agentID, limit: limit)
+    return .object([
+      "connector_id": .string(id),
+      "threads": try encodeConnectorJSON(threads),
+    ])
+  }
+
+  func connectorThreadTranscript(id: String, threadID: String, limit: Int) async throws -> JSONValue {
+    let transcript = try await resolveConnector(id).threadTranscript(threadID: threadID, limit: limit)
+    var obj = try encodeConnectorJSON(transcript).objectValue ?? [:]
+    obj["connector_id"] = .string(id)
+    return .object(obj)
+  }
+
+  func connectorRunDetail(id: String, runID: String) async throws -> JSONValue {
+    let detail = try await resolveConnector(id).runDetail(runID: runID)
+    var obj = try encodeConnectorJSON(detail).objectValue ?? [:]
+    obj["connector_id"] = .string(id)
+    return .object(obj)
+  }
+
+  func connectorWebhooks(id: String, limit: Int) async throws -> JSONValue {
+    let receipts = try await resolveConnector(id).listWebhookReceipts(limit: limit)
+    return .object([
+      "connector_id": .string(id),
+      "receipts": try encodeConnectorJSON(receipts),
+    ])
+  }
+
+  func connectorTriggerRoutine(id: String, routineID: String, body: JSONValue) async throws -> JSONValue {
+    let o = body.objectValue ?? [:]
+    let result = try await resolveConnector(id).triggerRoutine(
+      routineID: routineID,
+      agentID: o["agentID"]?.stringValue ?? o["agent_id"]?.stringValue,
+      instruction: o["instruction"]?.stringValue,
+      clientMessageID: o["clientMessageId"]?.stringValue,
+      callerRole: .admin
+    )
+    var obj = result.objectValue ?? [:]
+    obj["connector_id"] = .string(id)
+    return .object(obj)
+  }
+
+  func connectorCreateAgent(id: String, parentAgentID: String, body: JSONValue) async throws -> JSONValue {
+    guard let o = body.objectValue,
+      let name = o["name"]?.stringValue,
+      let description = o["description"]?.stringValue,
+      let initialMessage = o["initialMessage"]?.stringValue ?? o["task"]?.stringValue
+    else {
+      throw ArisooError.invalidData("Expected name, description, and initialMessage (or task).")
+    }
+    let created = try await resolveConnector(id).createAgent(
+      parentAgentID: parentAgentID,
+      create: ConnectorAgentCreate(
+        name: name,
+        description: description,
+        initialMessage: initialMessage,
+        operationId: o["operationId"]?.stringValue,
+        title: o["title"]?.stringValue,
+        model: o["model"]?.stringValue,
+        provider: o["provider"]?.stringValue,
+        reasoningEffort: o["reasoningEffort"]?.stringValue
+      ),
+      callerRole: .admin
+    )
+    return .object([
+      "connector_id": .string(id),
+      "agent": created,
+    ])
+  }
 }

@@ -45,7 +45,7 @@ enum PWAAssets {
   }
 
   static let serviceWorkerJS: String = #"""
-    const CACHE_NAME = 'arisoo-shell-v8';
+    const CACHE_NAME = 'arisoo-shell-v9';
     const API_CACHE_NAME = 'arisoo-api-v2';
     const SHELL_URLS = [
       '/',

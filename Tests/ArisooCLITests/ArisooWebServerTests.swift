@@ -67,6 +67,24 @@ private struct MockSSEBackend: ArisooWebBackend {
   func connectorOverview(id: String) async throws -> JSONValue {
     throw ConnectorConflictError(code: "local_scripts_unavailable", message: "Enable Local scripts")
   }
+  func connectorThreads(id: String, agentID: String?, limit: Int) async throws -> JSONValue {
+    .object(["connector_id": .string(id), "threads": .array([]), "limit": .integer(Int64(limit))])
+  }
+  func connectorThreadTranscript(id: String, threadID: String, limit: Int) async throws -> JSONValue {
+    .object(["connector_id": .string(id), "threadID": .string(threadID), "limit": .integer(Int64(limit))])
+  }
+  func connectorRunDetail(id: String, runID: String) async throws -> JSONValue {
+    .object(["connector_id": .string(id), "runID": .string(runID)])
+  }
+  func connectorWebhooks(id: String, limit: Int) async throws -> JSONValue {
+    .object(["connector_id": .string(id), "receipts": .array([])])
+  }
+  func connectorTriggerRoutine(id: String, routineID: String, body: JSONValue) async throws -> JSONValue {
+    .object(["connector_id": .string(id), "routineId": .string(routineID), "status": .string("queued")])
+  }
+  func connectorCreateAgent(id: String, parentAgentID: String, body: JSONValue) async throws -> JSONValue {
+    .object(["connector_id": .string(id), "parentAgentID": .string(parentAgentID)])
+  }
 }
 
 @Suite("Arisoo Web Server SSE & Connector Conflicts v0.5.3")
@@ -116,5 +134,31 @@ struct ArisooWebServerTests {
     #expect(http.statusCode == 409)
     let obj = try JSONValue.parse(data: data).objectValue
     #expect(obj?["code"]?.stringValue == "local_scripts_unavailable")
+
+    // 3. Verify deep OpenBot v0.5.4 routes dispatch cleanly.
+    for path in [
+      "/api/connectors/openbot/threads?limit=25",
+      "/api/connectors/openbot/threads/thr-1?limit=40",
+      "/api/connectors/openbot/runs/run-2",
+      "/api/connectors/openbot/webhooks?limit=15",
+    ] {
+      let (d, r) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+      #expect((r as? HTTPURLResponse)?.statusCode == 200)
+      #expect((try JSONValue.parse(data: d).objectValue)?["connector_id"]?.stringValue == "openbot")
+    }
+    var trigReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/connectors/openbot/routines/rt-1/trigger")!)
+    trigReq.httpMethod = "POST"
+    trigReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    let (td, tr) = try await URLSession.shared.data(for: trigReq)
+    #expect((tr as? HTTPURLResponse)?.statusCode == 200)
+    #expect((try JSONValue.parse(data: td).objectValue)?["routineId"]?.stringValue == "rt-1")
+
+    var createReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/connectors/openbot/agents/agent-1/agents")!)
+    createReq.httpMethod = "POST"
+    createReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    createReq.httpBody = Data(#"{"name":"Helper","description":"Ops","initialMessage":"hi"}"#.utf8)
+    let (cd, cr) = try await URLSession.shared.data(for: createReq)
+    #expect((cr as? HTTPURLResponse)?.statusCode == 200)
+    #expect((try JSONValue.parse(data: cd).objectValue)?["parentAgentID"]?.stringValue == "agent-1")
   }
 }

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 /// Aggregated state/dream/tier summary for memory telemetry.
 public struct MemoryTelemetrySummary: Sendable, Codable, Equatable {
@@ -427,6 +428,18 @@ public struct ArtesianHarnessTelemetry: Sendable, Codable, Equatable {
   public var skipCalls: Int
   public var rejectCalls: Int
   public var capabilityStatus: String?
+  public var diagnostic: Bool?
+
+  /// True for synthetic probe/verification harnesses so UI can hide noise by default.
+  public static func isDiagnosticHarness(_ name: String) -> Bool {
+    let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let exact: Set<String> = [
+      "check", "probe", "qa", "telemt-ops", "verifier-e2e", "fleet-auditor",
+    ]
+    if exact.contains(lower) { return true }
+    let prefixes = ["verify-", "qa-", "probe-", "smoke-", "test-", "e2e-"]
+    return prefixes.contains { lower.hasPrefix($0) }
+  }
 
   public init(
     sessionsTotal: Int = 0,
@@ -438,7 +451,8 @@ public struct ArtesianHarnessTelemetry: Sendable, Codable, Equatable {
     markUsedCalls: Int = 0,
     skipCalls: Int = 0,
     rejectCalls: Int = 0,
-    capabilityStatus: String? = nil
+    capabilityStatus: String? = nil,
+    diagnostic: Bool? = nil
   ) {
     self.sessionsTotal = sessionsTotal
     self.sessionsTriggered = sessionsTriggered
@@ -450,6 +464,7 @@ public struct ArtesianHarnessTelemetry: Sendable, Codable, Equatable {
     self.skipCalls = skipCalls
     self.rejectCalls = rejectCalls
     self.capabilityStatus = capabilityStatus
+    self.diagnostic = diagnostic
   }
 
   enum CodingKeys: String, CodingKey {
@@ -463,6 +478,7 @@ public struct ArtesianHarnessTelemetry: Sendable, Codable, Equatable {
     case skipCalls = "skip_calls"
     case rejectCalls = "reject_calls"
     case capabilityStatus = "capability_status"
+    case diagnostic
   }
 }
 
@@ -791,9 +807,35 @@ public enum ArtesianTelemetryReader {
     )
   }
 
+  private static let fileCache = OSAllocatedUnfairLock<[String: CachedFileEntry]>(initialState: [:])
+
+  private struct CachedFileEntry: Sendable {
+    let mtime: Int
+    let size: Int
+    let data: Data
+  }
+
+  private static func readCachedData(at url: URL, maxBytes: Int) -> Data? {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+      let size = (attrs[.size] as? NSNumber)?.intValue,
+      size <= maxBytes
+    else { return nil }
+    let mtime = (attrs[.modificationDate] as? Date).map { Int($0.timeIntervalSince1970 * 1000) } ?? 0
+    let key = url.path
+    if let hit = fileCache.withLock({ $0[key] }), hit.mtime == mtime && hit.size == size {
+      return hit.data
+    }
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    fileCache.withLock { dict in
+      if dict.count > 32 { dict.removeAll() }
+      dict[key] = CachedFileEntry(mtime: mtime, size: size, data: data)
+    }
+    return data
+  }
+
   public static func readTokenSavings(in directory: URL = defaultDirectory) -> ArtesianTokenSavings {
     let url = directory.appendingPathComponent("token_savings.json")
-    guard let data = try? Data(contentsOf: url), data.count <= 4 * 1024 * 1024 else {
+    guard let data = readCachedData(at: url, maxBytes: 4 * 1024 * 1024) else {
       return ArtesianTokenSavings(available: false)
     }
     return parseTokenSavings(data: data)
@@ -909,11 +951,7 @@ public enum ArtesianTelemetryReader {
     recentLimit: Int = 30
   ) -> ArtesianQualifySummary {
     let url = directory.appendingPathComponent("qualify.jsonl")
-    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-      let size = (attrs[.size] as? NSNumber)?.intValue,
-      size <= 8 * 1024 * 1024,
-      let data = try? Data(contentsOf: url)
-    else {
+    guard let data = readCachedData(at: url, maxBytes: 8 * 1024 * 1024) else {
       return ArtesianQualifySummary(available: false, redacted: redactPrivateDetails)
     }
     return parseQualifySummary(data: data, redactPrivateDetails: redactPrivateDetails, recentLimit: recentLimit)
@@ -1054,7 +1092,7 @@ public enum ArtesianTelemetryReader {
 
   public static func readTelemetryV2(in directory: URL = defaultDirectory) -> ArtesianTelemetryV2 {
     let url = directory.appendingPathComponent("telemetry_v2.json")
-    guard let data = try? Data(contentsOf: url), data.count <= 4 * 1024 * 1024 else {
+    guard let data = readCachedData(at: url, maxBytes: 4 * 1024 * 1024) else {
       return ArtesianTelemetryV2(available: false)
     }
     return parseTelemetryV2(data: data)
@@ -1080,9 +1118,10 @@ public enum ArtesianTelemetryReader {
           readCallsWithHits: intValue(hd["read_calls_with_hits"]),
           writeCalls: intValue(hd["write_calls"]),
           markUsedCalls: intValue(hd["mark_used_calls"]),
-          skipCalls: intValue(hd["skip_calls"]),
-          rejectCalls: intValue(hd["reject_calls"]),
-          capabilityStatus: (hd["capability_status"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+          skipCalls: intValue(hd["skip_calls"] ?? hd["hook_skipped"]),
+          rejectCalls: intValue(hd["reject_calls"] ?? hd["write_rejected_qualify"]),
+          capabilityStatus: (hd["capability_status"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+          diagnostic: ArtesianHarnessTelemetry.isDiagnosticHarness(name) ? true : nil
         )
       }
     }
@@ -1096,6 +1135,16 @@ public enum ArtesianTelemetryReader {
           count: intValue(ld["count"])
         )
       }
+    } else if obj["hook_latency_ms_p50"] != nil || obj["hook_latency_ms_p95"] != nil {
+      let p50 = (obj["hook_latency_ms_p50"] is NSNull) ? nil : doubleValue(obj["hook_latency_ms_p50"])
+      let p95 = (obj["hook_latency_ms_p95"] is NSNull) ? nil : doubleValue(obj["hook_latency_ms_p95"])
+      if p50 != nil || p95 != nil {
+        hookLatencies["all"] = ArtesianHookLatency(
+          p50Ms: p50,
+          p95Ms: p95,
+          count: intValue(obj["hook_invocations"])
+        )
+      }
     }
     let ratio: Double?
     if obj["recall_to_use_ratio"] == nil || obj["recall_to_use_ratio"] is NSNull {
@@ -1106,7 +1155,8 @@ public enum ArtesianTelemetryReader {
     let backlog: Int? = (obj["candidate_queue_backlog"] == nil || obj["candidate_queue_backlog"] is NSNull)
       ? nil
       : intValue(obj["candidate_queue_backlog"])
-    let genAt = (obj["generated_at"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    let genAt = ((obj["generated_at"] as? String) ?? (obj["last_ts"] as? String))
+      .flatMap { $0.isEmpty ? nil : $0 }
     return ArtesianTelemetryV2(
       available: true,
       byHarness: byHarness,
@@ -1114,8 +1164,8 @@ public enum ArtesianTelemetryReader {
       readCallsWithHits: intValue(obj["read_calls_with_hits"]),
       markUsedCalls: intValue(obj["mark_used_calls"]),
       writeCalls: intValue(obj["write_calls"]),
-      skipCalls: intValue(obj["skip_calls"]),
-      rejectCalls: intValue(obj["reject_calls"]),
+      skipCalls: intValue(obj["skip_calls"] ?? obj["hook_skipped"]),
+      rejectCalls: intValue(obj["reject_calls"] ?? obj["write_rejected_qualify"]),
       tokensCorpusBaseline: intValue(obj["tokens_corpus_baseline"]),
       hookLatencies: hookLatencies,
       candidateQueueBacklog: backlog,
@@ -1129,11 +1179,7 @@ public enum ArtesianTelemetryReader {
     recentLimit: Int = 25
   ) -> ArtesianLifecycleEvents {
     let url = directory.appendingPathComponent("eviction.jsonl")
-    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-      let size = (attrs[.size] as? NSNumber)?.intValue,
-      size <= 8 * 1024 * 1024,
-      let data = try? Data(contentsOf: url)
-    else {
+    guard let data = readCachedData(at: url, maxBytes: 8 * 1024 * 1024) else {
       return ArtesianLifecycleEvents(available: false, redacted: redactPrivateDetails)
     }
     return parseLifecycleEvents(

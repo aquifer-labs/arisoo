@@ -186,7 +186,31 @@ struct ArisooWebTests {
     #expect(html.contains("ob-matrix-wrap"))
     #expect(html.contains("ob-new-routine-btn"))
     #expect(html.contains("Loading memory graph…"))
-    #expect(html.contains("Loading dreams…"))
+    #expect(!html.contains("rail-plugin-badge"))
+    // v0.5.4 PWA, Graph ResizeObserver, Decoupled Memory, Wiki & Deep OpenBot
+    #expect(html.contains("mobile-back-btn"))
+    #expect(html.contains("ResizeObserver"))
+    #expect(html.contains("ego_hops"))
+    #expect(html.contains("mg-ego-hops"))
+    #expect(html.contains("Show diagnostic"))
+    #expect(html.contains("skel-card"))
+    #expect(html.contains("display-mode: standalone"))
+    #expect(html.contains("100lvh"))
+    #expect(html.contains("backdrop-filter: none !important"))
+    #expect(html.contains("relatedMemoryIDs"))
+    #expect(html.contains("backlinks"))
+    #expect(html.contains("data-obview=\"threads\""))
+    #expect(html.contains("/threads?limit=50"))
+    #expect(html.contains("/threads/"))
+    #expect(html.contains("/runs/"))
+    #expect(html.contains("/trigger"))
+    #expect(html.contains("live_control"))
+    #expect(html.contains("mutations_disabled"))
+    #expect(html.contains("local_scripts_off"))
+    #expect(html.contains("webhookReceipts"))
+    #expect(html.contains("Run Now"))
+    #expect(html.contains("+ Teammate"))
+    #expect(html.contains("Filter: "))
 
   }
 
@@ -222,7 +246,7 @@ struct ArisooWebTests {
     #expect(swReply.headers["x-content-type-options"] == "nosniff")
     let sw = String(decoding: swReply.body, as: UTF8.self)
     for required in [
-      "arisoo-shell-v8", "arisoo-api-v2", "SKIP_WAITING", "PURGE_RUNTIME",
+      "arisoo-shell-v9", "arisoo-api-v2", "SKIP_WAITING", "PURGE_RUNTIME",
       "req.method !== 'GET'", "url.origin !== self.location.origin",
       "NEVER_CACHE_PREFIXES", "READ_API_ALLOWLIST",
       "/api/memory", "/api/wiki", "/api/connectors", "/api/semantic", "/api/catalog",

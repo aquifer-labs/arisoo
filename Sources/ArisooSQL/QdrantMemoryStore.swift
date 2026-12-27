@@ -43,14 +43,26 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   }
 
   public static let defaultCacheTTL: TimeInterval = ArisooConstants.defaultCacheTTL
+  public static let defaultSWRFreshTTL: TimeInterval = 30
+  public static let defaultSWRStaleTTL: TimeInterval = 600
+
+  private struct SWREntry<Value: Sendable>: Sendable {
+    let fetchedAt: Date
+    let value: Value
+  }
 
   private let session: URLSession
   private var cache: [CacheKey: PointRef] = [:]
   private var tierSampleCache: [String: TierSampleCache] = [:]
   private let cacheTTL: TimeInterval
-  private let telemetryCache: TTLMemoryCache<String, MemoryStoreTelemetry>
+  private let swrFreshTTL: TimeInterval
+  private let swrStaleTTL: TimeInterval
+  private var cacheGeneration: UInt64 = 0
+  private var telemetrySWR: [String: SWREntry<MemoryStoreTelemetry>] = [:]
+  private var facetsSWR: [String: SWREntry<MemoryFacets>] = [:]
+  private var inFlightTelemetryRefresh: [String: Task<Void, Never>] = [:]
+  private var inFlightFacetsRefresh: [String: Task<Void, Never>] = [:]
   private let workItemsCache: TTLMemoryCache<WorkItemsCacheKey, WorkItemListResponse>
-  private let facetsCache: TTLMemoryCache<String, MemoryFacets>
   private let communitiesCache: TTLMemoryCache<String, [MemoryCommunityReport]>
 
   public nonisolated var configuredCollections: [String] { collections }
@@ -66,6 +78,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     allowLoopbackHTTP: Bool = false,
     timeoutSeconds: TimeInterval = 20,
     cacheTTL: TimeInterval = QdrantMemoryStore.defaultCacheTTL,
+    swrFreshTTL: TimeInterval = QdrantMemoryStore.defaultSWRFreshTTL,
+    swrStaleTTL: TimeInterval = QdrantMemoryStore.defaultSWRStaleTTL,
     session: URLSession? = nil
   ) {
     self.baseURL = baseURL
@@ -74,10 +88,9 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     self.apiKeyFile = apiKeyFile
     self.cliCommand = cliCommand
     self.cacheTTL = cacheTTL
-    let heavyTTL = max(cacheTTL, 60)
-    self.telemetryCache = TTLMemoryCache(ttl: heavyTTL)
+    self.swrFreshTTL = max(0, swrFreshTTL)
+    self.swrStaleTTL = max(self.swrFreshTTL, swrStaleTTL)
     self.workItemsCache = TTLMemoryCache(ttl: cacheTTL)
-    self.facetsCache = TTLMemoryCache(ttl: heavyTTL)
     self.communitiesCache = TTLMemoryCache(ttl: cacheTTL)
     self.urlPolicy = WorkItemURLValidator.Policy(
       allowedOrigins: allowedOrigins,
@@ -255,10 +268,49 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let targetCols = resolvedCollections(requested).sorted()
     let cacheKey = targetCols.joined(separator: "\u{1F}")
     let now = Date()
-    if let cached = facetsCache.get(cacheKey, now: now) {
-      return cached
+    if let entry = facetsSWR[cacheKey] {
+      let age = now.timeIntervalSince(entry.fetchedAt)
+      if age < swrFreshTTL {
+        return entry.value
+      }
+      if age < swrStaleTTL {
+        scheduleFacetsRefresh(cacheKey: cacheKey, targetCols: targetCols)
+        return entry.value
+      }
     }
+    let gen = cacheGeneration
+    let result = try await fetchFacets(targetCols: targetCols)
+    if gen == cacheGeneration {
+      facetsSWR[cacheKey] = SWREntry(fetchedAt: Date(), value: result)
+    }
+    return result
+  }
 
+  private func scheduleFacetsRefresh(cacheKey: String, targetCols: [String]) {
+    guard inFlightFacetsRefresh[cacheKey] == nil else { return }
+    let gen = cacheGeneration
+    inFlightFacetsRefresh[cacheKey] = Task { [weak self] in
+      guard let self else { return }
+      if let refreshed = try? await self.fetchFacets(targetCols: targetCols) {
+        await self.storeFacetsRefresh(cacheKey: cacheKey, value: refreshed, expectedGeneration: gen)
+      } else {
+        await self.clearFacetsInFlight(cacheKey: cacheKey, expectedGeneration: gen)
+      }
+    }
+  }
+
+  private func storeFacetsRefresh(cacheKey: String, value: MemoryFacets, expectedGeneration: UInt64) {
+    guard expectedGeneration == cacheGeneration else { return }
+    facetsSWR[cacheKey] = SWREntry(fetchedAt: Date(), value: value)
+    inFlightFacetsRefresh.removeValue(forKey: cacheKey)
+  }
+
+  private func clearFacetsInFlight(cacheKey: String, expectedGeneration: UInt64) {
+    guard expectedGeneration == cacheGeneration else { return }
+    inFlightFacetsRefresh.removeValue(forKey: cacheKey)
+  }
+
+  private func fetchFacets(targetCols: [String]) async throws -> MemoryFacets {
     let apiKey = resolveAPIKey()
     let baseFilter = Self.buildQdrantFilter(
       namespace: nil, tag: nil, recordKind: nil, state: "all", textQuery: nil
@@ -327,7 +379,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         .map { $0 }
     }
 
-    let result = MemoryFacets(
+    return MemoryFacets(
       total: total,
       collections: colBuckets.sorted { $0.value < $1.value },
       namespaces: toBuckets(nsMap, limit: 120).map {
@@ -340,8 +392,6 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       recordKinds: toBuckets(kindMap, limit: 20),
       states: toBuckets(stateMap, limit: 10)
     )
-    facetsCache.set(cacheKey, value: result, now: now)
-    return result
   }
 
   public func getItem(
@@ -419,6 +469,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       collection: collection, pointID: .string(idSource), rawGenerationID: idSource, rawProject: nil, entry: entry
     )
     invalidateTTLCaches()
+    clearSWRCaches()
     tierSampleCache.removeValue(forKey: collection)
     return entry
   }
@@ -512,6 +563,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       collection: ref.collection, pointID: ref.pointID, rawGenerationID: nextGenID, rawProject: storedProject, entry: updated
     )
     invalidateTTLCaches()
+    clearSWRCaches()
     tierSampleCache.removeValue(forKey: ref.collection)
     return updated
   }
@@ -555,15 +607,31 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   }
 
   public nonisolated func invalidateTTLCaches() {
-    telemetryCache.removeAll()
     workItemsCache.removeAll()
-    facetsCache.removeAll()
     communitiesCache.removeAll()
+  }
+
+  private func clearSWRCaches() {
+    cacheGeneration &+= 1
+    telemetrySWR.removeAll()
+    facetsSWR.removeAll()
+    for task in inFlightTelemetryRefresh.values { task.cancel() }
+    inFlightTelemetryRefresh.removeAll()
+    for task in inFlightFacetsRefresh.values { task.cancel() }
+    inFlightFacetsRefresh.removeAll()
   }
 
   public func invalidateCaches() async {
     invalidateTTLCaches()
+    clearSWRCaches()
     tierSampleCache.removeAll()
+  }
+
+  /// Concurrently pre-warms facets and telemetry SWR caches on startup.
+  public func warmCaches() async {
+    async let f: MemoryFacets? = try? facets(collections: nil)
+    async let t: MemoryStoreTelemetry? = try? telemetry(collections: nil)
+    _ = await (f, t)
   }
 
   private struct CollectionTelemetrySnapshot: Sendable {
@@ -586,10 +654,51 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let targetCols = resolvedCollections(requested).sorted()
     let cacheKey = targetCols.joined(separator: "\u{1F}")
     let now = Date()
-    if let cached = telemetryCache.get(cacheKey, now: now) {
-      return cached
+    if let entry = telemetrySWR[cacheKey] {
+      let age = now.timeIntervalSince(entry.fetchedAt)
+      if age < swrFreshTTL {
+        return entry.value
+      }
+      if age < swrStaleTTL {
+        scheduleTelemetryRefresh(cacheKey: cacheKey, targetCols: targetCols)
+        return entry.value
+      }
     }
+    let gen = cacheGeneration
+    let result = try await fetchTelemetry(targetCols: targetCols, now: now)
+    if gen == cacheGeneration {
+      telemetrySWR[cacheKey] = SWREntry(fetchedAt: Date(), value: result)
+    }
+    return result
+  }
 
+  private func scheduleTelemetryRefresh(cacheKey: String, targetCols: [String]) {
+    guard inFlightTelemetryRefresh[cacheKey] == nil else { return }
+    let gen = cacheGeneration
+    inFlightTelemetryRefresh[cacheKey] = Task { [weak self] in
+      guard let self else { return }
+      if let refreshed = try? await self.fetchTelemetry(targetCols: targetCols, now: Date()) {
+        await self.storeTelemetryRefresh(cacheKey: cacheKey, value: refreshed, expectedGeneration: gen)
+      } else {
+        await self.clearTelemetryInFlight(cacheKey: cacheKey, expectedGeneration: gen)
+      }
+    }
+  }
+
+  private func storeTelemetryRefresh(
+    cacheKey: String, value: MemoryStoreTelemetry, expectedGeneration: UInt64
+  ) {
+    guard expectedGeneration == cacheGeneration else { return }
+    telemetrySWR[cacheKey] = SWREntry(fetchedAt: Date(), value: value)
+    inFlightTelemetryRefresh.removeValue(forKey: cacheKey)
+  }
+
+  private func clearTelemetryInFlight(cacheKey: String, expectedGeneration: UInt64) {
+    guard expectedGeneration == cacheGeneration else { return }
+    inFlightTelemetryRefresh.removeValue(forKey: cacheKey)
+  }
+
+  private func fetchTelemetry(targetCols: [String], now: Date) async throws -> MemoryStoreTelemetry {
     let apiKey = resolveAPIKey()
     let baseFilter = Self.buildQdrantFilter(
       namespace: nil, tag: nil, recordKind: nil, state: "all", textQuery: nil
@@ -697,7 +806,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         .sorted { $0.count != $1.count ? $0.count > $1.count : $0.value < $1.value }
     }
 
-    let result = MemoryStoreTelemetry(
+    return MemoryStoreTelemetry(
       collections: targetCols,
       collectionCounts: colCounts,
       totalPoints: totalPoints,
@@ -716,8 +825,6 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         tiersSampled: tiersSampled
       )
     )
-    telemetryCache.set(cacheKey, value: result)
-    return result
   }
 
   public func streamCollectionCounts(collections requested: [String]?) async throws -> [String: Int] {
