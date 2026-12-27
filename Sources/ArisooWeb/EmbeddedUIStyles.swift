@@ -85,23 +85,23 @@ enum EmbeddedUIStyles {
       --dur-base: 180ms;
       --dur-sheet: 260ms;
 
-      /* Artesian Observatory v2 design tokens (Light — WCAG 2.2 AA+) */
-      --at-cerulean: #0284C7;
-      --at-cerulean-text: #0369A1;
-      --at-teal: #0D9488;
-      --at-teal-text: #0F766E;
-      --at-tier-t0-fg: #334155; --at-tier-t0-bg: #EEF2F6; --at-tier-t0-stroke: #CBD5E1;
-      --at-tier-t1-fg: #0369A1; --at-tier-t1-bg: #E0F2FE; --at-tier-t1-stroke: #7DD3FC;
-      --at-tier-t2-fg: #0F766E; --at-tier-t2-bg: #CCFBF1; --at-tier-t2-stroke: #5EEAD4;
-      --at-tier-t3-fg: #1D4ED8; --at-tier-t3-bg: #DBEAFE; --at-tier-t3-stroke: #93C5FD;
-      --at-tier-t4-fg: #475569; --at-tier-t4-bg: #F1F5F9; --at-tier-t4-stroke: #CBD5E1;
-      --at-tier-t4-dot-opacity: 0.75; /* #475569@0.75 on #F1F5F9 -> #727D8D = 3.81:1 (on #FAFBFD = 3.96:1) */
-      --at-status-human-fg: #166534; --at-status-human-bg: #DCFCE7;
-      --at-status-machine-fg: #0369A1; --at-status-machine-bg: #E0F2FE;
-      --at-status-unverified-fg: #92400E; --at-status-unverified-bg: #FEF3C7;
-      --at-status-stale-fg: #9A3412; --at-status-stale-bg: #FFEDD5;
-      --at-status-contradicts-fg: #991B1B; --at-status-contradicts-bg: #FEE2E2;
-      --at-status-immutable-fg: #3730A3; --at-status-immutable-bg: #E0E7FF;
+      /* Artesian Spillway Profile v3.0.0 design tokens (Light — WCAG 2.2 AA+) */
+      --at-cerulean: #0B7FA0;
+      --at-cerulean-text: #096D8C;
+      --at-teal: #0B5D54;
+      --at-teal-text: #0B5D54;
+      --at-tier-t0-fg: #2E3338; --at-tier-t0-bg: #E9E7E0; --at-tier-t0-stroke: #B8B2A3;
+      --at-tier-t1-fg: #075E78; --at-tier-t1-bg: #E1F1F5; --at-tier-t1-stroke: #88C9D9;
+      --at-tier-t2-fg: #0B5D54; --at-tier-t2-bg: #DFF2EE; --at-tier-t2-stroke: #7DC4BA;
+      --at-tier-t3-fg: #1A3A52; --at-tier-t3-bg: #DFE9F0; --at-tier-t3-stroke: #94B2C9;
+      --at-tier-t4-fg: #4A525A; --at-tier-t4-bg: #ECEAE3; --at-tier-t4-stroke: #C8C3B6;
+      --at-tier-t4-dot-opacity: 0.75; /* #4A525A@0.75 on #ECEAE3 -> #72787C = 3.72:1 (on #FFFFFF = 4.16:1) */
+      --at-status-human-fg: #1A5C38; --at-status-human-bg: #DCF0E4;
+      --at-status-machine-fg: #075E78; --at-status-machine-bg: #E1F1F5;
+      --at-status-unverified-fg: #7A4B08; --at-status-unverified-bg: #F7ECD4;
+      --at-status-stale-fg: #8A3B12; --at-status-stale-bg: #F8E5D8;
+      --at-status-contradicts-fg: #8F1D1D; --at-status-contradicts-bg: #F9DFDF;
+      --at-status-immutable-fg: #5C3D1E; --at-status-immutable-bg: #F0E6DA;
     }
 
     :root[data-theme="dark"] {
@@ -159,23 +159,23 @@ enum EmbeddedUIStyles {
       --syn-num: #FCD34D;
       --syn-com: #8E93A4;
 
-      /* Artesian Observatory v2 design tokens (Dark — WCAG 2.2 AAA) */
-      --at-cerulean: #38BDF8;
-      --at-cerulean-text: #38BDF8;
-      --at-teal: #2DD4BF;
-      --at-teal-text: #2DD4BF;
-      --at-tier-t0-fg: #CBD5E1; --at-tier-t0-bg: #1E293B; --at-tier-t0-stroke: #475569;
-      --at-tier-t1-fg: #7DD3FC; --at-tier-t1-bg: #0C2D42; --at-tier-t1-stroke: #0284C7;
-      --at-tier-t2-fg: #5EEAD4; --at-tier-t2-bg: #0C3331; --at-tier-t2-stroke: #0D9488;
-      --at-tier-t3-fg: #93C5FD; --at-tier-t3-bg: #172554; --at-tier-t3-stroke: #3B82F6;
-      --at-tier-t4-fg: #94A3B8; --at-tier-t4-bg: #18212B; --at-tier-t4-stroke: #334155;
-      --at-tier-t4-dot-opacity: 0.75; /* #94A3B8@0.75 on #18212B -> #758295 = 4.17:1 (on #0B1117 = 4.61:1) */
-      --at-status-human-fg: #86EFAC; --at-status-human-bg: #0E2D1C;
-      --at-status-machine-fg: #7DD3FC; --at-status-machine-bg: #0C2D42;
-      --at-status-unverified-fg: #FCD34D; --at-status-unverified-bg: #332208;
-      --at-status-stale-fg: #FDBA74; --at-status-stale-bg: #361A0A;
-      --at-status-contradicts-fg: #FCA5A5; --at-status-contradicts-bg: #3B1215;
-      --at-status-immutable-fg: #A5B4FC; --at-status-immutable-bg: #1E1B4B;
+      /* Artesian Spillway Profile v3.0.0 design tokens (Dark — WCAG 2.2 AAA) */
+      --at-cerulean: #25B8D9;
+      --at-cerulean-text: #25B8D9;
+      --at-teal: #74DEC9;
+      --at-teal-text: #74DEC9;
+      --at-tier-t0-fg: #D4D8DC; --at-tier-t0-bg: #22272B; --at-tier-t0-stroke: #49525A;
+      --at-tier-t1-fg: #82E6F5; --at-tier-t1-bg: #0F2B34; --at-tier-t1-stroke: #1F748B;
+      --at-tier-t2-fg: #74DEC9; --at-tier-t2-bg: #0E2B2A; --at-tier-t2-stroke: #1D736B;
+      --at-tier-t3-fg: #A7CBE3; --at-tier-t3-bg: #162633; --at-tier-t3-stroke: #3C6382;
+      --at-tier-t4-fg: #9AA3AC; --at-tier-t4-bg: #1B2024; --at-tier-t4-stroke: #323940;
+      --at-tier-t4-dot-opacity: 0.75; /* #9AA3AC@0.75 on #1B2024 -> #7A828A = 4.21:1 (on #17181F = 4.43:1) */
+      --at-status-human-fg: #8CE0AE; --at-status-human-bg: #0E2A1B;
+      --at-status-machine-fg: #82E6F5; --at-status-machine-bg: #0F2B34;
+      --at-status-unverified-fg: #F4CE74; --at-status-unverified-bg: #2E2209;
+      --at-status-stale-fg: #F7B283; --at-status-stale-bg: #311C0E;
+      --at-status-contradicts-fg: #F6A0A0; --at-status-contradicts-bg: #331415;
+      --at-status-immutable-fg: #DEC09E; --at-status-immutable-bg: #2C2217;
     }
 
     @media (prefers-color-scheme: dark) {
@@ -228,23 +228,23 @@ enum EmbeddedUIStyles {
         --syn-num: #FCD34D;
         --syn-com: #8E93A4;
 
-        /* Artesian Observatory v2 design tokens (Dark — WCAG 2.2 AAA) */
-        --at-cerulean: #38BDF8;
-        --at-cerulean-text: #38BDF8;
-        --at-teal: #2DD4BF;
-        --at-teal-text: #2DD4BF;
-        --at-tier-t0-fg: #CBD5E1; --at-tier-t0-bg: #1E293B; --at-tier-t0-stroke: #475569;
-        --at-tier-t1-fg: #7DD3FC; --at-tier-t1-bg: #0C2D42; --at-tier-t1-stroke: #0284C7;
-        --at-tier-t2-fg: #5EEAD4; --at-tier-t2-bg: #0C3331; --at-tier-t2-stroke: #0D9488;
-        --at-tier-t3-fg: #93C5FD; --at-tier-t3-bg: #172554; --at-tier-t3-stroke: #3B82F6;
-        --at-tier-t4-fg: #94A3B8; --at-tier-t4-bg: #18212B; --at-tier-t4-stroke: #334155;
+        /* Artesian Spillway Profile v3.0.0 design tokens (Dark — WCAG 2.2 AAA) */
+        --at-cerulean: #25B8D9;
+        --at-cerulean-text: #25B8D9;
+        --at-teal: #74DEC9;
+        --at-teal-text: #74DEC9;
+        --at-tier-t0-fg: #D4D8DC; --at-tier-t0-bg: #22272B; --at-tier-t0-stroke: #49525A;
+        --at-tier-t1-fg: #82E6F5; --at-tier-t1-bg: #0F2B34; --at-tier-t1-stroke: #1F748B;
+        --at-tier-t2-fg: #74DEC9; --at-tier-t2-bg: #0E2B2A; --at-tier-t2-stroke: #1D736B;
+        --at-tier-t3-fg: #A7CBE3; --at-tier-t3-bg: #162633; --at-tier-t3-stroke: #3C6382;
+        --at-tier-t4-fg: #9AA3AC; --at-tier-t4-bg: #1B2024; --at-tier-t4-stroke: #323940;
         --at-tier-t4-dot-opacity: 0.75;
-        --at-status-human-fg: #86EFAC; --at-status-human-bg: #0E2D1C;
-        --at-status-machine-fg: #7DD3FC; --at-status-machine-bg: #0C2D42;
-        --at-status-unverified-fg: #FCD34D; --at-status-unverified-bg: #332208;
-        --at-status-stale-fg: #FDBA74; --at-status-stale-bg: #361A0A;
-        --at-status-contradicts-fg: #FCA5A5; --at-status-contradicts-bg: #3B1215;
-        --at-status-immutable-fg: #A5B4FC; --at-status-immutable-bg: #1E1B4B;
+        --at-status-human-fg: #8CE0AE; --at-status-human-bg: #0E2A1B;
+        --at-status-machine-fg: #82E6F5; --at-status-machine-bg: #0F2B34;
+        --at-status-unverified-fg: #F4CE74; --at-status-unverified-bg: #2E2209;
+        --at-status-stale-fg: #F7B283; --at-status-stale-bg: #311C0E;
+        --at-status-contradicts-fg: #F6A0A0; --at-status-contradicts-bg: #331415;
+        --at-status-immutable-fg: #DEC09E; --at-status-immutable-bg: #2C2217;
       }
     }
 
