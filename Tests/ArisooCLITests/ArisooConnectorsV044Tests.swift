@@ -124,7 +124,7 @@ private func webRoundTrip(
 @Suite("Arisoo v0.4.4 Security & Connectors")
 struct ArisooConnectorsV044Tests {
   @Test func versionIs044AndConfigParsesWikiConnectorsGraphify() throws {
-    #expect(ArisooVersion.current == "0.5.7")
+    #expect(ArisooVersion.current == "0.5.8")
 
     let toml = """
       project_name = "v044-test"
@@ -1067,11 +1067,12 @@ struct ArisooConnectorsV044Tests {
 
     let backend = PluginMockBackend()
 
-    // Initial GET /api/plugins: returns array with openbot pinned by default, graphify unpinned
+    // Initial GET /api/plugins: returns array with openbot + host pinned by default, graphify unpinned
     let initial = try webRoundTrip("GET /api/plugins HTTP/1.1\r\nHost: localhost\r\n\r\n", backend: backend)
     #expect(initial.status == 200)
     let plugins = try #require(try initial.json().arrayValue)
-    #expect(plugins.count == 2)
+    #expect(plugins.count == 3)
+    #expect(plugins.contains { $0.objectValue?["id"]?.stringValue == "host" })
     let ob = try #require(plugins.first { $0.objectValue?["id"]?.stringValue == "openbot" }?.objectValue)
     #expect(ob["pinned"] == .bool(true))
     #expect(ob["defaultPinned"] == .bool(true))

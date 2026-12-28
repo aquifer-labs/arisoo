@@ -296,10 +296,16 @@ struct ArisooMCPTests {
       "arisoo_openbot_routines", "arisoo_openbot_runs", "arisoo_openbot_threads",
       "arisoo_openbot_pending", "arisoo_openbot_mcp_list", "arisoo_openbot_catalog",
     ]
+    let hostRead = [
+      "arisoo_host_services", "arisoo_host_service_inspect",
+      "arisoo_host_service_logs", "arisoo_host_ports",
+    ]
     let ingestAuthor = ["arisoo_ingest_document", "arisoo_ingest_event"]
     #expect(names == (mode == .readOnly
-      ? discovery + semantic + wikiRead + openbotRead
-      : discovery + semantic + author + ["arisoo_ingest_upsert"] + ingestAuthor + wikiRead + openbotRead))
+      ? discovery + semantic + wikiRead + openbotRead + hostRead
+      : discovery + semantic + author + ["arisoo_ingest_upsert"] + ingestAuthor + wikiRead + openbotRead + hostRead))
+    #expect(!names.contains("arisoo_host_service_control"))
+    #expect(!names.contains("arisoo_host_service_upsert"))
     #expect(!names.contains("arisoo_connector_list"))
     #expect(!names.contains("arisoo_connector_inspect"))
     #expect(!names.contains("arisoo_connector_routine_update"))

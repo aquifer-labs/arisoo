@@ -2,7 +2,7 @@ import Foundation
 
 /// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
 public enum ArisooVersion {
-  public static let current = "0.5.7"
+  public static let current = "0.5.8"
 }
 
 /// Declarative rolling retention policy applied before DuckLake maintenance compaction.
@@ -351,6 +351,36 @@ public struct ConnectorConfig: Sendable, Codable, Equatable {
   }
 }
 
+/// Optional macOS host service, daemon, and port registry configuration under `[host_services]`.
+public struct HostServicesConfig: Sendable, Codable, Equatable {
+  public var enabled: Bool
+  public var caddyfilePath: String
+  public var inventoryPath: String
+  public var allowedMutablePrefixes: [String]
+  public var extraProtectedLabels: [String]
+
+  public static let defaultCaddyfilePath = "/usr/local/var/homelab-network/configs/caddy/Caddyfile"
+  public static let defaultInventoryPath = "~/Documents/homelab/core/inventory.yaml"
+  public static let defaultAllowedMutablePrefixes: [String] = [
+    "com.homelab.", "io.aquiferlabs.", "local.",
+  ]
+
+  public init(
+    enabled: Bool = true,
+    caddyfilePath: String = HostServicesConfig.defaultCaddyfilePath,
+    inventoryPath: String = HostServicesConfig.defaultInventoryPath,
+    allowedMutablePrefixes: [String] = HostServicesConfig.defaultAllowedMutablePrefixes,
+    extraProtectedLabels: [String] = []
+  ) {
+    self.enabled = enabled
+    self.caddyfilePath = caddyfilePath
+    self.inventoryPath = inventoryPath
+    self.allowedMutablePrefixes = allowedMutablePrefixes.isEmpty
+      ? Self.defaultAllowedMutablePrefixes : allowedMutablePrefixes
+    self.extraProtectedLabels = extraProtectedLabels
+  }
+}
+
 /// Top-level Arisoo project configuration loaded from `arisoo.toml`.
 public struct ArisooConfig: Sendable, Codable, Equatable {
   public var projectName: String
@@ -381,6 +411,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public var connectors: [String: ConnectorConfig]
   public var graphify: GraphifyConfig
   public var mlx: MLXConfig
+  public var hostServices: HostServicesConfig
   public var baseDirectory: String
 
   public init(
@@ -412,6 +443,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     connectors: [String: ConnectorConfig] = [:],
     graphify: GraphifyConfig = GraphifyConfig(),
     mlx: MLXConfig = MLXConfig(),
+    hostServices: HostServicesConfig = HostServicesConfig(),
     baseDirectory: String = "."
   ) {
     self.projectName = projectName
@@ -442,6 +474,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     self.connectors = connectors
     self.graphify = graphify
     self.mlx = mlx
+    self.hostServices = hostServices
     self.baseDirectory = baseDirectory
   }
 
@@ -611,6 +644,17 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
         baseURL: mlx["base_url"]?.stringValue ?? mlx["url"]?.stringValue ?? MLXConfig.defaultBaseURL,
         model: mlx["model"]?.stringValue,
         timeoutSeconds: mlx["timeout_seconds"]?.doubleValue ?? 30
+      )
+    }
+
+    if let hs = doc.tables["host_services"] {
+      config.hostServices = HostServicesConfig(
+        enabled: hs["enabled"]?.boolValue ?? true,
+        caddyfilePath: hs["caddyfile_path"]?.stringValue ?? HostServicesConfig.defaultCaddyfilePath,
+        inventoryPath: hs["inventory_path"]?.stringValue ?? HostServicesConfig.defaultInventoryPath,
+        allowedMutablePrefixes: hs["allowed_mutable_prefixes"]?.arrayValue?.compactMap(\.stringValue)
+          ?? HostServicesConfig.defaultAllowedMutablePrefixes,
+        extraProtectedLabels: hs["extra_protected_labels"]?.arrayValue?.compactMap(\.stringValue) ?? []
       )
     }
 

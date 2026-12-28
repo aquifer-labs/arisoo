@@ -5473,5 +5473,33 @@ enum EmbeddedUIStyles {
       font-size: 12.5px;
       color: var(--ink-2);
     }
+    .host-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 8px 0;
+    }
+    .host-port-check {
+      width: 128px;
+      height: 30px;
+      margin: 0;
+    }
+    .host-log-pre {
+      max-height: 220px;
+      overflow: auto;
+      font-size: 11px;
+      line-height: 1.4;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .host-drift-row {
+      font-size: 12px;
+      padding: 4px 0;
+      border-bottom: 1px solid var(--border);
+    }
     """#
 }

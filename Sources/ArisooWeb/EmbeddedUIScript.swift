@@ -217,6 +217,7 @@ enum EmbeddedUIScript {
         memory: 'Memory',
         settings: 'Settings',
         'plugin-openbot': 'OpenBot',
+        'plugin-host': 'Host & Ports',
       };
 
       async function api(path, options) {
@@ -1079,6 +1080,9 @@ enum EmbeddedUIScript {
             const sel = state.obSelectedId ? `/${enc(state.obSelectedId)}` : '';
             return `#/openbot/${enc(tab)}${sel}`;
           }
+          case 'plugin-host': {
+            return `#/host/${enc(state.hostView || 'services')}`;
+          }
           case 'settings': return `#/settings/${enc(state.setSec || 'tenants')}`;
           default: return '#/home';
         }
@@ -1105,6 +1109,7 @@ enum EmbeddedUIScript {
         if (root === 'pipelines') return { space: 'pipelines', entity: segs.slice(1).join('/') || null };
         if (root === 'memory') return { space: 'memory', tab: segs[1] || 'graph' };
         if (root === 'openbot') return { space: 'plugin-openbot', tab: segs[1] || 'routines', entity: segs.slice(2).join('/') || null };
+        if (root === 'host') return { space: 'plugin-host', tab: segs[1] || 'services' };
         if (root === 'settings') return { space: 'settings', tab: segs[1] || 'tenants' };
         return null;
       }
@@ -1142,6 +1147,10 @@ enum EmbeddedUIScript {
               const parts = parsed.entity.split(':');
               if (parts.length >= 3) openOpenBotThread(parts[1], parts.slice(2).join(':'), 'Threads');
             }
+          } else if (parsed.space === 'plugin-host') {
+            const validHost = ['services', 'ports', 'cron', 'drift'];
+            state.hostView = validHost.includes(parsed.tab) ? parsed.tab : 'services';
+            switchSpace('plugin-host');
           } else if (parsed.space === 'settings') {
             state.setSec = parsed.tab || 'tenants';
             switchSpace('settings');
@@ -1194,7 +1203,8 @@ enum EmbeddedUIScript {
         });
         document.querySelectorAll('.rail-plugin-btn').forEach(btn => {
           const pid = btn.dataset.pluginId;
-          const on = (pid === 'openbot' && id === 'plugin-openbot');
+          const on = (pid === 'openbot' && id === 'plugin-openbot')
+            || (pid === 'host' && id === 'plugin-host');
           btn.classList.toggle('active', on);
           btn.setAttribute('aria-pressed', String(on));
         });
@@ -9971,7 +9981,14 @@ enum EmbeddedUIScript {
       // Official Plugin System & Full-Bleed OpenBot Plugin Workspace
       function createPluginIconSVG(icon) {
         const s = svgEl('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
-        if (icon === 'graph') {
+        if (icon === 'server') {
+          s.append(
+            svgEl('rect', { x: '3', y: '4', width: '18', height: '6', rx: '2' }),
+            svgEl('rect', { x: '3', y: '14', width: '18', height: '6', rx: '2' }),
+            svgEl('circle', { cx: '7', cy: '7', r: '0.8' }),
+            svgEl('circle', { cx: '7', cy: '17', r: '0.8' })
+          );
+        } else if (icon === 'graph') {
           s.append(
             svgEl('circle', { cx: '6', cy: '12', r: '2.4' }),
             svgEl('circle', { cx: '18', cy: '6', r: '2.4' }),
@@ -10005,13 +10022,15 @@ enum EmbeddedUIScript {
         const pinned = (state.plugins || []).filter(p => p.pinned);
         sep.hidden = pinned.length === 0;
         host.replaceChildren(...pinned.map(p => {
-          const btn = el('button', null, 'rail-btn rail-plugin-btn' + (p.id === 'openbot' && state.space === 'plugin-openbot' ? ' active' : ''));
+          const isPluginActive = (p.id === 'openbot' && state.space === 'plugin-openbot')
+            || (p.id === 'host' && state.space === 'plugin-host');
+          const btn = el('button', null, 'rail-btn rail-plugin-btn' + (isPluginActive ? ' active' : ''));
           btn.type = 'button';
           btn.dataset.pluginId = p.id;
           btn.title = p.name;
           btn.setAttribute('data-tip', p.name);
           btn.setAttribute('aria-label', p.name + ' plugin');
-          btn.setAttribute('aria-pressed', String(p.id === 'openbot' && state.space === 'plugin-openbot'));
+          btn.setAttribute('aria-pressed', String(isPluginActive));
           btn.append(createPluginIconSVG(p.icon));
           const dot = el('span', null, 'rail-plugin-status ' + (p.available ? 'ok' : (p.mode === 'locked' ? 'warn' : '')));
           dot.setAttribute('aria-hidden', 'true');
@@ -10038,6 +10057,10 @@ enum EmbeddedUIScript {
           state.memView = 'graph';
           state.memGraphSource = 'wiki';
           switchSpace('memory');
+          return;
+        }
+        if (pluginId === 'host') {
+          switchSpace('plugin-host');
           return;
         }
         switchSpace('plugin-openbot');
@@ -12334,8 +12357,268 @@ enum EmbeddedUIScript {
         });
       }
 
+      // 8. HOST & PORTS WORKSPACE (Phase 1)
+      function hostStateInit() {
+        if (!state.hostView) state.hostView = 'services';
+        if (!state.hostKind) state.hostKind = 'all';
+        if (state.hostHomelabOnly == null) state.hostHomelabOnly = true;
+        if (!state.hostSearch) state.hostSearch = '';
+        if (!state.hostServices) state.hostServices = [];
+        if (!state.hostPorts) state.hostPorts = [];
+        if (!state.hostDrift) state.hostDrift = null;
+      }
+
+      function hostModeBadge(mode) {
+        if (mode === 'protected') return el('span', 'protected', 'obs-status-chip contradicts');
+        if (mode === 'readonly') return el('span', 'read-only', 'obs-status-chip machine');
+        return el('span', 'direct', 'obs-status-chip human');
+      }
+
+      async function hostRunAction(svc, action, btn = null) {
+        let confirmProtected = false;
+        if (svc.control_mode === 'protected') {
+          if (action === 'stop' || action === 'disable') {
+            toast(`Hard-blocked: cannot ${action} protected router service ${svc.label}`, true);
+            return;
+          }
+          if (btn && btn.dataset.armed !== '1') {
+            btn.dataset.armed = '1';
+            const orig = btn.textContent;
+            btn.textContent = `Confirm ${action}`;
+            toast(`Click again to confirm ${action} on protected router service ${svc.label}`);
+            setTimeout(() => { if (btn.dataset.armed === '1') { btn.dataset.armed = ''; btn.textContent = orig; } }, 5000);
+            return;
+          }
+          confirmProtected = true;
+          if (btn) btn.dataset.armed = '';
+        }
+        try {
+          const res = await api(`host/services/${encodeURIComponent(svc.id)}/action`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action, confirm_protected: confirmProtected }),
+          });
+          toast(res?.message || `${action} sent to ${svc.label}`);
+          await loadHostWorkspace(true);
+        } catch (err) {
+          toast(err?.message || `Action ${action} failed`, true);
+        }
+      }
+
+      async function openHostServiceInspector(svc) {
+        const insp = byId('host-reader');
+        if (!insp) return;
+        insp.replaceChildren(el('div', 'Loading service details...', 'muted'));
+        try {
+          const [detR, logR] = await Promise.allSettled([
+            api(`host/services/${encodeURIComponent(svc.id)}`),
+            api(`host/services/${encodeURIComponent(svc.id)}/logs?stream=both&lines=80`),
+          ]);
+          const det = detR.status === 'fulfilled' ? detR.value : { service: svc, ports: [] };
+          const logs = logR.status === 'fulfilled' ? logR.value : { stdout: '', stderr: '' };
+          const s = det.service || svc;
+          const parts = [];
+          parts.push(el('div', s.label, 'insp-name'));
+          const badges = el('div', null, 'host-badges');
+          badges.append(el('span', s.kind, 'mem-pill'), el('span', s.state, 'mem-pill'), hostModeBadge(s.control_mode));
+          parts.push(badges);
+          if (s.control_mode === 'direct' || (s.control_mode === 'protected' && s.kind !== 'launchd_system')) {
+            const actRow = el('div', null, 'insp-foot');
+            ['restart', 'start', 'stop'].forEach(act => {
+              if (s.control_mode === 'protected' && act === 'stop') return;
+              const b = el('button', act[0].toUpperCase() + act.slice(1), 'btn capsule sm' + (act === 'restart' ? ' prominent' : ''));
+              b.type = 'button';
+              b.addEventListener('click', () => hostRunAction(s, act, b));
+              actRow.append(b);
+            });
+            parts.push(actRow);
+          }
+          const kvs = el('div', null, 'kv-rows');
+          [
+            ['Contour', s.contour || '-'],
+            ['PID', s.pid != null ? String(s.pid) : '-'],
+            ['RSS', s.rss_mb != null ? `${s.rss_mb} MB` : '-'],
+            ['Schedule', s.schedule || '-'],
+            ['Exit Code', s.last_exit_code != null ? String(s.last_exit_code) : '-'],
+            ['Program', s.program || '-'],
+            ['Ports', (s.ports || []).join(', ') || '-'],
+          ].forEach(([k, v]) => {
+            const r = el('div', null, 'kv-row');
+            r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono'));
+            kvs.append(r);
+          });
+          parts.push(kvs);
+          if (logs.stdout || logs.stderr) {
+            parts.push(el('div', 'Log Tail', 'mem-facet-lbl'));
+            const pre = el('pre', [logs.stdout, logs.stderr].filter(Boolean).join('\n--- stderr ---\n').slice(-4000), 'host-log-pre mono');
+            parts.push(pre);
+          }
+          if (det.masked_plist_xml) {
+            parts.push(el('div', 'Plist (redacted)', 'mem-facet-lbl'));
+            parts.push(el('pre', det.masked_plist_xml.slice(0, 4000), 'host-log-pre mono'));
+          }
+          insp.replaceChildren(...parts);
+        } catch (err) {
+          emptyBox(insp, 'Failed to inspect service', err?.message || 'Error');
+        }
+      }
+
+      function renderHostWorkspace() {
+        hostStateInit();
+        const body = byId('host-body');
+        if (!body) return;
+        const headingMap = { services: 'Services', ports: 'Port Registry', cron: 'Scripts & Cron', drift: 'Drift & Audit' };
+        if (byId('host-heading')) byId('host-heading').textContent = headingMap[state.hostView] || 'Services';
+        const kp = byId('host-kind-pills');
+        if (kp) kp.hidden = state.hostView !== 'services';
+        const cp = byId('host-check-port');
+        if (cp) cp.hidden = state.hostView !== 'ports';
+        byId('host-view-tabs')?.querySelectorAll('button[data-hostview]').forEach(b => {
+          b.classList.toggle('active', b.dataset.hostview === state.hostView);
+        });
+        const hBtn = byId('host-homelab-only');
+        if (hBtn) hBtn.setAttribute('aria-checked', String(Boolean(state.hostHomelabOnly)));
+
+        const needle = (state.hostSearch || '').trim().toLowerCase();
+        if (state.hostView === 'ports') {
+          const checkPort = Number(cp?.value || 0);
+          const rows = (state.hostPorts || []).filter(p => {
+            if (checkPort > 0 && p.port !== checkPort) return false;
+            if (!needle) return true;
+            return [String(p.port), p.process_name || '', p.container_name || '', p.caddy_domain || '', p.inventory_id || '']
+              .some(x => x.toLowerCase().includes(needle));
+          });
+          if (byId('host-count')) {
+            byId('host-count').textContent = checkPort > 0
+              ? (rows.length ? `Port ${checkPort}: IN USE` : `Port ${checkPort}: FREE`)
+              : `${fmtNum(rows.length)} bindings`;
+          }
+          if (!rows.length) { emptyBox(body, checkPort > 0 ? `Port ${checkPort} is free` : 'No matching ports', 'No TCP/UDP bindings matched your filter.'); return; }
+          const sc = el('div', null, 'table-scroll hug');
+          const tbl = el('table', null, 'dt');
+          const hr = tbl.createTHead().insertRow();
+          ['Port', 'Proto', 'Bind', 'Process / Container', 'Caddy Domain', 'Inventory', 'State'].forEach(h => hr.append(el('th', h)));
+          const tb = tbl.createTBody();
+          rows.forEach(p => {
+            const tr = tb.insertRow();
+            const cls = p.state === 'conflict' ? 'contradicts' : (p.state === 'declared_down' ? 'stale' : (p.state === 'unregistered' ? 'unverified' : 'human'));
+            const st = el('span', p.state, 'obs-status-chip ' + cls);
+            const stTd = el('td'); stTd.append(st);
+            tr.append(
+              el('td', String(p.port), 'num mono'),
+              el('td', String(p.proto || '').toUpperCase(), 'mono muted'),
+              el('td', p.address || '-', 'mono muted'),
+              el('td', p.container_name || (p.process_name ? `${p.process_name}${p.pid ? ':' + p.pid : ''}` : '-'), 'mono'),
+              el('td', p.caddy_domain || '-', 'mono muted'),
+              el('td', p.inventory_id || '-', 'muted'),
+              stTd
+            );
+          });
+          sc.append(tbl);
+          body.replaceChildren(sc);
+          return;
+        }
+
+        if (state.hostView === 'drift') {
+          const d = state.hostDrift || {};
+          const mkListCard = (title, items, fmt) => {
+            const c = el('div', null, 'obs-card');
+            c.append(el('h3', `${title} (${items.length})`));
+            if (!items.length) c.append(el('div', 'None detected.', 'muted'));
+            else items.slice(0, 40).forEach(it => c.append(el('div', fmt(it), 'mono host-drift-row')));
+            return c;
+          };
+          if (byId('host-count')) {
+            const total = (d.conflicts?.length || 0) + (d.declared_down_ports?.length || 0) + (d.dead_units?.length || 0);
+            byId('host-count').textContent = `${fmtNum(total)} alerts`;
+          }
+          body.replaceChildren(
+            mkListCard('Port Conflicts', d.conflicts || [], p => `${p.proto}:${p.port} ${p.process_name || '-'} (${p.address})`),
+            mkListCard('Declared Down Ports', d.declared_down_ports || [], p => `:${p.port} ${p.inventory_id || p.service_id || '-'}`),
+            mkListCard('Dead / Failed Units', d.dead_units || [], u => `${u.kind}:${u.label} state=${u.state} exit=${u.last_exit_code ?? '-'}`),
+            mkListCard('Unregistered Listeners', d.unregistered_ports || [], p => `${p.proto}:${p.port} ${p.process_name || '-'}`),
+            mkListCard('Control Audit Trail', d.audit || [], a => `${a.timestamp} · ${a.actor} · ${a.action} ${a.service_id} · ${a.ok === 'true' ? 'OK' : 'FAIL'} · ${a.detail}`)
+          );
+          return;
+        }
+
+        const isCronView = state.hostView === 'cron';
+        const rows = (state.hostServices || []).filter(s => {
+          if (isCronView && s.kind !== 'cron' && !s.schedule && s.enabled !== false) return false;
+          if (!isCronView && state.hostKind !== 'all' && s.kind !== state.hostKind) return false;
+          if (!needle) return true;
+          return [s.label, s.program || '', s.contour || '', s.state || ''].some(x => x.toLowerCase().includes(needle));
+        });
+        if (byId('host-count')) byId('host-count').textContent = `${fmtNum(rows.length)} units`;
+        if (!rows.length) { emptyBox(body, 'No matching units', 'Adjust filters or click Refresh.'); return; }
+        const sc = el('div', null, 'table-scroll hug');
+        const tbl = el('table', null, 'dt');
+        const hr = tbl.createTHead().insertRow();
+        ['Label', 'Kind', 'State', 'PID / RSS', 'Schedule', 'Control'].forEach(h => hr.append(el('th', h)));
+        const tb = tbl.createTBody();
+        rows.forEach(s => {
+          const tr = tb.insertRow();
+          tr.className = 'ev-row-click';
+          const ctrlTd = el('td'); ctrlTd.append(hostModeBadge(s.control_mode));
+          tr.append(
+            el('td', s.label, 'mono'),
+            el('td', s.kind, 'muted'),
+            el('td', s.state),
+            el('td', s.pid != null ? `${s.pid}${s.rss_mb != null ? ' · ' + s.rss_mb + ' MB' : ''}` : '-', 'num muted'),
+            el('td', s.schedule || (s.enabled === false ? 'disabled' : '-'), 'muted'),
+            ctrlTd
+          );
+          tr.addEventListener('click', () => openHostServiceInspector(s));
+        });
+        sc.append(tbl);
+        body.replaceChildren(sc);
+      }
+
+      async function loadHostWorkspace(refresh = false) {
+        hostStateInit();
+        const qs = new URLSearchParams();
+        if (state.hostHomelabOnly) qs.set('homelab_only', '1');
+        if (refresh) qs.set('refresh', '1');
+        const [sR, pR, dR] = await Promise.allSettled([
+          api('host/services?' + qs),
+          api('host/ports'),
+          api('host/drift'),
+        ]);
+        if (sR.status === 'fulfilled') state.hostServices = sR.value?.services || [];
+        if (pR.status === 'fulfilled') state.hostPorts = pR.value?.ports || [];
+        if (dR.status === 'fulfilled') state.hostDrift = dR.value || null;
+        renderHostWorkspace();
+      }
+
+      byId('host-view-tabs')?.addEventListener('click', e => {
+        const b = e.target.closest('button[data-hostview]');
+        if (!b) return;
+        state.hostView = b.dataset.hostview;
+        syncHashRoute(true);
+        renderHostWorkspace();
+      });
+      byId('host-kind-pills')?.addEventListener('click', e => {
+        const b = e.target.closest('button[data-hostkind]');
+        if (!b) return;
+        state.hostKind = b.dataset.hostkind;
+        byId('host-kind-pills').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
+        renderHostWorkspace();
+      });
+      byId('host-homelab-only')?.addEventListener('click', () => {
+        hostStateInit();
+        state.hostHomelabOnly = !state.hostHomelabOnly;
+        loadHostWorkspace(false);
+      });
+      byId('host-search')?.addEventListener('input', e => {
+        state.hostSearch = e.target.value || '';
+        renderHostWorkspace();
+      });
+      byId('host-check-port')?.addEventListener('input', () => renderHostWorkspace());
+      byId('host-refresh-btn')?.addEventListener('click', () => loadHostWorkspace(true));
+
       // Space Loaders (Promise.allSettled + monotonic sequence guards)
       const loaders = {
+        async 'plugin-host'() { await loadHostWorkspace(false); },
         async home() {
           const [hR, fR, rR, jR, gR] = await Promise.allSettled([api('health'), api('freshness'), api('runs?limit=240'), api('jobs'), api('lineage')]);
           if (hR.status === 'fulfilled') state.health = hR.value;

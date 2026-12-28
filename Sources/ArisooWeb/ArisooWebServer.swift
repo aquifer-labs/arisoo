@@ -1305,6 +1305,40 @@ private struct HTTPRequest {
           "\(ArisooConstants.memoryLockedCookieName)=1; Path=/; HttpOnly; SameSite=Lax",
         ]
         return resp
+      case WebRoute.hostServices:
+        try require("GET")
+        let kind = queryItems.first { $0.name == "kind" }?.value
+        let contour = queryItems.first { $0.name == "contour" }?.value
+        let st = queryItems.first { $0.name == "state" }?.value
+        let homelabOnly = queryItems.first { $0.name == "homelab_only" }?.value == "1"
+          || queryItems.first { $0.name == "homelab_only" }?.value == "true"
+        let q = queryItems.first { $0.name == "q" }?.value ?? ""
+        let refresh = queryItems.first { $0.name == "refresh" }?.value == "1"
+        return try await .json(backend.hostServices(
+          kind: kind, contour: contour, state: st, homelabOnly: homelabOnly, query: q, refresh: refresh
+        ))
+      case "/api/host/services/plist":
+        try require("POST")
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to edit LaunchAgent plists.")
+        }
+        guard let req = try? JSONDecoder().decode(HostPlistUpsertRequest.self, from: body),
+          !req.label.isEmpty, !req.plistXML.isEmpty
+        else {
+          throw HTTPFailure.badRequest("Expected {\"label\", \"plist_xml\", \"reload?\"}.")
+        }
+        return try await .json(backend.hostServiceUpsertPlist(
+          label: req.label, plistXML: req.plistXML, reload: req.reload ?? true
+        ))
+      case WebRoute.hostPorts:
+        try require("GET")
+        let port = queryItems.first { $0.name == "port" }?.value.flatMap(Self.decimal)
+        let proto = queryItems.first { $0.name == "proto" }?.value
+        let st = queryItems.first { $0.name == "state" }?.value
+        return try await .json(backend.hostPorts(port: port, proto: proto, state: st))
+      case WebRoute.hostDrift:
+        try require("GET")
+        return try await .json(backend.hostDrift())
       case "/api/settings/private-session":
         if method == "GET" {
           guard await hasPrivateAccess(using: backend) else {
@@ -1704,6 +1738,35 @@ private struct HTTPRequest {
             detail.status = ov
           }
           return try .json(detail)
+        }
+        if segments.count >= 4, segments[1] == "api", segments[2] == "host", segments[3] == "services" {
+          if segments.count == 5, let rawID = segments[4].removingPercentEncoding, !rawID.isEmpty, rawID != "plist" {
+            try require("GET")
+            return try await .json(backend.hostServiceDetail(id: rawID))
+          }
+          if segments.count == 6, let rawID = segments[4].removingPercentEncoding, !rawID.isEmpty {
+            let sub = String(segments[5])
+            if sub == "logs" {
+              try require("GET")
+              let stream = queryItems.first { $0.name == "stream" }?.value ?? "both"
+              let lines = max(1, min(queryItems.first { $0.name == "lines" }?.value.flatMap(Self.decimal) ?? 200, 1_000))
+              return try await .json(backend.hostServiceLogs(id: rawID, stream: stream, lines: lines))
+            }
+            if sub == "action" {
+              try require("POST")
+              guard await hasPrivateAccess(using: backend) else {
+                throw HTTPFailure(403, "Private session is locked. Unlock to control host services.")
+              }
+              guard let req = try? JSONDecoder().decode(HostServiceActionRequest.self, from: body),
+                !req.action.isEmpty
+              else {
+                throw HTTPFailure.badRequest("Expected {\"action\": \"start|stop|restart|enable|disable|kickstart\"}.")
+              }
+              return try await .json(backend.hostServiceAction(
+                id: rawID, action: req.action, confirmProtected: req.confirmProtected ?? false
+              ))
+            }
+          }
         }
         if segments.count >= 5, segments[1] == "api", segments[2] == "connectors" {
           return try await handleConnectorRoute(segments: segments, queryItems: queryItems, using: backend)
@@ -2677,5 +2740,26 @@ private struct HTTPResponse {
     }
 
     if send(Data(head.utf8)), !headOnly { _ = send(body) }
+  }
+}
+
+private struct HostServiceActionRequest: Decodable {
+  let action: String
+  let confirmProtected: Bool?
+
+  enum CodingKeys: String, CodingKey {
+    case action
+    case confirmProtected = "confirm_protected"
+  }
+}
+
+private struct HostPlistUpsertRequest: Decodable {
+  let label: String
+  let plistXML: String
+  let reload: Bool?
+
+  enum CodingKeys: String, CodingKey {
+    case label, reload
+    case plistXML = "plist_xml"
   }
 }

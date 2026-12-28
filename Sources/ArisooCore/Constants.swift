@@ -35,6 +35,9 @@ public enum WebRoute {
   public static let memoryUnlock = "/api/memory/unlock"
   public static let memoryLock = "/api/memory/lock"
   public static let privateSessionSettings = "/api/settings/private-session"
+  public static let hostServices = "/api/host/services"
+  public static let hostPorts = "/api/host/ports"
+  public static let hostDrift = "/api/host/drift"
 }
 
 /// Canonical Qdrant payload field names shared by `QdrantMemoryStore` and `WorkItemStore`.

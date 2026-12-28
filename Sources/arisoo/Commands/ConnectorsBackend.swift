@@ -1,3 +1,4 @@
+import ArisooApple
 import ArisooConnectors
 import ArisooCore
 import ArisooMCP
@@ -297,6 +298,108 @@ extension LiveMCPBackend {
       return try encodeConnectorJSON(await connector.testMCPServer(serverID: serverID))
     default:
       throw ArisooError.invalidData("Unknown OpenBot write tool '\(tool)'.")
+    }
+  }
+
+  func hostRead(tool: String, arguments: [String: JSONValue]) async throws -> JSONValue {
+    let registry = HostServiceRegistry(config: config.hostServices)
+    switch tool {
+    case "arisoo_host_services":
+      let filter = HostServiceFilter(
+        kind: arguments["kind"]?.stringValue,
+        contour: arguments["contour"]?.stringValue,
+        state: arguments["state"]?.stringValue,
+        homelabOnly: arguments["homelab_only"]?.boolValue ?? false,
+        query: arguments["q"]?.stringValue ?? ""
+      )
+      let items = await Task.detached(priority: .utility) {
+        registry.listServices(filter: filter, refresh: arguments["refresh"]?.boolValue ?? false)
+      }.value
+      return .object(["services": try JSONValue.from(items), "total": .integer(Int64(items.count))])
+    case "arisoo_host_service_inspect":
+      guard let id = arguments["id"]?.stringValue, !id.isEmpty else {
+        throw ArisooError.invalidData("Expected 'id'.")
+      }
+      guard let detail = await Task.detached(priority: .utility, operation: { registry.detail(id: id) }).value else {
+        throw ArisooError.notFound("Host service '\(id)' not found.")
+      }
+      return try JSONValue.from(detail)
+    case "arisoo_host_service_logs":
+      guard let id = arguments["id"]?.stringValue, !id.isEmpty else {
+        throw ArisooError.invalidData("Expected 'id'.")
+      }
+      let stream = arguments["stream"]?.stringValue ?? "both"
+      let lines = arguments["lines"]?.intValue ?? 100
+      let logs = try await Task.detached(priority: .utility) {
+        try registry.readLogs(id: id, stream: stream, lines: lines)
+      }.value
+      return try JSONValue.from(logs)
+    case "arisoo_host_ports":
+      let wantPort = arguments["port"]?.intValue
+      let wantProto = arguments["proto"]?.stringValue
+      let wantState = arguments["state"]?.stringValue
+      let snap = await Task.detached(priority: .utility) { registry.snapshot(refresh: false) }.value
+      let filtered = snap.ports.filter { b in
+        if let wantPort, b.port != wantPort { return false }
+        if let wantProto, !wantProto.isEmpty, wantProto != "all", b.proto != wantProto { return false }
+        if let wantState, !wantState.isEmpty, wantState != "all", b.state != wantState { return false }
+        return true
+      }
+      return .object(["ports": try JSONValue.from(filtered), "total": .integer(Int64(filtered.count))])
+    default:
+      throw ArisooError.invalidData("Unknown host read tool '\(tool)'.")
+    }
+  }
+
+  func hostWrite(
+    tool: String,
+    arguments: [String: JSONValue],
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    guard callerRole == .admin else {
+      throw ArisooError.securityViolation("Host service control requires admin role.")
+    }
+    let registry = HostServiceRegistry(config: config.hostServices)
+    let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+      .appendingPathComponent("runs.sqlite3").path
+    switch tool {
+    case "arisoo_host_service_control":
+      guard let id = arguments["id"]?.stringValue,
+        let rawAction = arguments["action"]?.stringValue,
+        let action = HostServiceAction(rawValue: rawAction.lowercased())
+      else {
+        throw ArisooError.invalidData("Expected 'id' and valid 'action'.")
+      }
+      do {
+        let msg = try await Task.detached(priority: .utility) {
+          try registry.performAction(id: id, action: action, viaMCP: true, confirmProtected: false)
+        }.value
+        try? await RunLedger(path: ledgerPath).recordHostServiceAudit(
+          serviceID: id, action: action.rawValue, actor: "mcp-admin", ok: true, detail: msg
+        )
+        return .object(["ok": .bool(true), "id": .string(id), "action": .string(action.rawValue), "message": .string(msg)])
+      } catch {
+        try? await RunLedger(path: ledgerPath).recordHostServiceAudit(
+          serviceID: id, action: action.rawValue, actor: "mcp-admin", ok: false, detail: error.localizedDescription
+        )
+        throw error
+      }
+    case "arisoo_host_service_upsert":
+      guard let label = arguments["label"]?.stringValue,
+        let plistXML = arguments["plist_xml"]?.stringValue
+      else {
+        throw ArisooError.invalidData("Expected 'label' and 'plist_xml'.")
+      }
+      let reload = arguments["reload"]?.boolValue ?? true
+      let path = try await Task.detached(priority: .utility) {
+        try registry.upsertUserPlist(label: label, plistXML: plistXML, reload: reload)
+      }.value
+      try? await RunLedger(path: ledgerPath).recordHostServiceAudit(
+        serviceID: "launchd_user:\(label)", action: "upsert_plist", actor: "mcp-admin", ok: true, detail: path
+      )
+      return .object(["ok": .bool(true), "label": .string(label), "path": .string(path)])
+    default:
+      throw ArisooError.invalidData("Unknown host write tool '\(tool)'.")
     }
   }
 }

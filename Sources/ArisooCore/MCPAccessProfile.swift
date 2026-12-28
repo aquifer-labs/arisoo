@@ -70,6 +70,10 @@ public struct MCPAccessProfile: Sendable, Codable, Equatable {
     "arisoo_lineage",
     "arisoo_runs",
     "arisoo_sources",
+    "arisoo_host_services",
+    "arisoo_host_service_inspect",
+    "arisoo_host_service_logs",
+    "arisoo_host_ports",
   ] + openbotReadTools
 
   public static let wikiReadTools: [String] = [
@@ -100,6 +104,8 @@ public struct MCPAccessProfile: Sendable, Codable, Equatable {
     "arisoo_openbot_agent_instructions",
     "arisoo_openbot_mcp_acl_set",
     "arisoo_openbot_mcp_test",
+    "arisoo_host_service_control",
+    "arisoo_host_service_upsert",
   ]
 
   public static let authorTools: [String] = Array(

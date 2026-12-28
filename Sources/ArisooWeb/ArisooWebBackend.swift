@@ -171,13 +171,24 @@ public protocol ArisooWebBackend: Sendable {
   func exportWorkItems(items: [WorkItemSummary], title: String, writeToDisk: Bool) async throws -> JSONValue
   func runMemoryUpkeep(dryRun: Bool) async throws -> JSONValue
   func runMemoryDream(dryRun: Bool) async throws -> JSONValue
+
+  // v0.5.8 macOS Host Services, Daemons & Port Registry
+  func hostServices(
+    kind: String?, contour: String?, state: String?, homelabOnly: Bool, query: String, refresh: Bool
+  ) async throws -> JSONValue
+  func hostServiceDetail(id: String) async throws -> JSONValue
+  func hostServiceLogs(id: String, stream: String, lines: Int) async throws -> JSONValue
+  func hostServiceAction(id: String, action: String, confirmProtected: Bool) async throws -> JSONValue
+  func hostServiceUpsertPlist(label: String, plistXML: String, reload: Bool) async throws -> JSONValue
+  func hostPorts(port: Int?, proto: String?, state: String?) async throws -> JSONValue
+  func hostDrift() async throws -> JSONValue
 }
 
 /// Shared constants and helpers for the official Arisoo plugin registry.
 public enum ArisooPluginRegistry {
   public static let pinnedVariableKey = "__arisoo_pinned_plugins"
-  public static let knownPluginIDs: [String] = ["openbot", "graphify"]
-  public static let defaultPinnedIDs: Set<String> = ["openbot"]
+  public static let knownPluginIDs: [String] = ["openbot", "graphify", "host"]
+  public static let defaultPinnedIDs: Set<String> = ["openbot", "host"]
 
   public static func parsePinnedIDs(from raw: String?) -> Set<String> {
     guard let raw, let data = raw.data(using: .utf8),
@@ -266,7 +277,25 @@ public enum ArisooPluginRegistry {
       "instanceCount": .integer(Int64(gAvailable ? 1 : 0)),
     ])
 
-    return .array([openbot, graphify])
+    let hostPlugin: JSONValue = .object([
+      "id": .string("host"),
+      "name": .string("Host & Ports"),
+      "description": .string("macOS LaunchAgents, LaunchDaemons (read-only), cron, Docker containers, and TCP/UDP port registry."),
+      "category": .string("infrastructure"),
+      "icon": .string("server"),
+      "pinned": .bool(pinnedIDs.contains("host")),
+      "defaultPinned": .bool(true),
+      "available": .bool(true),
+      "readOnly": .bool(false),
+      "mode": .string("phase1_tier1"),
+      "badgeCount": .integer(0),
+      "capabilities": .array([
+        .string("services"), .string("ports"), .string("cron"), .string("drift"),
+      ]),
+      "instanceCount": .integer(1),
+    ])
+
+    return .array([openbot, graphify, hostPlugin])
   }
 }
 
@@ -349,6 +378,42 @@ public extension ArisooWebBackend {
 
   func runMemoryDream(dryRun: Bool) async throws -> JSONValue {
     throw ArisooError.executionFailed("Memory dream is not supported by this backend.")
+  }
+
+  func hostServices(
+    kind: String?, contour: String?, state: String?, homelabOnly: Bool, query: String, refresh: Bool
+  ) async throws -> JSONValue {
+    .object(["services": .array([]), "total": .integer(0)])
+  }
+
+  func hostServiceDetail(id: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Host service '\(id)' not found.")
+  }
+
+  func hostServiceLogs(id: String, stream: String, lines: Int) async throws -> JSONValue {
+    throw ArisooError.notFound("Host service logs unavailable for '\(id)'.")
+  }
+
+  func hostServiceAction(id: String, action: String, confirmProtected: Bool) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Host service control is unavailable on this backend.")
+  }
+
+  func hostServiceUpsertPlist(label: String, plistXML: String, reload: Bool) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Host service plist upsert is unavailable on this backend.")
+  }
+
+  func hostPorts(port: Int?, proto: String?, state: String?) async throws -> JSONValue {
+    .object(["ports": .array([]), "total": .integer(0)])
+  }
+
+  func hostDrift() async throws -> JSONValue {
+    .object([
+      "unregistered_ports": .array([]),
+      "declared_down_ports": .array([]),
+      "conflicts": .array([]),
+      "dead_units": .array([]),
+      "audit": .array([]),
+    ])
   }
 
   func toggleJob(id: String, enabled: Bool) async throws -> JobSpec {

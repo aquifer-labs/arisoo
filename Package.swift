@@ -68,12 +68,12 @@ let package = Package(
     ),
     .target(
       name: "ArisooMCP",
-      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator", "ArisooConnectors"],
+      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator", "ArisooConnectors", "ArisooApple"],
       swiftSettings: duckdbSwiftSettings
     ),
     .target(
       name: "ArisooWeb",
-      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator", "ArisooConnectors"],
+      dependencies: ["ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooOrchestrator", "ArisooConnectors", "ArisooApple"],
       swiftSettings: duckdbSwiftSettings
     ),
     .target(
@@ -92,6 +92,7 @@ let package = Package(
         "ArisooConnectors",
         "ArisooMCP",
         "ArisooWeb",
+        "ArisooApple",
       ],
       exclude: ["Info.plist"],
       swiftSettings: duckdbSwiftSettings,
@@ -133,7 +134,7 @@ let package = Package(
       name: "ArisooCLITests",
       dependencies: [
         "arisoo", "ArisooCore", "ArisooEngine", "ArisooSQL", "ArisooMCP", "ArisooWeb",
-        "ArisooOrchestrator", "ArisooConnectors",
+        "ArisooOrchestrator", "ArisooConnectors", "ArisooApple",
       ],
       swiftSettings: duckdbSwiftSettings
     ),

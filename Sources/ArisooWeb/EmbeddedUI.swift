@@ -538,6 +538,54 @@ enum EmbeddedUI {
 
           <aside id="ob-reader" class="inspector-sheet ob-reader" aria-label="OpenBot detail reader"></aside>
         </section>
+
+        <!-- 8. HOST & PORTS PLUGIN WORKSPACE (Phase 1 Unprivileged Visibility + Tier 1 Control) -->
+        <section id="space-plugin-host" class="space ob-workspace" role="tabpanel" aria-label="Host & Ports Workspace" hidden>
+          <aside class="side-sheet ob-sidebar" aria-label="Host & Ports views">
+            <div class="ob-brand-row">
+              <div class="ob-brand-title">
+                <h2 class="side-title" style="margin:0;">Host &amp; Ports</h2>
+              </div>
+              <span class="ob-ro-pill">Phase 1</span>
+            </div>
+            <div class="mem-facet-lbl">Workspace</div>
+            <div class="ob-view-tabs" id="host-view-tabs" role="group" aria-label="Host & Ports view">
+              <button type="button" class="side-item active" data-hostview="services">Services</button>
+              <button type="button" class="side-item" data-hostview="ports">Port Registry</button>
+              <button type="button" class="side-item" data-hostview="cron">Scripts &amp; Cron</button>
+              <button type="button" class="side-item" data-hostview="drift">Drift &amp; Audit</button>
+            </div>
+            <div class="mem-search-wrap">
+              <input type="search" id="host-search" class="side-search" placeholder="Filter services or ports..." aria-label="Filter host services">
+            </div>
+            <button type="button" class="ob-toggle-row" id="host-homelab-only" role="switch" aria-checked="true">
+              <span>Homelab Only</span>
+              <span class="ui-switch" aria-hidden="true"><span class="ui-switch-thumb"></span></span>
+            </button>
+          </aside>
+
+          <div class="ob-center">
+            <div class="capsule-bar ob-topbar">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+                <span id="host-heading" class="ob-heading">Services</span>
+                <span id="host-count" class="muted num" style="font-size:var(--text-sub);"></span>
+                <div class="capsule-group glass seg" id="host-kind-pills" role="group" aria-label="Filter by kind">
+                  <button type="button" class="cap-btn active" data-hostkind="all">All</button>
+                  <button type="button" class="cap-btn" data-hostkind="launchd_user">Agents</button>
+                  <button type="button" class="cap-btn" data-hostkind="launchd_system">Daemons</button>
+                  <button type="button" class="cap-btn" data-hostkind="container">Containers</button>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <input type="number" id="host-check-port" class="side-search host-port-check" min="1" max="65535" placeholder="Check port..." aria-label="Check if port is free" hidden>
+                <button type="button" class="btn capsule sm" id="host-refresh-btn">Refresh</button>
+              </div>
+            </div>
+            <div id="host-body" class="mem-scroll-pane"></div>
+          </div>
+
+          <aside id="host-reader" class="inspector-sheet ob-reader" aria-label="Host service inspector"></aside>
+        </section>
       </main>
 
       <nav id="bottom-tab-bar" class="bottom-bar glass" role="navigation" aria-label="Mobile navigation">

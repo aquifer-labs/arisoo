@@ -53,6 +53,17 @@ public actor RunLedger {
         note TEXT,
         updated_at REAL NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS host_service_audit (
+        id TEXT NOT NULL PRIMARY KEY,
+        timestamp TEXT NOT NULL,
+        service_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        detail TEXT NOT NULL,
+        created_at REAL NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS host_service_audit_created ON host_service_audit (created_at DESC);
       """)
     try database.execute("BEGIN IMMEDIATE")
     do {
@@ -368,6 +379,52 @@ public actor RunLedger {
         ))
       }
       return items
+    }
+  }
+
+  /// Appends a control-plane or MCP host service action to `host_service_audit`.
+  public func recordHostServiceAudit(
+    id: String = UUID().uuidString,
+    timestamp: String = ISO8601DateFormatter().string(from: .now),
+    serviceID: String,
+    action: String,
+    actor: String,
+    ok: Bool,
+    detail: String
+  ) throws {
+    try database.statement("""
+      INSERT INTO host_service_audit (id, timestamp, service_id, action, actor, ok, detail, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      """, bindings: [
+      .text(id), .text(timestamp), .text(serviceID), .text(action),
+      .text(actor), .integer(ok ? 1 : 0), .text(detail), .real(Date.now.timeIntervalSince1970),
+    ]) { statement in
+      _ = try database.step(statement)
+    }
+  }
+
+  /// Lists recent host service audit entries newest-first.
+  public func listHostServiceAudit(limit: Int = 100) throws -> [[String: String]] {
+    let bounded = max(1, min(limit, 500))
+    return try database.statement("""
+      SELECT id, timestamp, service_id, action, actor, ok, detail
+      FROM host_service_audit
+      ORDER BY created_at DESC
+      LIMIT ?
+      """, bindings: [.integer(Int64(bounded))]) { statement in
+      var out: [[String: String]] = []
+      while try database.step(statement) == SQLITE_ROW {
+        out.append([
+          "id": Self.text(statement, 0) ?? "",
+          "timestamp": Self.text(statement, 1) ?? "",
+          "service_id": Self.text(statement, 2) ?? "",
+          "action": Self.text(statement, 3) ?? "",
+          "actor": Self.text(statement, 4) ?? "",
+          "ok": sqlite3_column_int64(statement, 5) == 1 ? "true" : "false",
+          "detail": Self.text(statement, 6) ?? "",
+        ])
+      }
+      return out
     }
   }
 

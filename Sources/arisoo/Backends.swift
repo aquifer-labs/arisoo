@@ -1,3 +1,4 @@
+import ArisooApple
 import ArisooCore
 import ArisooEngine
 import ArisooMCP
@@ -399,6 +400,7 @@ struct LiveWebBackend: ArisooWebBackend {
   private let translationCache: MemoryTranslationCache?
   private let workItemOverrideStore: WorkItemOverrideStore?
   private let docResolver: DocumentMediaResolver
+  private let hostRegistry: HostServiceRegistry
 
   init(config: ArisooConfig, executor: any QueryExecutor, scheduler: Scheduler?) {
     self.config = config
@@ -443,6 +445,7 @@ struct LiveWebBackend: ArisooWebBackend {
     addRoot(label: "media-cas", path: "/Volumes/t7_ssd/homelab-storage/dwh/media-cas")
     addRoot(label: "icloud_docs", path: config.wiki.icloudDocsRoot)
     self.docResolver = DocumentMediaResolver(roots: docRoots, catalogAlias: config.lake.alias)
+    self.hostRegistry = HostServiceRegistry(config: config.hostServices)
 
     // Attach pluggable MemoryProviderRegistry; preserves 100% backward compatibility
     // when [[memory.providers]] is omitted.
@@ -1969,6 +1972,110 @@ struct LiveWebBackend: ArisooWebBackend {
     var args = ["dream", "--out", outDir.path]
     if dryRun { args.append("--dry-run") }
     return try await runArtesianSubcommand(args: args, dryRun: dryRun, label: "dream")
+  }
+
+  func hostServices(
+    kind: String?, contour: String?, state: String?, homelabOnly: Bool, query: String, refresh: Bool
+  ) async throws -> JSONValue {
+    let registry = hostRegistry
+    let filter = HostServiceFilter(
+      kind: kind, contour: contour, state: state, homelabOnly: homelabOnly, query: query
+    )
+    let items = await Task.detached(priority: .utility) {
+      registry.listServices(filter: filter, refresh: refresh)
+    }.value
+    return .object([
+      "services": try JSONValue.from(items),
+      "total": .integer(Int64(items.count)),
+    ])
+  }
+
+  func hostServiceDetail(id: String) async throws -> JSONValue {
+    let registry = hostRegistry
+    let detail = await Task.detached(priority: .utility) { registry.detail(id: id) }.value
+    guard let detail else { throw ArisooError.notFound("Host service '\(id)' not found.") }
+    return try JSONValue.from(detail)
+  }
+
+  func hostServiceLogs(id: String, stream: String, lines: Int) async throws -> JSONValue {
+    let registry = hostRegistry
+    let res = try await Task.detached(priority: .utility) {
+      try registry.readLogs(id: id, stream: stream, lines: lines)
+    }.value
+    return try JSONValue.from(res)
+  }
+
+  func hostServiceAction(id: String, action: String, confirmProtected: Bool) async throws -> JSONValue {
+    guard let parsed = HostServiceAction(rawValue: action.lowercased()) else {
+      throw ArisooError.invalidData("Unsupported action '\(action)'.")
+    }
+    let registry = hostRegistry
+    do {
+      let msg = try await Task.detached(priority: .utility) {
+        try registry.performAction(id: id, action: parsed, viaMCP: false, confirmProtected: confirmProtected)
+      }.value
+      if let ledger = try? openLedger() {
+        try? await ledger.recordHostServiceAudit(
+          serviceID: id, action: parsed.rawValue, actor: "web-admin", ok: true, detail: msg
+        )
+      }
+      return .object(["ok": .bool(true), "id": .string(id), "action": .string(parsed.rawValue), "message": .string(msg)])
+    } catch {
+      if let ledger = try? openLedger() {
+        try? await ledger.recordHostServiceAudit(
+          serviceID: id, action: parsed.rawValue, actor: "web-admin", ok: false, detail: error.localizedDescription
+        )
+      }
+      throw error
+    }
+  }
+
+  func hostServiceUpsertPlist(label: String, plistXML: String, reload: Bool) async throws -> JSONValue {
+    let registry = hostRegistry
+    do {
+      let path = try await Task.detached(priority: .utility) {
+        try registry.upsertUserPlist(label: label, plistXML: plistXML, reload: reload)
+      }.value
+      if let ledger = try? openLedger() {
+        try? await ledger.recordHostServiceAudit(
+          serviceID: "launchd_user:\(label)", action: "upsert_plist", actor: "web-admin", ok: true, detail: path
+        )
+      }
+      return .object(["ok": .bool(true), "label": .string(label), "path": .string(path)])
+    } catch {
+      if let ledger = try? openLedger() {
+        try? await ledger.recordHostServiceAudit(
+          serviceID: "launchd_user:\(label)", action: "upsert_plist", actor: "web-admin", ok: false, detail: error.localizedDescription
+        )
+      }
+      throw error
+    }
+  }
+
+  func hostPorts(port: Int?, proto: String?, state: String?) async throws -> JSONValue {
+    let registry = hostRegistry
+    let snap = await Task.detached(priority: .utility) { registry.snapshot(refresh: false) }.value
+    let filtered = snap.ports.filter { b in
+      if let port, b.port != port { return false }
+      if let proto, !proto.isEmpty, proto != "all", b.proto.lowercased() != proto.lowercased() { return false }
+      if let state, !state.isEmpty, state != "all", b.state.lowercased() != state.lowercased() { return false }
+      return true
+    }
+    return .object([
+      "ports": try JSONValue.from(filtered),
+      "total": .integer(Int64(filtered.count)),
+    ])
+  }
+
+  func hostDrift() async throws -> JSONValue {
+    let registry = hostRegistry
+    let snap = await Task.detached(priority: .utility) { registry.snapshot(refresh: false) }.value
+    let auditRows: [JSONValue] = (try? await openLedger().listHostServiceAudit(limit: 100))?.map { row in
+      .object(row.mapValues(JSONValue.string))
+    } ?? []
+    var obj = (try JSONValue.from(snap.drift)).objectValue ?? [:]
+    obj["audit"] = .array(auditRows)
+    return .object(obj)
   }
 
   private func runArtesianSubcommand(args: [String], dryRun: Bool, label: String) async throws -> JSONValue {

@@ -85,6 +85,14 @@ public protocol ArisooMCPBackend: Sendable {
     arguments: [String: JSONValue],
     callerRole: MCPAccessMode
   ) async throws -> JSONValue
+
+  // v0.5.8 macOS Host Services, Daemons & Port Registry
+  func hostRead(tool: String, arguments: [String: JSONValue]) async throws -> JSONValue
+  func hostWrite(
+    tool: String,
+    arguments: [String: JSONValue],
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue
 }
 
 public extension ArisooMCPBackend {
@@ -92,6 +100,18 @@ public extension ArisooMCPBackend {
     -> JSONValue
   {
     throw ArisooError.executionFailed("Semantic operations are unavailable.")
+  }
+
+  func hostRead(tool: String, arguments: [String: JSONValue]) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Host services registry is unavailable.")
+  }
+
+  func hostWrite(
+    tool: String,
+    arguments: [String: JSONValue],
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Host services registry control is unavailable.")
   }
 
   func semantic(
@@ -981,6 +1001,23 @@ public struct ArisooMCPServer: Sendable {
         arguments: args.values,
         callerRole: effectiveCallerRole
       ).jsonString()
+    case .hostServices, .hostServiceInspect, .hostServiceLogs, .hostPorts:
+      if case .tenant = tenant {
+        throw ArisooError.securityViolation("Host service tools are restricted to shared/admin profiles.")
+      }
+      return try await backend.hostRead(tool: tool.rawValue, arguments: args.values).jsonString()
+    case .hostServiceControl, .hostServiceUpsert:
+      guard effectiveCallerRole == .admin else {
+        throw ArisooError.securityViolation("Host service mutation tool '\(tool.rawValue)' requires admin role.")
+      }
+      if case .tenant = tenant {
+        throw ArisooError.securityViolation("Host service mutation tools are restricted to shared/admin profiles.")
+      }
+      return try await backend.hostWrite(
+        tool: tool.rawValue,
+        arguments: args.values,
+        callerRole: effectiveCallerRole
+      ).jsonString()
     }
   }
 
@@ -1150,6 +1187,12 @@ private enum Tool: String, CaseIterable {
   case openbotAgentInstructions = "arisoo_openbot_agent_instructions"
   case openbotMCPACLSet = "arisoo_openbot_mcp_acl_set"
   case openbotMCPTest = "arisoo_openbot_mcp_test"
+  case hostServices = "arisoo_host_services"
+  case hostServiceInspect = "arisoo_host_service_inspect"
+  case hostServiceLogs = "arisoo_host_service_logs"
+  case hostPorts = "arisoo_host_ports"
+  case hostServiceControl = "arisoo_host_service_control"
+  case hostServiceUpsert = "arisoo_host_service_upsert"
 
   static let directions = ["upstream", "downstream", "both"]
 
@@ -1168,7 +1211,8 @@ private enum Tool: String, CaseIterable {
     case .ingestApprove, .connectorList, .connectorInspect, .connectorRoutineUpdate,
       .pluginPin, .openbotSendMessage, .openbotAnswerPrompt, .openbotAnswerApproval,
       .openbotRoutineCreate, .openbotRoutineUpdate, .openbotRoutineDelete,
-      .openbotAgentSettings, .openbotAgentInstructions, .openbotMCPACLSet, .openbotMCPTest:
+      .openbotAgentSettings, .openbotAgentInstructions, .openbotMCPACLSet, .openbotMCPTest,
+      .hostServiceControl, .hostServiceUpsert:
       true
     default:
       false
@@ -1422,6 +1466,44 @@ private enum Tool: String, CaseIterable {
       description = "Admin-only safe JSON-RPC initialize probe against a configured OpenBot MCP server."
       properties = ["connector_id": string, "server_id": string]
       required = ["server_id"]
+    case .hostServices:
+      description = "List macOS LaunchAgents, LaunchDaemons (read-only), cron entries, and Docker containers."
+      properties = [
+        "kind": string, "contour": string, "state": string,
+        "homelab_only": bool, "q": string, "refresh": bool,
+      ]
+      required = []
+    case .hostServiceInspect:
+      description = "Inspect a host service including ports, dependencies, and redacted plist XML."
+      properties = ["id": string]
+      required = ["id"]
+    case .hostServiceLogs:
+      description = "Tail declared stdout/stderr log paths for a host service."
+      properties = [
+        "id": string,
+        "stream": Self.property("string", choices: ["stdout", "stderr", "both"]),
+        "lines": Self.property("integer", defaultValue: .integer(100), maximum: .integer(500)),
+      ]
+      required = ["id"]
+    case .hostPorts:
+      description = "Inspect live TCP/UDP port bindings (via netstat -anv) joined with Caddy, Docker, and inventory."
+      properties = [
+        "port": Self.property("integer"),
+        "proto": Self.property("string", choices: ["tcp", "udp"]),
+        "state": Self.property("string", choices: ["all", "listening", "conflict", "unregistered", "declared_down"]),
+      ]
+      required = []
+    case .hostServiceControl:
+      description = "Admin-only Tier 1 control (user LaunchAgents & Docker). Protected router services are hard-blocked via MCP."
+      properties = [
+        "id": string,
+        "action": Self.property("string", choices: ["start", "stop", "restart", "enable", "disable", "kickstart"]),
+      ]
+      required = ["id", "action"]
+    case .hostServiceUpsert:
+      description = "Admin-only atomic user LaunchAgent plist create/update (plutil-linted, prefix-restricted)."
+      properties = ["label": string, "plist_xml": string, "reload": bool]
+      required = ["label", "plist_xml"]
     }
 
     var schema: [String: JSONValue] = ["type": .string("object"), "properties": .object(properties)]
