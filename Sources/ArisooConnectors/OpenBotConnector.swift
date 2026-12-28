@@ -910,6 +910,10 @@ public struct OpenBotConnector: AgentRuntimeConnector {
   }
 
   public func getPending(agentID: String) async throws -> JSONValue {
+    try await listPending(agentID: agentID)
+  }
+
+  public func listPending(agentID: String) async throws -> JSONValue {
     let (endpoint, token) = try requireHTTPAPIEndpoint(agentID: agentID)
     let data = try await httpRequest(
       method: "GET",
@@ -918,7 +922,56 @@ public struct OpenBotConnector: AgentRuntimeConnector {
       token: token,
       body: nil
     )
-    return try JSONValue.parse(data: data)
+    let parsed = try JSONValue.parse(data: data)
+    guard var obj = parsed.objectValue else {
+      return .object(["prompts": .array([]), "approvals": .array([])])
+    }
+    if obj["prompts"] == nil { obj["prompts"] = .array([]) }
+    if obj["approvals"] == nil { obj["approvals"] = .array([]) }
+    return .object(obj)
+  }
+
+  public func answerPrompt(
+    agentID: String,
+    requestID: String,
+    answers: [String: [String]],
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    let (endpoint, token) = try requireMutationEndpoint(agentID: agentID, callerRole: callerRole)
+    try Self.validateIdentifierSegment(requestID, label: "requestID")
+    let payload: [String: Any] = ["answers": answers]
+    let bodyData = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    let data = try await httpRequest(
+      method: "POST",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/prompts/\(requestID)",
+      token: token,
+      body: bodyData
+    )
+    return data.isEmpty ? .object(["ok": .bool(true)]) : try JSONValue.parse(data: data)
+  }
+
+  public func answerApproval(
+    agentID: String,
+    requestID: String,
+    decision: String,
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    let (endpoint, token) = try requireMutationEndpoint(agentID: agentID, callerRole: callerRole)
+    try Self.validateIdentifierSegment(requestID, label: "requestID")
+    let cleanDecision = decision.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanDecision.isEmpty else {
+      throw ArisooError.invalidData("Approval decision cannot be empty.")
+    }
+    let bodyData = try JSONEncoder().encode(JSONValue.object(["decision": .string(cleanDecision)]))
+    let data = try await httpRequest(
+      method: "POST",
+      baseURL: endpoint,
+      path: "/v1/agents/\(agentID)/approvals/\(requestID)",
+      token: token,
+      body: bodyData
+    )
+    return data.isEmpty ? .object(["ok": .bool(true)]) : try JSONValue.parse(data: data)
   }
 
   public func clearAgentContext(agentID: String, callerRole: MCPAccessMode) async throws {
@@ -2033,7 +2086,7 @@ public struct OpenBotConnector: AgentRuntimeConnector {
         }
         timer.resume()
 
-        let initReq = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"arisoo-probe","version":"0.5.5"}}}"# + "\n"
+        let initReq = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"arisoo-probe","version":"0.5.6"}}}"# + "\n"
         do {
           try stdinPipe.fileHandleForWriting.write(contentsOf: Data(initReq.utf8))
         } catch {
@@ -2152,7 +2205,7 @@ public struct OpenBotConnector: AgentRuntimeConnector {
       return req
     }
 
-    let initBody = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"arisoo-probe","version":"0.5.5"}}}"#
+    let initBody = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"arisoo-probe","version":"0.5.6"}}}"#
     do {
       let (data, response) = try await session.data(for: makePost(body: initBody, sessionID: nil))
       guard let http = response as? HTTPURLResponse else {

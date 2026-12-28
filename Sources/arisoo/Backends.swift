@@ -396,6 +396,7 @@ struct LiveWebBackend: ArisooWebBackend {
   let memoryStore: (any MemoryStoreProvider)?
   private let ephemeralMemorySigningKey: Data
   private let translationCache: MemoryTranslationCache?
+  private let workItemOverrideStore: WorkItemOverrideStore?
   private let docResolver: DocumentMediaResolver
 
   init(config: ArisooConfig, executor: any QueryExecutor, scheduler: Scheduler?) {
@@ -408,7 +409,19 @@ struct LiveWebBackend: ArisooWebBackend {
 
     let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
       .appendingPathComponent("runs.sqlite3").path
-    self.translationCache = try? MemoryTranslationCache(sqlitePath: ledgerPath)
+    let transCfg = config.memory?.translation ?? MemoryTranslationConfig()
+    let transEndpoints = transCfg.endpoints.compactMap { raw -> MemoryTranslationCache.LocalEndpoint? in
+      guard let url = URL(string: raw), let host = url.host else { return nil }
+      let name = url.port == 1234 ? "lmstudio" : (url.port == 8080 ? "mlx" : (url.port == 11434 ? "ollama" : host))
+      return MemoryTranslationCache.LocalEndpoint(name: name, baseURL: url)
+    }
+    self.translationCache = try? MemoryTranslationCache(
+      sqlitePath: ledgerPath,
+      endpoints: transEndpoints.isEmpty ? MemoryTranslationCache.defaultEndpoints : transEndpoints,
+      geminiAPIKeyFile: transCfg.geminiAPIKeyFile,
+      geminiModel: transCfg.geminiModel
+    )
+    self.workItemOverrideStore = try? WorkItemOverrideStore(sqlitePath: ledgerPath)
 
     var docRoots: [DocumentMediaResolver.Root] = []
     var seenRootPaths = Set<String>()
@@ -659,6 +672,26 @@ struct LiveWebBackend: ArisooWebBackend {
 
   func listModels() async -> [ModelSpec] {
     loadModelsSafe()
+  }
+
+  func listModelsWithCatalog(allowTenantCatalogs: Bool) async -> [JSONValue] {
+    let models = loadModelsSafe()
+    return models.compactMap { m in
+      let catalogAlias: String
+      switch m.scope {
+      case .shared:
+        catalogAlias = config.lake.alias
+      case .tenant(let id):
+        if !allowTenantCatalogs { return nil }
+        catalogAlias = config.tenants[id]?.catalogAlias ?? "lake_\(id)"
+      case .tenantTemplate:
+        if !allowTenantCatalogs { return nil }
+        catalogAlias = config.tenants.values.first?.catalogAlias ?? config.lake.alias
+      }
+      guard var obj = (try? JSONValue.from(m))?.objectValue else { return nil }
+      obj["catalog"] = .string(catalogAlias)
+      return .object(obj)
+    }
   }
 
   func listAudits() async -> [AuditSpec] {
@@ -1206,6 +1239,43 @@ struct LiveWebBackend: ArisooWebBackend {
   func explainSQL(
     _ sql: String, analyze: Bool, catalog: String?, allowTenantCatalogs: Bool
   ) async throws -> JSONValue {
+    let explicitRequested = catalog?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let isImplicitOrShared = explicitRequested == nil
+      || explicitRequested!.isEmpty
+      || explicitRequested!.lowercased() == config.lake.alias.lowercased()
+      || explicitRequested!.lowercased() == "shared"
+    do {
+      return try await executeExplainSQL(sql, analyze: analyze, catalog: catalog, allowTenantCatalogs: allowTenantCatalogs)
+    } catch {
+      guard allowTenantCatalogs, isImplicitOrShared, !config.tenants.isEmpty else {
+        throw error
+      }
+      let msg = error.localizedDescription
+      if let cat = TenantCatalogResolver.extractMissingCatalogName(from: msg),
+        let match = config.tenants.values.first(where: {
+          $0.catalogAlias.lowercased() == cat.lowercased() || $0.id.lowercased() == cat.lowercased()
+        })
+      {
+        return try await executeExplainSQL(sql, analyze: analyze, catalog: match.catalogAlias, allowTenantCatalogs: true)
+      }
+      if let missingTable = TenantCatalogResolver.extractMissingTableName(from: msg) {
+        let matches = await findMatchingTenantCatalogs(for: missingTable)
+        if matches.count == 1 {
+          return try await executeExplainSQL(sql, analyze: analyze, catalog: matches[0], allowTenantCatalogs: true)
+        } else if matches.count > 1 {
+          let qualified = matches.map { "\($0).\(missingTable)" }.joined(separator: ", ")
+          throw ArisooError.invalidSQL(
+            "Table '\(missingTable)' exists in multiple tenant catalogs. Qualify it as: \(qualified)."
+          )
+        }
+      }
+      throw error
+    }
+  }
+
+  private func executeExplainSQL(
+    _ sql: String, analyze: Bool, catalog: String?, allowTenantCatalogs: Bool
+  ) async throws -> JSONValue {
     let target = try resolveWebCatalog(catalog, allowTenantCatalogs: allowTenantCatalogs)
     do {
       let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: target.alias)
@@ -1505,6 +1575,43 @@ struct LiveWebBackend: ArisooWebBackend {
   func runReadOnlySQL(
     _ sql: String, maxRows: Int, catalog: String?, allowTenantCatalogs: Bool
   ) async throws -> QueryTable {
+    let explicitRequested = catalog?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let isImplicitOrShared = explicitRequested == nil
+      || explicitRequested!.isEmpty
+      || explicitRequested!.lowercased() == config.lake.alias.lowercased()
+      || explicitRequested!.lowercased() == "shared"
+    do {
+      return try await executeReadOnlySQL(sql, maxRows: maxRows, catalog: catalog, allowTenantCatalogs: allowTenantCatalogs)
+    } catch {
+      guard allowTenantCatalogs, isImplicitOrShared, !config.tenants.isEmpty else {
+        throw error
+      }
+      let msg = error.localizedDescription
+      if let cat = TenantCatalogResolver.extractMissingCatalogName(from: msg),
+        let match = config.tenants.values.first(where: {
+          $0.catalogAlias.lowercased() == cat.lowercased() || $0.id.lowercased() == cat.lowercased()
+        })
+      {
+        return try await executeReadOnlySQL(sql, maxRows: maxRows, catalog: match.catalogAlias, allowTenantCatalogs: true)
+      }
+      if let missingTable = TenantCatalogResolver.extractMissingTableName(from: msg) {
+        let matches = await findMatchingTenantCatalogs(for: missingTable)
+        if matches.count == 1 {
+          return try await executeReadOnlySQL(sql, maxRows: maxRows, catalog: matches[0], allowTenantCatalogs: true)
+        } else if matches.count > 1 {
+          let qualified = matches.map { "\($0).\(missingTable)" }.joined(separator: ", ")
+          throw ArisooError.invalidSQL(
+            "Table '\(missingTable)' exists in multiple tenant catalogs. Qualify it as: \(qualified)."
+          )
+        }
+      }
+      throw error
+    }
+  }
+
+  private func executeReadOnlySQL(
+    _ sql: String, maxRows: Int, catalog: String?, allowTenantCatalogs: Bool
+  ) async throws -> QueryTable {
     let target = try resolveWebCatalog(catalog, allowTenantCatalogs: allowTenantCatalogs)
     do {
       let compiled = try ArisooSQLCompiler.compile(sql, catalogPrefix: target.alias)
@@ -1518,6 +1625,36 @@ struct LiveWebBackend: ArisooWebBackend {
       if let closeable = target.ownedEngine { await closeable.close() }
       throw error
     }
+  }
+
+  private func findMatchingTenantCatalogs(for tableRef: String) async -> [String] {
+    let parts = tableRef.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+    guard parts.count == 2 || parts.count == 1 else { return [] }
+    let targetSchema = parts.count == 2 ? parts[0].lowercased() : nil
+    let targetTable = parts.last!.lowercased()
+    var matched: [String] = []
+    for id in config.tenants.keys.sorted() {
+      guard let tenant = config.tenants[id] else { continue }
+      guard let engine = try? ArisooCLI.makeReadOnlyEngine(
+        for: config, tenant: .tenant(id), includeFederation: false
+      ) else { continue }
+      let q = ArisooEngine.sqlSingleQuoted
+      let schemaClause = targetSchema.map { "AND lower(table_schema) = \(q($0))" } ?? ""
+      let probeSQL = """
+        SELECT 1 FROM information_schema.tables
+        WHERE lower(table_catalog) = \(q(tenant.catalogAlias.lowercased()))
+          \(schemaClause)
+          AND lower(table_name) = \(q(targetTable))
+        LIMIT 1
+        """
+      if let res = try? await engine.query(
+        probeSQL, budget: QueryBudget(maxRows: 1, maxBytes: 256, timeoutSeconds: 5)
+      ), !res.rows.isEmpty {
+        matched.append(tenant.catalogAlias)
+      }
+      await engine.close()
+    }
+    return matched
   }
 
   private struct ResolvedWebCatalog {
@@ -1734,8 +1871,156 @@ struct LiveWebBackend: ArisooWebBackend {
     }
     let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
       .appendingPathComponent("runs.sqlite3").path
-    let cache = try MemoryTranslationCache(sqlitePath: ledgerPath)
+    let transCfg = config.memory?.translation ?? MemoryTranslationConfig()
+    let transEndpoints = transCfg.endpoints.compactMap { raw -> MemoryTranslationCache.LocalEndpoint? in
+      guard let url = URL(string: raw), let host = url.host else { return nil }
+      let name = url.port == 1234 ? "lmstudio" : (url.port == 8080 ? "mlx" : (url.port == 11434 ? "ollama" : host))
+      return MemoryTranslationCache.LocalEndpoint(name: name, baseURL: url)
+    }
+    let cache = try MemoryTranslationCache(
+      sqlitePath: ledgerPath,
+      endpoints: transEndpoints.isEmpty ? MemoryTranslationCache.defaultEndpoints : transEndpoints,
+      geminiAPIKeyFile: transCfg.geminiAPIKeyFile,
+      geminiModel: transCfg.geminiModel
+    )
     return try await cache.translate(nodeId: nodeId, lang: lang, title: title, content: content)
+  }
+
+  func workItemOverrides() async -> [String: String] {
+    if let store = workItemOverrideStore {
+      return await store.allOverrides()
+    }
+    let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+      .appendingPathComponent("runs.sqlite3").path
+    guard let store = try? WorkItemOverrideStore(sqlitePath: ledgerPath) else { return [:] }
+    return await store.allOverrides()
+  }
+
+  func setWorkItemStatus(taskKey: String, status: String) async throws -> JSONValue {
+    let store: WorkItemOverrideStore
+    if let existing = workItemOverrideStore {
+      store = existing
+    } else {
+      let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+        .appendingPathComponent("runs.sqlite3").path
+      store = try WorkItemOverrideStore(sqlitePath: ledgerPath)
+    }
+    let saved = try await store.setStatus(status, for: taskKey)
+    return .object([
+      "ok": .bool(true),
+      "taskKey": .string(saved.taskKey),
+      "status": .string(saved.status),
+      "updatedAt": .string(saved.updatedAt),
+    ])
+  }
+
+  func exportWorkItems(items: [WorkItemSummary], title: String, writeToDisk: Bool) async throws -> JSONValue {
+    let exported = WorkItemMarkdownExporter.export(items: items, title: title)
+    let filename = config.workItemsSync.filename
+    var writtenPath: JSONValue = .null
+    if writeToDisk, let rawDir = config.workItemsSync.directory?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !rawDir.isEmpty
+    {
+      let dirPath = config.resolvedPath(rawDir)
+      let dirURL = URL(fileURLWithPath: dirPath, isDirectory: true)
+      try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+      let safeName = URL(fileURLWithPath: filename).lastPathComponent
+      let fileURL = dirURL.appendingPathComponent(safeName.isEmpty ? "arisoo-work-items.md" : safeName)
+      try AtomicFile.write(Data(exported.markdown.utf8), to: fileURL)
+      writtenPath = .string(fileURL.path)
+    }
+    return .object([
+      "ok": .bool(true),
+      "filename": .string(filename),
+      "markdown": .string(exported.markdown),
+      "notion": exported.notion,
+      "writtenPath": writtenPath,
+      "count": .integer(Int64(items.count)),
+    ])
+  }
+
+  func runMemoryUpkeep(dryRun: Bool) async throws -> JSONValue {
+    var args = ["upkeep"]
+    if dryRun { args.append("--dry-run") }
+    return try await runArtesianSubcommand(args: args, dryRun: dryRun, label: "upkeep")
+  }
+
+  func runMemoryDream(dryRun: Bool) async throws -> JSONValue {
+    let day = String(ISO8601DateFormatter().string(from: .now).prefix(10))
+    let outDir = artesianTelemetryDirectory
+      .appendingPathComponent("dreams", isDirectory: true)
+      .appendingPathComponent("\(day)-arisoo", isDirectory: true)
+    try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    var args = ["dream", "--out", outDir.path]
+    if dryRun { args.append("--dry-run") }
+    return try await runArtesianSubcommand(args: args, dryRun: dryRun, label: "dream")
+  }
+
+  private func runArtesianSubcommand(args: [String], dryRun: Bool, label: String) async throws -> JSONValue {
+    let configured = config.memory?.cliCommand?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let binCandidates = [
+      configured,
+      "/opt/homebrew/bin/artesian",
+      "/usr/local/bin/artesian",
+      FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/artesian").path,
+    ].compactMap { $0 }.filter { !$0.isEmpty }
+    guard let executable = binCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+      throw ArisooError.notFound("artesian binary not found (checked configured cli_command and standard bin paths).")
+    }
+
+    let started = Date()
+    let outcome = try await Task.detached(priority: .utility) { () -> (Int32, String, String, Bool) in
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: executable)
+      proc.arguments = args
+      let outPipe = Pipe()
+      let errPipe = Pipe()
+      proc.standardOutput = outPipe
+      proc.standardError = errPipe
+      try proc.run()
+
+      let deadline = Date().addingTimeInterval(60)
+      var timedOut = false
+      while proc.isRunning {
+        if Date() >= deadline {
+          timedOut = true
+          proc.terminate()
+          break
+        }
+        try? await Task.sleep(for: .milliseconds(100))
+      }
+      proc.waitUntilExit()
+      let stdoutData = outPipe.fileHandleForReading.readDataToEndOfFile()
+      let stderrData = errPipe.fileHandleForReading.readDataToEndOfFile()
+      let out = String(decoding: stdoutData.prefix(64_000), as: UTF8.self)
+      let err = String(decoding: stderrData.prefix(16_000), as: UTF8.self)
+      return (proc.terminationStatus, out, err, timedOut)
+    }.value
+
+    let durationMs = Date().timeIntervalSince(started) * 1000.0
+    let ok = !outcome.3 && outcome.0 == 0
+    let summary: String
+    if outcome.3 {
+      summary = "Timed out after 60s running artesian \(label)."
+    } else if ok {
+      summary = outcome.1.split(whereSeparator: \.isNewline).first.map(String.init)
+        ?? "artesian \(label) completed (\(dryRun ? "dry-run" : "applied"))."
+    } else {
+      summary = outcome.2.split(whereSeparator: \.isNewline).first.map(String.init)
+        ?? "artesian \(label) exited with status \(outcome.0)."
+    }
+    return .object([
+      "ok": .bool(ok),
+      "command": .string(([executable] + args).joined(separator: " ")),
+      "action": .string(label),
+      "dryRun": .bool(dryRun),
+      "timedOut": .bool(outcome.3),
+      "exitCode": .integer(Int64(outcome.0)),
+      "durationMs": .number((durationMs * 10).rounded() / 10),
+      "stdout": .string(outcome.1),
+      "stderr": .string(outcome.2),
+      "summary": .string(summary),
+    ])
   }
 
   private func openLedger() throws -> RunLedger {
@@ -1830,4 +2115,45 @@ private func catalogColumns(for rows: [[CellValue]]) -> String {
     WHERE (table_catalog, table_schema, table_name) IN (\(keys.joined(separator: ", ")))
     ORDER BY table_catalog, table_schema, table_name, ordinal_position
     """
+}
+
+/// Pure helper extracting missing DuckDB table/catalog references for tenant auto-resolution.
+enum TenantCatalogResolver {
+  static func extractMissingTableName(from message: String) -> String? {
+    // Matches: `Table with name raw.clue__cycles does not exist!` or `Table with name "raw"."clue__cycles" does not exist!`
+    let patterns = [
+      #"Table with name\s+"?([A-Za-z_][A-Za-z0-9_]*)"?\."?([A-Za-z_][A-Za-z0-9_]*)"?\s+does not exist"#,
+      #"Table with name\s+"?([A-Za-z_][A-Za-z0-9_]*)"?\s+does not exist"#,
+    ]
+    for (idx, pattern) in patterns.enumerated() {
+      guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+      let range = NSRange(message.startIndex..., in: message)
+      guard let match = regex.firstMatch(in: message, range: range) else { continue }
+      if idx == 0,
+        let r1 = Range(match.range(at: 1), in: message),
+        let r2 = Range(match.range(at: 2), in: message)
+      {
+        return "\(message[r1]).\(message[r2])"
+      }
+      if idx == 1, let r1 = Range(match.range(at: 1), in: message) {
+        return String(message[r1])
+      }
+    }
+    return nil
+  }
+
+  static func extractMissingCatalogName(from message: String) -> String? {
+    let pattern = #"Catalog with name\s+"?([A-Za-z_][A-Za-z0-9_]*)"?\s+does not exist"#
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+    let range = NSRange(message.startIndex..., in: message)
+    guard let match = regex.firstMatch(in: message, range: range),
+      let r1 = Range(match.range(at: 1), in: message)
+    else { return nil }
+    return String(message[r1])
+  }
+
+  static func ambiguousTableError(tableRef: String, matchingCatalogs: [String]) -> String {
+    let qualified = matchingCatalogs.sorted().map { "\($0).\(tableRef)" }.joined(separator: ", ")
+    return "Table '\(tableRef)' exists in multiple tenant catalogs. Qualify it as: \(qualified)."
+  }
 }

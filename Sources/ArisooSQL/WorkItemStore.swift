@@ -1,5 +1,6 @@
 import ArisooCore
 import Foundation
+import SQLite3
 
 /// Qualified unique identity for a work item across collections and scopes.
 /// Two projects can independently mint `local:T-001` without colliding.
@@ -462,12 +463,269 @@ public struct WorkItemProjectCount: Sendable, Codable, Equatable {
   }
 }
 
+/// Compact linked memory node reference returned with a work item summary.
+public struct WorkItemMemoryNodeRef: Sendable, Codable, Equatable {
+  public var id: String
+  public var title: String
+  public var namespace: String
+  public var collection: String
+  public var state: String
+
+  public init(id: String, title: String, namespace: String, collection: String, state: String = "active") {
+    self.id = id
+    self.title = title
+    self.namespace = namespace
+    self.collection = collection
+    self.state = state
+  }
+}
+
+/// Durable SQLite store for drag-and-drop Kanban status overrides.
+public actor WorkItemOverrideStore {
+  private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+  public static let validStatuses: Set<String> = ["todo", "doing", "blocked", "done"]
+
+  private final class DBHandle: @unchecked Sendable {
+    let raw: OpaquePointer
+    init(_ raw: OpaquePointer) { self.raw = raw }
+    deinit { sqlite3_close(raw) }
+  }
+
+  private let dbHandle: DBHandle
+  private var db: OpaquePointer? { dbHandle.raw }
+
+  public init(sqlitePath: String) throws {
+    let parent = URL(fileURLWithPath: sqlitePath).deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+    var handle: OpaquePointer?
+    let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+    guard sqlite3_open_v2(sqlitePath, &handle, flags, nil) == SQLITE_OK, let handle else {
+      let msg = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
+      if let handle { sqlite3_close(handle) }
+      throw ArisooError.executionFailed("Failed to open work_item_overrides SQLite: \(msg)")
+    }
+    self.dbHandle = DBHandle(handle)
+    sqlite3_busy_timeout(handle, 5000)
+    let sql = """
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS work_item_overrides (
+        task_key TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      """
+    var errPtr: UnsafeMutablePointer<CChar>?
+    if sqlite3_exec(handle, sql, nil, nil, &errPtr) != SQLITE_OK {
+      let msg = errPtr.map { String(cString: $0) } ?? "SQLite error"
+      if let errPtr { sqlite3_free(errPtr) }
+      throw ArisooError.executionFailed(msg)
+    }
+  }
+
+  public func allOverrides() -> [String: String] {
+    guard let db else { return [:] }
+    var out: [String: String] = [:]
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, "SELECT task_key, status FROM work_item_overrides", -1, &stmt, nil) == SQLITE_OK,
+      let stmt
+    else { return [:] }
+    defer { sqlite3_finalize(stmt) }
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      if let k = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }),
+        let s = sqlite3_column_text(stmt, 1).map({ String(cString: $0) })
+      {
+        out[k] = s
+      }
+    }
+    return out
+  }
+
+  public func status(for taskKey: String) -> String? {
+    guard let db else { return nil }
+    let normalized = Self.normalizeKey(taskKey)
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(
+      db,
+      "SELECT status FROM work_item_overrides WHERE task_key = ? LIMIT 1",
+      -1,
+      &stmt,
+      nil
+    ) == SQLITE_OK, let stmt else { return nil }
+    defer { sqlite3_finalize(stmt) }
+    sqlite3_bind_text(stmt, 1, normalized, -1, Self.sqliteTransient)
+    guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+    return sqlite3_column_text(stmt, 0).map { String(cString: $0) }
+  }
+
+  public func setStatus(_ rawStatus: String, for taskKey: String) throws -> (taskKey: String, status: String, updatedAt: String) {
+    guard let db else { throw ArisooError.executionFailed("Work item override database is closed.") }
+    let normalizedKey = Self.normalizeKey(taskKey)
+    guard !normalizedKey.isEmpty, normalizedKey.count <= 256 else {
+      throw ArisooError.invalidData("Invalid task key.")
+    }
+    let status = WorkItemStatusInferrer.normalizeStatus(rawStatus)
+    guard Self.validStatuses.contains(status) else {
+      throw ArisooError.invalidData("Invalid status '\(rawStatus)'. Use: todo, doing, blocked, done.")
+    }
+    let now = ISO8601DateFormatter().string(from: .now)
+    let sql = """
+      INSERT INTO work_item_overrides (task_key, status, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(task_key) DO UPDATE SET
+        status = excluded.status,
+        updated_at = excluded.updated_at
+      """
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+      throw ArisooError.executionFailed("Failed to prepare work item override upsert.")
+    }
+    defer { sqlite3_finalize(stmt) }
+    sqlite3_bind_text(stmt, 1, normalizedKey, -1, Self.sqliteTransient)
+    sqlite3_bind_text(stmt, 2, status, -1, Self.sqliteTransient)
+    sqlite3_bind_text(stmt, 3, now, -1, Self.sqliteTransient)
+    guard sqlite3_step(stmt) == SQLITE_DONE else {
+      throw ArisooError.executionFailed("Failed to save work item override.")
+    }
+    return (normalizedKey, status, now)
+  }
+
+  public static func normalizeKey(_ raw: String) -> String {
+    raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+}
+
+/// Infers canonical Kanban status (`todo|doing|blocked|done`) from payload fields and content cues.
+public enum WorkItemStatusInferrer {
+  public static func normalizeStatus(_ raw: String) -> String {
+    let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch lower {
+    case "done", "closed", "resolved", "completed", "complete", "merged", "shipped", "archived":
+      return "done"
+    case "blocked", "waiting", "on_hold", "on-hold", "hold", "paused", "stalled":
+      return "blocked"
+    case "doing", "in_progress", "in-progress", "in progress", "active", "working", "review", "wip":
+      return "doing"
+    case "todo", "open", "backlog", "new", "planned", "pending":
+      return "todo"
+    default:
+      return lower
+    }
+  }
+
+  public static func infer(
+    explicitStatus: String?,
+    title: String,
+    content: String,
+    hasContradiction: Bool,
+    state: String?
+  ) -> String {
+    if let explicit = explicitStatus?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+      let norm = normalizeStatus(explicit)
+      if WorkItemOverrideStore.validStatuses.contains(norm) {
+        return norm
+      }
+    }
+    if state?.lowercased() == "archived" { return "done" }
+    if hasContradiction { return "blocked" }
+    let hay = (title + " " + content.prefix(600)).lowercased()
+    if hay.contains("[x]") || hay.contains("completed") || hay.contains("resolved")
+      || hay.contains("shipped") || hay.contains("merged") || hay.contains("выполнено")
+      || hay.contains("закрыто") || hay.contains("готово")
+    {
+      return "done"
+    }
+    if hay.contains("blocked by") || hay.contains("blocker") || hay.contains("blocked:")
+      || hay.contains("заблокир") || hay.contains("ожидает")
+    {
+      return "blocked"
+    }
+    if hay.contains("in progress") || hay.contains("in_progress") || hay.contains("wip")
+      || hay.contains("working on") || hay.contains("implementing") || hay.contains("в работе")
+    {
+      return "doing"
+    }
+    return "todo"
+  }
+}
+
+/// Generates Markdown/Obsidian/Bear-compatible Kanban boards and Notion-ready JSON.
+public enum WorkItemMarkdownExporter {
+  public static func export(items: [WorkItemSummary], title: String = "Arisoo Work Items") -> (markdown: String, notion: JSONValue) {
+    let columns: [(key: String, label: String)] = [
+      ("todo", "Todo"),
+      ("doing", "Doing"),
+      ("blocked", "Blocked"),
+      ("done", "Done"),
+    ]
+    var grouped: [String: [WorkItemSummary]] = [:]
+    for item in items {
+      let col = WorkItemStatusInferrer.normalizeStatus(item.status)
+      let key = columns.contains(where: { $0.key == col }) ? col : "todo"
+      grouped[key, default: []].append(item)
+    }
+
+    var lines: [String] = [
+      "---",
+      "kanban-plugin: board",
+      "source: arisoo",
+      "exported_at: \(ISO8601DateFormatter().string(from: .now))",
+      "---",
+      "",
+      "# \(title)",
+      "",
+    ]
+    for col in columns {
+      lines.append("## \(col.label)")
+      lines.append("")
+      let colItems = grouped[col.key] ?? []
+      for item in colItems {
+        let checkbox = col.key == "done" ? "[x]" : "[ ]"
+        let scope = item.namespace ?? item.project ?? item.key.resolvedScope
+        lines.append("- \(checkbox) **\(item.key.canonicalTaskRef)** \(item.title) `\(scope)` `\(item.provider)`")
+      }
+      lines.append("")
+    }
+    lines.append("%% kanban:settings")
+    lines.append(#"```json"#)
+    lines.append(#"{"kanban-plugin":"board"}"#)
+    lines.append(#"```"#)
+    lines.append("%%")
+
+    let notionPages: [JSONValue] = items.map { item in
+      let scope = item.namespace ?? item.project ?? item.key.resolvedScope
+      return .object([
+        "properties": .object([
+          "Task": .object(["title": .array([.object(["text": .object(["content": .string(item.title)])])])]),
+          "Key": .object(["rich_text": .array([.object(["text": .object(["content": .string(item.key.canonicalTaskRef)])])])]),
+          "Status": .object(["select": .object(["name": .string(item.status)])]),
+          "Provider": .object(["select": .object(["name": .string(item.provider)])]),
+          "Namespace": .object(["rich_text": .array([.object(["text": .object(["content": .string(scope)])])])]),
+          "Collection": .object(["select": .object(["name": .string(item.collection ?? item.key.collection)])]),
+        ]),
+      ])
+    }
+    let notion = JSONValue.object([
+      "object": .string("list"),
+      "title": .string(title),
+      "count": .integer(Int64(items.count)),
+      "results": .array(notionPages),
+    ])
+    return (lines.joined(separator: "\n"), notion)
+  }
+}
+
 /// Summary row for `GET /api/memory/work-items`.
 public struct WorkItemSummary: Sendable, Codable, Equatable {
   public var key: WorkItemKey
   public var provider: String
   public var status: String
   public var title: String
+  public var namespace: String?
+  public var project: String?
+  public var owner: String?
+  public var collection: String?
+  public var state: String
+  public var memoryNodes: [WorkItemMemoryNodeRef]
   public var externalURL: String?
   public var externalURLValid: Bool
   public var sourceLocator: String?
@@ -487,6 +745,12 @@ public struct WorkItemSummary: Sendable, Codable, Equatable {
     provider: String,
     status: String = "todo",
     title: String,
+    namespace: String? = nil,
+    project: String? = nil,
+    owner: String? = nil,
+    collection: String? = nil,
+    state: String = "active",
+    memoryNodes: [WorkItemMemoryNodeRef] = [],
     externalURL: String? = nil,
     externalURLValid: Bool = false,
     sourceLocator: String? = nil,
@@ -505,6 +769,12 @@ public struct WorkItemSummary: Sendable, Codable, Equatable {
     self.provider = provider
     self.status = status
     self.title = title
+    self.namespace = namespace ?? key.resolvedScope
+    self.project = project ?? key.resolvedScope
+    self.owner = owner
+    self.collection = collection ?? key.collection
+    self.state = state
+    self.memoryNodes = memoryNodes
     self.externalURL = externalURL
     self.externalURLValid = externalURLValid
     self.sourceLocator = sourceLocator
@@ -521,7 +791,7 @@ public struct WorkItemSummary: Sendable, Codable, Equatable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case key, provider, status, title, projects
+    case key, provider, status, title, projects, namespace, project, owner, collection, state, memoryNodes
     case externalURL = "external_url"
     case externalURLValid = "external_url_valid"
     case sourceLocator = "source_locator"
@@ -534,6 +804,34 @@ public struct WorkItemSummary: Sendable, Codable, Equatable {
     case lastActivityAt = "last_activity_at"
     case isLegacy = "is_legacy"
     case hasWorkItemRecord = "has_work_item_record"
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let key = try c.decode(WorkItemKey.self, forKey: .key)
+    self.key = key
+    self.provider = try c.decode(String.self, forKey: .provider)
+    self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "todo"
+    self.title = try c.decode(String.self, forKey: .title)
+    self.namespace = try c.decodeIfPresent(String.self, forKey: .namespace) ?? key.resolvedScope
+    self.project = try c.decodeIfPresent(String.self, forKey: .project) ?? key.resolvedScope
+    self.owner = try c.decodeIfPresent(String.self, forKey: .owner)
+    self.collection = try c.decodeIfPresent(String.self, forKey: .collection) ?? key.collection
+    self.state = try c.decodeIfPresent(String.self, forKey: .state) ?? "active"
+    self.memoryNodes = try c.decodeIfPresent([WorkItemMemoryNodeRef].self, forKey: .memoryNodes) ?? []
+    self.externalURL = try c.decodeIfPresent(String.self, forKey: .externalURL)
+    self.externalURLValid = try c.decodeIfPresent(Bool.self, forKey: .externalURLValid) ?? false
+    self.sourceLocator = try c.decodeIfPresent(String.self, forKey: .sourceLocator)
+    self.secondaryRefs = try c.decodeIfPresent([String].self, forKey: .secondaryRefs) ?? []
+    self.parentRef = try c.decodeIfPresent(String.self, forKey: .parentRef)
+    self.partOfCount = try c.decodeIfPresent(Int.self, forKey: .partOfCount) ?? 0
+    self.associatedCount = try c.decodeIfPresent(Int.self, forKey: .associatedCount) ?? 0
+    self.edgeCount = try c.decodeIfPresent(Int.self, forKey: .edgeCount) ?? 0
+    self.hasContradictions = try c.decodeIfPresent(Bool.self, forKey: .hasContradictions) ?? false
+    self.lastActivityAt = try c.decodeIfPresent(String.self, forKey: .lastActivityAt)
+    self.isLegacy = try c.decodeIfPresent(Bool.self, forKey: .isLegacy) ?? false
+    self.hasWorkItemRecord = try c.decodeIfPresent(Bool.self, forKey: .hasWorkItemRecord) ?? false
+    self.projects = try c.decodeIfPresent([WorkItemProjectCount].self, forKey: .projects) ?? []
   }
 }
 
@@ -884,8 +1182,12 @@ public struct WorkItemDAGResponse: Sendable, Codable, Equatable {
 public struct WorkItemQuery: Sendable {
   public var collections: [String]?
   public var project: String?
+  public var namespace: String?
+  public var owner: String?
   public var provider: String?
+  public var state: String?
   public var status: String?
+  public var includeSessions: Bool
   public var query: String
   public var limit: Int
   public var cursor: String?
@@ -894,8 +1196,12 @@ public struct WorkItemQuery: Sendable {
   public init(
     collections: [String]? = nil,
     project: String? = nil,
+    namespace: String? = nil,
+    owner: String? = nil,
     provider: String? = nil,
+    state: String? = nil,
     status: String? = nil,
+    includeSessions: Bool = false,
     query: String = "",
     limit: Int = 100,
     cursor: String? = nil,
@@ -903,8 +1209,12 @@ public struct WorkItemQuery: Sendable {
   ) {
     self.collections = collections
     self.project = project
+    self.namespace = namespace
+    self.owner = owner
     self.provider = provider
+    self.state = state
     self.status = status
+    self.includeSessions = includeSessions
     self.query = query
     self.limit = max(1, min(limit, 500))
     self.cursor = cursor
@@ -1005,6 +1315,10 @@ struct WorkItemRecordProjection: Sendable {
   let id: UUID
   let collection: String
   let resolvedScope: String
+  let namespace: String
+  let owner: String?
+  let recordState: String
+  let isSessionChunk: Bool
   let entityKind: String?
   let nodeID: String?
   let taskID: String?
@@ -1200,10 +1514,30 @@ struct WorkItemRecordProjection: Sendable {
       ?? metaObj?["evidence_ref"]?.stringValue
       ?? payload["source"]?.stringValue
 
+    let rawNamespace = payload["namespace_path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? scope
+    let rawOwner = payload["owner"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+      ?? metaObj?["owner"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+      ?? payload["user_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+      ?? metaObj?["user_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let isArchived = payload["archived"]?.boolValue == true
+      || payload["state"]?.stringValue?.lowercased() == "archived"
+    let recState = isArchived ? "archived" : "active"
+    let lowerNS = rawNamespace.lowercased()
+    let lowerKind = (payload["record_kind"]?.stringValue ?? "").lowercased()
+    let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+    let isSessionChunk = lowerNS.contains("_sessions")
+      || lowerKind == "session"
+      || lowerKind == "session_chunk"
+      || (lowerNS.contains("session") && trimmedContent.hasPrefix("{"))
+
     return WorkItemRecordProjection(
       id: uuidFromID(rawIDStr),
       collection: collection,
       resolvedScope: scope,
+      namespace: rawNamespace,
+      owner: (rawOwner?.isEmpty == false) ? rawOwner : nil,
+      recordState: recState,
+      isSessionChunk: isSessionChunk,
       entityKind: entityKind,
       nodeID: payload["node_id"]?.stringValue,
       taskID: taskID?.isEmpty == true ? nil : taskID,
@@ -1279,7 +1613,23 @@ enum WorkItemAggregator {
     }
 
     for rec in records {
+      if !query.includeSessions && rec.isSessionChunk {
+        continue
+      }
       if let scopeFilter = query.project, !scopeFilter.isEmpty, rec.resolvedScope != scopeFilter {
+        continue
+      }
+      if let nsPrefix = query.namespace?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        !nsPrefix.isEmpty
+      {
+        let matchesNS = rec.namespace.lowercased().hasPrefix(nsPrefix)
+          || rec.resolvedScope.lowercased().hasPrefix(nsPrefix)
+        if !matchesNS { continue }
+      }
+      if let ownerFilter = query.owner?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        !ownerFilter.isEmpty,
+        (rec.owner ?? "").lowercased() != ownerFilter
+      {
         continue
       }
       if rec.entityKind == "work_item" {
@@ -1309,7 +1659,7 @@ enum WorkItemAggregator {
         let key = WorkItemKey(collection: rec.collection, resolvedScope: rec.resolvedScope, canonicalTaskRef: ref)
         let b = ensureBucket(key: key, isLegacy: parsed == nil)
         b.associatedCount += 1
-        b.noteActivity(rec.createdAt)
+        b.absorbMemoryRecord(rec)
         if rec.hasContradiction { b.hasContradictions = true }
         seenForRecord.insert(ref)
       }
@@ -1320,7 +1670,7 @@ enum WorkItemAggregator {
         let key = WorkItemKey(collection: rec.collection, resolvedScope: rec.resolvedScope, canonicalTaskRef: ref)
         let b = ensureBucket(key: key, isLegacy: parsed == nil)
         b.associatedCount += 1
-        b.noteActivity(rec.createdAt)
+        b.absorbMemoryRecord(rec)
         if rec.hasContradiction { b.hasContradictions = true }
       }
       for rel in rec.relations where rel.predicate.lowercased() == "part_of" {
@@ -1332,7 +1682,7 @@ enum WorkItemAggregator {
         let key = WorkItemKey(collection: rec.collection, resolvedScope: rec.resolvedScope, canonicalTaskRef: ref)
         let b = ensureBucket(key: key, isLegacy: parsed == nil)
         b.partOfCount += 1
-        b.noteActivity(rec.createdAt)
+        b.absorbMemoryRecord(rec)
         if rec.hasContradiction { b.hasContradictions = true }
       }
     }
@@ -1412,12 +1762,14 @@ enum WorkItemAggregator {
     }
 
     let needle = query.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let wantState = query.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     func matches(_ s: WorkItemSummary) -> Bool {
       if let p = query.provider?.lowercased(), !p.isEmpty, s.provider.lowercased() != p { return false }
       if let st = query.status?.lowercased(), !st.isEmpty, s.status.lowercased() != st { return false }
+      if let wantState, !wantState.isEmpty, wantState != "all", s.state.lowercased() != wantState { return false }
       if !needle.isEmpty {
         let projectNames = s.projects.map(\.project)
-        let hay = [s.key.canonicalTaskRef, s.title, s.key.resolvedScope, s.provider] + s.secondaryRefs + projectNames
+        let hay = [s.key.canonicalTaskRef, s.title, s.key.resolvedScope, s.provider, s.namespace ?? "", s.owner ?? ""] + s.secondaryRefs + projectNames
         if !hay.contains(where: { $0.lowercased().contains(needle) }) { return false }
       }
       return true
@@ -1889,8 +2241,14 @@ enum WorkItemAggregator {
   private final class MutableBucket {
     let key: WorkItemKey
     var provider: String
-    var status: String = "todo"
+    var status: String?
     var title: String
+    var namespace: String
+    var owner: String?
+    var state: String = "active"
+    var seenNodeIDs: Set<String> = []
+    var memoryNodes: [WorkItemMemoryNodeRef] = []
+    var inferredContent: String = ""
     var externalURL: String?
     var externalURLValid: Bool = false
     var sourceLocator: String?
@@ -1908,7 +2266,42 @@ enum WorkItemAggregator {
       self.key = key
       self.provider = provider
       self.title = key.canonicalTaskRef
+      self.namespace = key.resolvedScope
       self.isLegacy = isLegacy
+    }
+
+    func absorbMemoryRecord(_ rec: WorkItemRecordProjection) {
+      noteActivity(rec.createdAt)
+      if namespace == key.resolvedScope, !rec.namespace.isEmpty {
+        namespace = rec.namespace
+      }
+      if owner == nil, let recOwner = rec.owner {
+        owner = recOwner
+      }
+      if rec.recordState == "active" {
+        state = "active"
+      } else if memoryNodes.isEmpty && !hasWorkItemRecord {
+        state = "archived"
+      }
+      if title == key.canonicalTaskRef, !rec.title.isEmpty {
+        title = rec.title
+      }
+      if status == nil, let recStatus = rec.status, !recStatus.isEmpty {
+        status = recStatus
+      }
+      if inferredContent.count < 400 {
+        inferredContent += " " + String(rec.content.prefix(200))
+      }
+      let nodeID = rec.nodeID ?? rec.id.uuidString
+      if seenNodeIDs.insert(nodeID).inserted, memoryNodes.count < 12 {
+        memoryNodes.append(WorkItemMemoryNodeRef(
+          id: rec.id.uuidString,
+          title: rec.title,
+          namespace: rec.namespace,
+          collection: rec.collection,
+          state: rec.recordState
+        ))
+      }
     }
 
     func absorbWorkItemRecord(
@@ -1920,6 +2313,22 @@ enum WorkItemAggregator {
       if let p = providerOverride, !p.isEmpty { provider = p }
       if let st = rec.status, !st.isEmpty { status = st }
       if !rec.title.isEmpty { title = rec.title }
+      if !rec.namespace.isEmpty { namespace = rec.namespace }
+      if let o = rec.owner { owner = o }
+      state = rec.recordState
+      if inferredContent.count < 400 {
+        inferredContent += " " + String(rec.content.prefix(300))
+      }
+      let nodeID = rec.nodeID ?? rec.id.uuidString
+      if seenNodeIDs.insert(nodeID).inserted, memoryNodes.count < 12 {
+        memoryNodes.append(WorkItemMemoryNodeRef(
+          id: rec.id.uuidString,
+          title: rec.title,
+          namespace: rec.namespace,
+          collection: rec.collection,
+          state: rec.recordState
+        ))
+      }
       if let sl = rec.sourceLocator, !sl.isEmpty { sourceLocator = sl }
       if let pr = rec.parentRef, !pr.isEmpty { parentRef = pr }
       for sec in rec.secondaryRefs { secondaryRefs.insert(sec) }
@@ -1941,11 +2350,24 @@ enum WorkItemAggregator {
     }
 
     func freeze() -> WorkItemSummary {
-      WorkItemSummary(
+      let resolvedStatus = WorkItemStatusInferrer.infer(
+        explicitStatus: status,
+        title: title,
+        content: inferredContent,
+        hasContradiction: hasContradictions,
+        state: state
+      )
+      return WorkItemSummary(
         key: key,
         provider: provider,
-        status: status,
+        status: resolvedStatus,
         title: title,
+        namespace: namespace,
+        project: key.resolvedScope,
+        owner: owner,
+        collection: key.collection,
+        state: state,
+        memoryNodes: memoryNodes,
         externalURL: externalURL,
         externalURLValid: externalURLValid,
         sourceLocator: sourceLocator,

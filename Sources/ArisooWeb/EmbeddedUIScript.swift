@@ -647,6 +647,22 @@ enum EmbeddedUIScript {
         obCatalogCache: new Map(),
         obMcpTestResults: new Map(),
         obThreadShowActs: false,
+        obThreadFullscreen: false,
+        obPendingData: null,
+        obPendingPollId: null,
+        obPendingAgentKey: '',
+        obPromptSelections: new Map(),
+        obOptimisticMsgs: [],
+        pipeLogAutoFollow: true,
+        okfSelectedTier: '',
+        okfTierNodes: [],
+        okfTierLoading: false,
+        telEventFilter: 'all',
+        wiStateFilter: 'active',
+        wiNamespace: '',
+        wiDragKey: null,
+        memTransMeta: new Map(),
+        memSelectedEvent: null,
         routeSyncing: false,
         memPhysicsPaused: false,
         memGraphModified: false,
@@ -704,6 +720,7 @@ enum EmbeddedUIScript {
         else if (darkMedia?.matches) document.documentElement.setAttribute('data-theme', 'dark');
         else document.documentElement.removeAttribute('data-theme');
         byId('theme-toggle')?.setAttribute('data-tip', isDark ? 'Light theme' : 'Dark theme');
+        document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
         syncThemeColorMeta(Boolean(isDark));
         localStorage.setItem('arisoo-theme', state.themeMode);
       }
@@ -1142,9 +1159,20 @@ enum EmbeddedUIScript {
           syncBackBtn();
         }
         if (id !== 'pipelines') stopPipeLiveTimers();
+        if (id !== 'plugin-openbot') {
+          if (typeof obStopPendingPoll === 'function') obStopPendingPoll();
+          if (typeof obStopDeliveryPoll === 'function') obStopDeliveryPoll();
+          if (typeof setObThreadFullscreen === 'function' && state.obThreadFullscreen) setObThreadFullscreen(false);
+        }
         if (id !== 'memory') {
           if (typeof stopMemStream === 'function') stopMemStream();
           if (typeof stopMemSim === 'function') stopMemSim();
+          const memInsp = byId('mem-inspector');
+          if (memInsp && state.memView !== 'graph' && state.memView !== 'list') memInsp.replaceChildren();
+        }
+        if (id !== 'assets') {
+          const assetInsp = byId('asset-inspector');
+          if (assetInsp) assetInsp.replaceChildren();
         }
         if (id !== 'settings' && state.secTickId) { clearInterval(state.secTickId); state.secTickId = null; }
         if (sheetState) closeSheet(true);
@@ -1863,9 +1891,22 @@ enum EmbeddedUIScript {
         const slaBtn = el('button', 'Edit SLA', 'btn sm'); slaBtn.type = 'button';
         slaBtn.addEventListener('click', () => openSLADrawer(a.id, freshEntry || null));
         const wb = el('button', 'Open in Workbench', 'btn sm'); wb.type = 'button';
-        const targetCat = a.catalog || (a.scope && a.scope !== 'shared' ? 'lake_' + a.scope : '');
-        const tableRef = a.id.includes('.') ? formatQualifiedIdent(a.id.split('.')[0], a.id.split('.').slice(1).join('.')) : formatSqlIdent(a.id);
-        wb.addEventListener('click', () => openInWorkbench(a.sql || `SELECT * FROM ${tableRef} LIMIT 100;`, a.id, targetCat));
+        wb.addEventListener('click', async () => {
+          wb.disabled = true;
+          try {
+            const targetCat = await resolveAssetCatalog(a);
+            const rawRef = a.id.includes('.')
+              ? formatQualifiedIdent(a.id.split('.')[0], a.id.split('.').slice(1).join('.'))
+              : formatSqlIdent(a.id);
+            const defaultCat = state.health?.catalog_alias || 'lake';
+            const qualifiedRef = (targetCat && targetCat !== defaultCat && !rawRef.toLowerCase().startsWith(targetCat.toLowerCase() + '.'))
+              ? `${formatSqlIdent(targetCat)}.${rawRef}`
+              : rawRef;
+            openInWorkbench(a.sql || `SELECT * FROM ${qualifiedRef} LIMIT 100;`, a.id, targetCat);
+          } finally {
+            wb.disabled = false;
+          }
+        });
         const mat = el('button', 'Materialize', 'btn prominent sm'); mat.type = 'button';
         mat.addEventListener('click', () => materializeAsset(a.id));
         foot.append(slaBtn, wb, mat);
@@ -2057,12 +2098,71 @@ enum EmbeddedUIScript {
       }
       initWbTabs();
       const saveWbTabs = () => localStorage.setItem('arisoo-sql-tabs', JSON.stringify(state.wbTabs));
+      function normalizeCatalogAlias(raw) {
+        const s = String(raw || '').trim();
+        if (!s || s === 'lake_tenant' || s === 'tenant' || s === 'shared') return '';
+        if (s.startsWith('lake_')) return s;
+        return s === (state.health?.catalog_alias || 'lake') ? s : 'lake_' + s;
+      }
+      async function resolveAssetCatalog(a) {
+        if (!a) return '';
+        const explicit = String(a.catalog || '').trim();
+        if (explicit && explicit !== 'lake_tenant' && explicit !== 'tenant') return explicit;
+        const tenantHint = String(a.tenant || a.tenant_id || a.tenantId || '').trim();
+        const normHint = normalizeCatalogAlias(tenantHint);
+        if (normHint) return normHint;
+        const scopeHint = String(a.scope || '').trim();
+        if (scopeHint && scopeHint !== 'shared' && scopeHint !== 'tenant') {
+          const ns = normalizeCatalogAlias(scopeHint);
+          if (ns) return ns;
+        }
+        // Probe live catalog metadata when scope is 'tenant' or catalog is missing (e.g. raw.clue__cycles -> lake_happyfox)
+        const parts = String(a.id || '').split('.');
+        if (parts.length >= 2) {
+          const sch = parts[0], tbl = parts.slice(1).join('.');
+          const candidates = [];
+          const primary = state.health?.catalog_alias || 'lake';
+          (state.wbCatalogs || []).forEach(c => { if (c && c !== 'lake_tenant' && !candidates.includes(c)) candidates.push(c); });
+          (state.tenants || []).forEach(t => {
+            if (t && t !== 'shared' && t !== 'tenant') {
+              const c = t.startsWith('lake_') ? t : 'lake_' + t;
+              if (!candidates.includes(c)) candidates.push(c);
+            }
+          });
+          if (!candidates.length) {
+            try {
+              const catData = await api('catalog?level=0');
+              (catData?.catalogs || []).forEach(c => {
+                const name = typeof c === 'string' ? c : (c.alias || c.name || '');
+                if (name && name !== 'lake_tenant' && !candidates.includes(name)) candidates.push(name);
+              });
+            } catch (_) {}
+          }
+          // Check tenant catalogs first, then primary
+          const ordered = [...candidates.filter(c => c !== primary), ...(candidates.includes(primary) ? [primary] : [])];
+          for (const cat of ordered) {
+            try {
+              const d = await api('catalog?' + new URLSearchParams({ level: '0', catalog: cat, search: tbl }));
+              const schemas = d?.schemas || [];
+              const hit = schemas.find(s => String(s.name || s.schema || '').toLowerCase() === sch.toLowerCase()
+                && (s.tables || []).some(t => String(t.name || t.table || t).toLowerCase() === tbl.toLowerCase()));
+              if (hit) return cat;
+            } catch (_) {}
+          }
+        }
+        return state.health?.catalog_alias || 'lake';
+      }
       function openInWorkbench(sql, title = 'inspect.sql', catalog = '') {
         const ta = byId('wb-textarea');
         if (state.wbTabs[state.wbTabIdx] && ta && ta.value) state.wbTabs[state.wbTabIdx].sql = ta.value;
+        const cleanCat = (catalog && catalog !== 'lake_tenant' && catalog !== 'tenant') ? catalog : '';
+        if (cleanCat) {
+          if (!state.wbCatalogs.includes(cleanCat)) state.wbCatalogs = [...state.wbCatalogs, cleanCat];
+          state.wbCatalog = cleanCat;
+          colCache.clear();
+        }
         state.wbTabs.push({ title: title.slice(0, 24), sql });
         state.wbTabIdx = state.wbTabs.length - 1;
-        if (catalog) state.wbCatalog = catalog;
         saveWbTabs();
         switchSpace('workbench');
       }
@@ -2086,7 +2186,7 @@ enum EmbeddedUIScript {
         const derived = [primary];
         if (!isLocked) {
           (state.tenants || []).forEach(t => {
-            if (t && t !== 'shared') {
+            if (t && t !== 'shared' && t !== 'tenant') {
               const c = t.startsWith('lake_') ? t : 'lake_' + t;
               if (!derived.includes(c)) derived.push(c);
             }
@@ -2094,7 +2194,7 @@ enum EmbeddedUIScript {
         }
         const list = isLocked
           ? [primary]
-          : (state.wbCatalogs.length ? state.wbCatalogs : derived);
+          : (state.wbCatalogs.length ? state.wbCatalogs.filter(c => c !== 'lake_tenant') : derived);
         if (!state.wbCatalog || !list.includes(state.wbCatalog)) {
           state.wbCatalog = list[0] || primary;
           colCache.clear();
@@ -2996,6 +3096,10 @@ enum EmbeddedUIScript {
 
       // 4. PIPELINES (Live trigger pulsing cell + 750ms log streaming + elapsed timer + clickable run cells)
       const isRunActive = r => Boolean(r && ['running', 'queued', 'pending'].includes(String(r.status || '').toLowerCase()));
+      function stopPipeLiveRunTimer() {
+        if (state.pipeLivePollId) { clearInterval(state.pipeLivePollId); state.pipeLivePollId = null; }
+        if (state.pipeElapsedId && !state.pipeDetailPollId) { clearInterval(state.pipeElapsedId); state.pipeElapsedId = null; }
+      }
       function stopPipeLiveTimers() {
         if (state.pipeLivePollId) { clearInterval(state.pipeLivePollId); state.pipeLivePollId = null; }
         if (state.pipeElapsedId) { clearInterval(state.pipeElapsedId); state.pipeElapsedId = null; }
@@ -3043,10 +3147,13 @@ enum EmbeddedUIScript {
               state.pipePendingJobs.delete(jobId);
               if (state.pipeDetailPollId) { clearInterval(state.pipeDetailPollId); state.pipeDetailPollId = null; }
               if (state.pipeElapsedId && !state.pipeLivePollId) { clearInterval(state.pipeElapsedId); state.pipeElapsedId = null; }
-              const [rR, fR] = await Promise.allSettled([api('runs?limit=400'), api('freshness')]);
+              const [rR, fR, jR] = await Promise.allSettled([api('runs?limit=400'), api('freshness'), api('jobs')]);
               if (rR.status === 'fulfilled') state.runs = rR.value;
               if (fR.status === 'fulfilled') state.freshness = fR.value;
+              if (jR.status === 'fulfilled') state.jobs = jR.value;
               if (state.pipeDetailJobId === jobId) renderPipelineDetail();
+              renderPipelines();
+              if (typeof renderHome === 'function') renderHome();
               updateRailDots();
             }
           } catch (_) {}
@@ -3055,19 +3162,19 @@ enum EmbeddedUIScript {
         setTimeout(pollDetail, 450);
       }
       function startLiveRunPolling(jobId, runObj) {
-        stopPipeLiveTimers();
+        stopPipeLiveRunTimer();
         if (!runObj || !runObj.runID) return;
         const runId = runObj.runID;
-        state.pipeElapsedId = setInterval(updateLiveElapsedUI, 250);
+        if (!state.pipeElapsedId) state.pipeElapsedId = setInterval(updateLiveElapsedUI, 250);
         const pollOnce = async () => {
           if (state.space !== 'pipelines' && !(sheetState && sheetState.kind === 'pipe-insp')) {
-            stopPipeLiveTimers();
+            stopPipeLiveRunTimer();
             return;
           }
           try {
             const logData = await api('runs/' + encodeURIComponent(runId) + '/logs');
             if (!state.pipeSelRun || state.pipeSelRun.runID !== runId) {
-              stopPipeLiveTimers();
+              stopPipeLiveRunTimer();
               return;
             }
             const nextStatus = String(logData.status || state.pipeSelRun.status || '').toLowerCase();
@@ -3086,16 +3193,31 @@ enum EmbeddedUIScript {
             if (pre) {
               const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48;
               renderLogStreamInto(pre, state.pipeSelRun);
-              if (nearBottom) pre.scrollTop = pre.scrollHeight;
+              if (state.pipeLogAutoFollow && nearBottom) pre.scrollTop = pre.scrollHeight;
+            }
+            const pdPre = document.getElementById('pd-live-log-pre');
+            if (pdPre && state.pipeDetailJobId === jobId) {
+              const nearBottom = pdPre.scrollHeight - pdPre.scrollTop - pdPre.clientHeight < 48;
+              renderLogStreamInto(pdPre, state.pipeSelRun);
+              if (state.pipeLogAutoFollow && nearBottom) pdPre.scrollTop = pdPre.scrollHeight;
             }
             updateLiveElapsedUI();
             if (!isRunActive({ status: nextStatus })) {
-              stopPipeLiveTimers();
+              stopPipeLiveRunTimer();
               state.pipePendingJobs.delete(jobId);
-              const [rR, fR] = await Promise.allSettled([api('runs?limit=400'), api('freshness')]);
+              const [rR, fR, jR] = await Promise.allSettled([api('runs?limit=400'), api('freshness'), api('jobs')]);
               if (rR.status === 'fulfilled') state.runs = rR.value;
               if (fR.status === 'fulfilled') state.freshness = fR.value;
+              if (jR.status === 'fulfilled') state.jobs = jR.value;
+              if (state.pipeDetailJobId === jobId) {
+                try {
+                  const detail = await api('jobs/' + encodeURIComponent(jobId) + '/detail');
+                  if (detail) state.pipeDetailData = detail;
+                } catch (_) {}
+                renderPipelineDetail();
+              }
               renderPipelines();
+              if (typeof renderHome === 'function') renderHome();
               updateRailDots();
             }
           } catch (_) {
@@ -3155,8 +3277,8 @@ enum EmbeddedUIScript {
         if (isCompact() && !state.pipeDetailJobId) {
           openSheet('Run Inspector', byId('pipe-inspector'), { borrow: true, restoreFocus: openerEl, kind: 'pipe-insp' });
         }
-        stopPipeLiveTimers();
-        state.pipeElapsedId = setInterval(updateLiveElapsedUI, 250);
+        stopPipeLiveRunTimer();
+        if (!state.pipeElapsedId) state.pipeElapsedId = setInterval(updateLiveElapsedUI, 250);
         try {
           const raw = await api('jobs/' + encodeURIComponent(job.id) + '/trigger', { method: 'POST' });
           const run = raw?.run || raw;
@@ -3175,14 +3297,15 @@ enum EmbeddedUIScript {
             renderPipelines();
           } else {
             state.pipePendingJobs.delete(job.id);
-            stopPipeLiveTimers();
+            stopPipeLiveRunTimer();
             toast(job.id + ': ' + (run?.status || 'done'));
             if (state.pipeDetailJobId === job.id) await openPipelineDetail(job.id, true);
             else loaders.pipelines();
+            if (typeof renderHome === 'function') renderHome();
           }
         } catch (err) {
           state.pipePendingJobs.delete(job.id);
-          stopPipeLiveTimers();
+          stopPipeLiveRunTimer();
           state.runs = state.runs.filter(r => r.runID !== tempId);
           if (state.pipeDetailJobId === job.id && state.pipeDetailData && Array.isArray(state.pipeDetailData.runs)) {
             state.pipeDetailData.runs = state.pipeDetailData.runs.filter(r => r.runID !== tempId);
@@ -3589,6 +3712,28 @@ enum EmbeddedUIScript {
         const runsHead = el('div', null, 'pd-runs-head');
         runsHead.append(el('h3', 'Runs'), el('span', 'Click any run to open full-width logs', 'muted'));
         runsCard.append(runsHead);
+        const activeDetailRun = runs.find(r => isRunActive(r)) || null;
+        if (activeDetailRun) {
+          const liveBar = el('div', null, 'pd-live-bar');
+          const liveLeft = el('div', null, 'pd-live-left');
+          liveLeft.append(el('span', null, 'live-dot run'), el('span', `Running ${String(activeDetailRun.runID || '').slice(0, 10)}`), mkElapsedBadge(activeDetailRun));
+          const liveRight = el('div'); liveRight.style.display = 'flex'; liveRight.style.gap = '6px'; liveRight.style.alignItems = 'center';
+          const followBtn = el('button', state.pipeLogAutoFollow ? 'Auto-follow logs: On' : 'Auto-follow logs: Off', 'btn capsule sm' + (state.pipeLogAutoFollow ? ' prominent' : ''));
+          followBtn.type = 'button';
+          followBtn.setAttribute('aria-pressed', String(state.pipeLogAutoFollow));
+          followBtn.addEventListener('click', () => { state.pipeLogAutoFollow = !state.pipeLogAutoFollow; renderPipelineDetail(); });
+          const openLogBtn = el('button', 'Open Full Logs', 'btn capsule sm');
+          openLogBtn.type = 'button';
+          openLogBtn.addEventListener('click', () => openRunLogViewer(job.id, activeDetailRun));
+          liveRight.append(followBtn, openLogBtn);
+          liveBar.append(liveLeft, liveRight);
+          const pdPre = el('pre', null, 'sql-preview');
+          pdPre.id = 'pd-live-log-pre';
+          pdPre.style.maxHeight = '200px';
+          pdPre.style.overflowY = 'auto';
+          renderLogStreamInto(pdPre, (state.pipeSelRun && state.pipeSelRun.runID === activeDetailRun.runID) ? state.pipeSelRun : activeDetailRun);
+          runsCard.append(liveBar, pdPre);
+        }
         if (!runs.length) {
           const empty = el('div', state.pipeDetailLoading ? 'Loading runs…' : 'No runs found for this pipeline.', 'empty-state');
           runsCard.append(empty);
@@ -5701,16 +5846,103 @@ enum EmbeddedUIScript {
         return [];
       }
 
+      function obsSubtitleBanner(title, desc, actions = []) {
+        const b = el('div', null, 'obs-subtitle-banner');
+        const txt = el('div');
+        txt.append(el('strong', title + ' '), el('span', desc));
+        b.append(txt);
+        if (actions.length) {
+          const act = el('div', null, 'obs-subtitle-actions');
+          actions.forEach(a => act.append(a));
+          b.append(act);
+        }
+        return b;
+      }
+
+      function bindMemInspectorEmpty(view) {
+        const insp = byId('mem-inspector');
+        if (!insp) return;
+        const copy = {
+          telemetry: ['Lifecycle Inspector', 'Click any lifecycle or eviction event row to inspect its transition, namespace, and target record.'],
+          dreams: ['Consolidation Inspector', 'Review upkeep & dream consolidation snapshots or run a safe dry-run to preview candidates.'],
+          timeline: ['Timeline Inspector', 'Click any memory entry or lifecycle event to inspect details, bitemporal clock, and links.'],
+          okf: ['OKF Inspector', 'Select a T0–T4 tier card to browse live records, then click any record to inspect its provenance.'],
+          'work-items': ['Work Item Inspector', 'Select any task in the list, Kanban board, or DAG to edit status, inspect linked memories, or export.'],
+          wiki: ['Wiki Inspector', 'Select a wiki page to inspect frontmatter, backlinks, and graph neighbors.'],
+        };
+        const [title, msg] = copy[view] || ['Knowledge Inspector', 'Select any record or node to inspect.'];
+        emptyBox(insp, title, msg);
+      }
+
+      function renderEventInspector(ev) {
+        const insp = byId('mem-inspector');
+        if (!insp || !ev) return;
+        const parts = [];
+        const title = `${ev.action || 'lifecycle'}${ev.reason ? ' · ' + ev.reason : ''}`;
+        parts.push(el('div', title, 'insp-name'));
+        const badgeRow = el('div'); badgeRow.style.display = 'flex'; badgeRow.style.gap = '6px'; badgeRow.style.flexWrap = 'wrap';
+        badgeRow.append(el('span', ev.action || 'event', 'mem-pill'));
+        if (ev.collection) badgeRow.append(el('span', ev.collection, 'mem-pill'));
+        if (ev.redacted) badgeRow.append(el('span', 'Redacted', 'obs-status-chip stale'));
+        parts.push(badgeRow);
+        const kvs = el('div', null, 'kv-rows');
+        const targetId = ev.record_id || ev.node_id || ev.target_id || '';
+        [
+          ['Timestamp', ev.ts ? new Date(ev.ts).toLocaleString() : '-'],
+          ['Namespace', ev.namespace || ev.scope || '-'],
+          ['Collection', ev.collection || '-'],
+          ['Transition', ev.transition || [ev.from_state || ev.from_tier, ev.to_state || ev.to_tier].filter(Boolean).join(' → ') || ev.action || '-'],
+          ['Reason', ev.reason || '-'],
+          ['Strength', ev.retrieval_strength != null ? Number(ev.retrieval_strength).toFixed(2) : '-'],
+          ['Target ID', targetId || (ev.redacted ? '(redacted)' : '-')],
+        ].forEach(([k, v]) => {
+          const r = el('div', null, 'kv-row');
+          const vv = el('span', v, 'kv-v mono'); vv.title = v;
+          r.append(el('span', k, 'kv-k'), vv);
+          kvs.append(r);
+        });
+        parts.push(kvs);
+        if (ev.detail || ev.summary || ev.message) {
+          parts.push(el('p', String(ev.detail || ev.summary || ev.message), 'muted'));
+        }
+        if (targetId && !ev.redacted) {
+          const foot = el('div', null, 'insp-foot');
+          const inspBtn = el('button', 'Inspect Record', 'btn prominent sm'); inspBtn.type = 'button';
+          inspBtn.addEventListener('click', () => {
+            state.memSelectedId = targetId;
+            loadMemoryDetail(targetId, ev.collection || undefined);
+          });
+          const graphBtn = el('button', 'Open in Graph', 'btn sm'); graphBtn.type = 'button';
+          graphBtn.addEventListener('click', () => {
+            if (sheetState?.kind === 'mem-reader') closeSheet(true);
+            state.memView = 'graph';
+            state.memGraphFocus = targetId;
+            state.memSelectedId = targetId;
+            renderMemory();
+          });
+          foot.append(inspBtn, graphBtn);
+          parts.push(foot);
+        }
+        insp.replaceChildren(...parts);
+        if (isCompact()) openSheet('Event Inspector', insp, { borrow: true, kind: 'mem-reader' });
+      }
+
       function renderMemoryTelemetry(err) {
         const host = byId('mem-telemetry-wrap');
         if (!host) return;
+        const banner = obsSubtitleBanner(
+          'Flow & Lifecycle:',
+          'Track T0–T4 retention tiers, cross-harness recall metrics, and clickable eviction or promotion events.'
+        );
         if (err) {
           emptyBox(host, 'Telemetry failed to load', err.message || 'Could not reach /api/memory/telemetry.', () => renderMemory());
+          host.prepend(banner);
           return;
         }
         const t = state.memTelemetry;
         if (!t) {
           emptyBox(host, 'Telemetry unavailable', 'Memory telemetry endpoint (/api/memory/telemetry) has not responded yet.', () => renderMemory());
+          host.prepend(banner);
           return;
         }
         const stateFacets = normalizeFacetArray(t.facets?.state || t.states);
@@ -5971,16 +6203,33 @@ enum EmbeddedUIScript {
         else if (le.total != null) evHead.append(el('span', `${fmtNum(le.total)} total`, 'muted num'));
         evCard.append(evHead);
         const events = le.recent || [];
-        if (!events.length) {
-          evCard.append(el('div', 'No recent eviction or lifecycle events.', 'muted'));
+        const evTypes = ['all', ...Array.from(new Set(events.map(e => String(e.action || '').toLowerCase()).filter(Boolean)))];
+        if (evTypes.length > 1) {
+          const chips = el('div', null, 'wi-chip-row');
+          evTypes.forEach(et => {
+            const b = el('button', et === 'all' ? 'All Events' : et, 'wi-chip' + (state.telEventFilter === et ? ' active' : ''));
+            b.type = 'button';
+            b.addEventListener('click', () => { state.telEventFilter = et; renderMemoryTelemetry(); });
+            chips.append(b);
+          });
+          evCard.append(chips);
+        }
+        const filteredEvents = state.telEventFilter === 'all'
+          ? events
+          : events.filter(e => String(e.action || '').toLowerCase() === state.telEventFilter);
+        if (!filteredEvents.length) {
+          evCard.append(el('div', 'No matching eviction or lifecycle events.', 'muted'));
         } else {
           const sc = el('div', null, 'table-scroll hug');
           const tbl = el('table', null, 'dt');
           const hr = tbl.createTHead().insertRow();
           ['Time', 'Action', 'Reason', 'Target', 'Strength'].forEach(h => hr.append(el('th', h)));
           const tb = tbl.createTBody();
-          events.slice(0, 30).forEach(ev => {
+          filteredEvents.slice(0, 40).forEach(ev => {
             const tr = tb.insertRow();
+            const isSel = state.memSelectedEvent && state.memSelectedEvent === ev;
+            tr.className = 'ev-row-click' + (isSel ? ' sel' : '');
+            tr.tabIndex = 0;
             const target = ev.record_id || ev.node_id ? String(ev.record_id || ev.node_id).slice(0, 12) : (ev.redacted ? '(redacted)' : '-');
             const strength = ev.retrieval_strength != null ? Number(ev.retrieval_strength).toFixed(2) : '-';
             tr.append(
@@ -5990,25 +6239,66 @@ enum EmbeddedUIScript {
               el('td', target, 'mono muted'),
               el('td', strength, 'num dim')
             );
+            const openEv = () => {
+              state.memSelectedEvent = ev;
+              renderEventInspector(ev);
+              renderMemoryTelemetry();
+            };
+            tr.addEventListener('click', openEv);
+            tr.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openEv(); } });
           });
           sc.append(tbl);
           evCard.append(sc);
         }
 
-        host.replaceChildren(flowCard, tv2Card, artCard, grid, evCard);
+        host.replaceChildren(banner, flowCard, tv2Card, artCard, grid, evCard);
       }
 
-      // ARI-08 View 3: Dreaming & Consolidation Queue (read-only diffs + CLI copy actions)
+      // ARI-08 View 3: Dreaming & Consolidation Queue (live dry-run triggers + consolidation cards)
+      async function runDreamOrUpkeep(kind, btn) {
+        if (!btn) return;
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = kind === 'dream' ? 'Running Dream Dry-Run…' : 'Running Upkeep Dry-Run…';
+        try {
+          const payload = { dryRun: true };
+          if (state.memCol) payload.collection = state.memCol;
+          const res = await api(`memory/${kind}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const summary = res?.summary || res?.message || (res?.candidates != null ? `${res.candidates} candidates sampled` : 'Completed dry-run');
+          toast(`${kind === 'dream' ? 'Dream' : 'Upkeep'} dry-run: ${summary}`);
+          await renderMemory({ softRefresh: true });
+        } catch (err) {
+          toast(err?.message || `${kind} dry-run failed`, true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      }
       function renderMemoryDreams(err) {
         const host = byId('mem-dreams-wrap');
         if (!host) return;
+        const upkeepBtn = el('button', 'Run Upkeep (Dry-Run)', 'btn capsule sm'); upkeepBtn.type = 'button';
+        upkeepBtn.addEventListener('click', () => runDreamOrUpkeep('upkeep', upkeepBtn));
+        const dreamBtn = el('button', 'Run Dream (Dry-Run)', 'btn capsule prominent sm'); dreamBtn.type = 'button';
+        dreamBtn.addEventListener('click', () => runDreamOrUpkeep('dream', dreamBtn));
+        const banner = obsSubtitleBanner(
+          'Dreams & Consolidation:',
+          'Preview periodic upkeep & dream consolidation passes safely with dry-run mode before promoting memory bundles.',
+          [upkeepBtn, dreamBtn]
+        );
         if (err) {
           emptyBox(host, 'Dream queue failed to load', err.message || 'Could not reach /api/memory/telemetry.', () => renderMemory());
+          host.prepend(banner);
           return;
         }
         const t = state.memTelemetry;
         if (!t) {
           renderSkeletonCards(host, 3);
+          host.prepend(banner);
           return;
         }
         const mkCliBtn = (label, cmd) => {
@@ -6017,7 +6307,35 @@ enum EmbeddedUIScript {
           b.addEventListener('click', () => copyText(cmd, `Copied: ${label}`));
           return b;
         };
-        const parts = [];
+        const parts = [banner];
+        // Live consolidation summary cards
+        const consRuns = Array.isArray(t.consolidation_runs) ? t.consolidation_runs : (Array.isArray(t.upkeep_states) ? t.upkeep_states : []);
+        if (consRuns.length) {
+          const cGrid = el('div', null, 'obs-grid');
+          consRuns.slice(0, 8).forEach(u => {
+            const card = el('div', null, 'obs-card');
+            const ch = el('div', null, 'pd-strip-head');
+            ch.append(
+              el('strong', u.collection || u.file || 'Consolidation Run'),
+              el('span', u.last_run || u.ts ? relTime(u.last_run || u.ts) : '-', 'muted num')
+            );
+            const metrics = el('div', null, 'dreams-card-metrics');
+            [
+              ['Sampled', u.sampled ?? u.scanned ?? 0, 'machine'],
+              ['Promoted', u.promoted ?? u.candidates ?? 0, 'human'],
+              ['Archived', u.archived ?? 0, 'stale'],
+              ['Errors', u.errors ?? 0, (u.errors || 0) > 0 ? 'contradicts' : 'human'],
+            ].forEach(([lbl, v, cls]) => {
+              const k = el('div', null, 'dreams-kpi');
+              k.append(el('span', lbl, 'obs-status-chip ' + cls), el('span', fmtNum(v), 'pd-kpi-v num'));
+              metrics.append(k);
+            });
+            card.append(ch, metrics);
+            if (u.insights || u.summary) card.append(el('div', String(u.insights || u.summary), 'muted'));
+            cGrid.append(card);
+          });
+          parts.push(cGrid);
+        }
         const upCard = el('div', null, 'obs-card');
         const upHead = el('div', null, 'pd-strip-head');
         upHead.append(el('h3', 'Upkeep State Snapshots (upkeep-state*.json)'), mkCliBtn('Copy Status CLI', 'artesian memory stats'));
@@ -6126,15 +6444,54 @@ enum EmbeddedUIScript {
         host.replaceChildren(...parts);
       }
 
-      // ARI-10 View 5: OKF v0.3 Conformance & 4-Graph Bridge
+      // ARI-10 View 5: OKF v0.3 Conformance & 4-Graph Bridge (interactive T0-T4 tier browser)
+      async function selectOKFTier(tierKey) {
+        state.okfSelectedTier = state.okfSelectedTier === tierKey ? '' : tierKey;
+        if (!state.okfSelectedTier) {
+          state.okfTierNodes = [];
+          renderMemoryOKF();
+          return;
+        }
+        state.okfTierLoading = true;
+        renderMemoryOKF();
+        try {
+          const qs = new URLSearchParams({ tier: state.okfSelectedTier, limit: '50' });
+          if (state.memCol) qs.set('collection', state.memCol);
+          let res;
+          try {
+            res = await api('memory/nodes?' + qs);
+          } catch (_) {
+            res = await api('memory?' + qs);
+          }
+          const rows = Array.isArray(res) ? res : (res?.nodes || res?.items || []);
+          state.okfTierNodes = rows;
+        } catch (err) {
+          state.okfTierNodes = [];
+          toast(err?.message || 'Could not load tier records', true);
+        } finally {
+          state.okfTierLoading = false;
+          renderMemoryOKF();
+        }
+      }
       function renderMemoryOKF() {
         const host = byId('mem-okf-wrap');
         if (!host) return;
+        const banner = obsSubtitleBanner(
+          'OKF v0.3 Conformance:',
+          'Audit provenance tiers (T0–T4) and click any tier card to browse live records directly.'
+        );
         const items = state.memItems || [];
         let human = 0, machine = 0, unverified = 0, missingEv = 0, stale = 0;
         const nowMs = Date.now();
+        const tierCounts = { t0: 0, t1: 0, t2: 0, t3: 0, t4: 0 };
         items.forEach(m => {
           const tt = String(m.trust_tier || '').toLowerCase();
+          const tier = String(m.tier || '').toLowerCase();
+          if (tier === 't0' || tier === 'working') tierCounts.t0++;
+          else if (tier === 't1' || tier === 'l1-atom' || tier === 'short_term') tierCounts.t1++;
+          else if (tier === 't2' || tier === 'l2-scenario' || tier === 'long_term') tierCounts.t2++;
+          else if (tier === 't3' || tier === 'l3-project' || tier === 'okf') tierCounts.t3++;
+          else if (tier === 't4' || m.archived) tierCounts.t4++;
           const hasHuman = tt.includes('human') || (m.verified || []).some(v => String(v).startsWith('human:'));
           if (hasHuman) human++;
           else if (tt.includes('machine') || (m.verified || []).length) machine++;
@@ -6144,11 +6501,65 @@ enum EmbeddedUIScript {
           }
           if (m.stale_after && new Date(m.stale_after).getTime() <= nowMs) stale++;
         });
+        const sampledTiers = state.memTelemetry?.summary?.tiers_sampled || {};
+        const dispT = (key, fallback) => Number(sampledTiers[key] || fallback || 0);
 
         const confCard = el('div', null, 'obs-card');
         const head = el('div', null, 'pd-strip-head');
-        head.append(el('h3', 'OKF v0.3 Conformance'), el('span', 'Pinned OKF v0.3 · lockfile checked', 'obs-status-chip machine'));
+        head.append(el('h3', 'OKF v0.3 Conformance & Tier Browser'), el('span', 'Pinned OKF v0.3 · lockfile checked', 'obs-status-chip machine'));
         confCard.append(head);
+
+        const tierGrid = el('div', null, 'obs-tier-grid');
+        [
+          ['T0 Working', 't0', dispT('t0', tierCounts.t0)],
+          ['T1 Short-Term', 't1', dispT('l1-atom', dispT('t1', tierCounts.t1))],
+          ['T2 Long-Term', 't2', dispT('l2-scenario', dispT('t2', tierCounts.t2))],
+          ['T3 OKF Canonical', 't3', dispT('l3-project', dispT('t3', tierCounts.t3))],
+          ['T4 Cold Archive', 't4', dispT('t4', tierCounts.t4)],
+        ].forEach(([lbl, key, cnt]) => {
+          const btn = el('button', null, 'obs-tier-btn');
+          btn.type = 'button';
+          btn.setAttribute('aria-pressed', String(state.okfSelectedTier === key));
+          btn.append(el('span', lbl, 'obs-tier-pill ' + key), el('span', fmtNum(cnt), 'obs-stage-v num'));
+          btn.addEventListener('click', () => selectOKFTier(key));
+          tierGrid.append(btn);
+        });
+        confCard.append(tierGrid);
+
+        if (state.okfSelectedTier) {
+          const tierListCard = el('div', null, 'obs-card');
+          const lh = el('div', null, 'pd-strip-head');
+          const clrBtn = el('button', 'Clear', 'btn ghost sm'); clrBtn.type = 'button';
+          clrBtn.addEventListener('click', () => { state.okfSelectedTier = ''; state.okfTierNodes = []; renderMemoryOKF(); });
+          lh.append(el('h3', `Tier ${state.okfSelectedTier.toUpperCase()} Records (${fmtNum(state.okfTierNodes.length)})`), clrBtn);
+          tierListCard.append(lh);
+          if (state.okfTierLoading) {
+            renderSkeletonCards(tierListCard, 3);
+          } else if (!state.okfTierNodes.length) {
+            tierListCard.append(el('div', `No records returned for tier ${state.okfSelectedTier.toUpperCase()}.`, 'muted'));
+          } else {
+            const listCol = el('div', null, 'wi-list-wrap');
+            listCol.style.maxHeight = '360px';
+            state.okfTierNodes.forEach(n => {
+              const row = el('button', null, 'okf-node-row'); row.type = 'button';
+              const main = el('div', null, 'okf-node-main');
+              main.append(
+                el('div', cleanDisplayTitle(n.title || n.label, n.id || 'Record'), 'okf-node-title'),
+                el('div', [n.collection, n.namespace || n.scope, n.record_kind || n.kind, n.updated_at ? relTime(n.updated_at) : ''].filter(Boolean).join(' · '), 'okf-node-meta')
+              );
+              row.append(main, el('span', n.tier || state.okfSelectedTier.toUpperCase(), 'obs-tier-pill ' + state.okfSelectedTier));
+              row.addEventListener('click', () => {
+                state.memSelectedId = n.id;
+                loadMemoryDetail(n.id, n.collection);
+                if (isCompact()) openSheet('Memory Reader', byId('mem-inspector'), { borrow: true, restoreFocus: row, kind: 'mem-reader' });
+              });
+              listCol.append(row);
+            });
+            tierListCard.append(listCol);
+          }
+          confCard.append(tierListCard);
+        }
+
         const kpis = el('div', null, 'obs-watchlist-row');
         [
           ['Human Reviewed', human, 'human'],
@@ -6181,7 +6592,7 @@ enum EmbeddedUIScript {
           mkBridge('Graphify', state.graphifySummary?.available ? `${fmtNum(state.graphifySummary.nodes || 0)} nodes available.` : 'Read-only Graphify bridge.', 'Open Wiki Graph', () => { state.memView = 'graph'; state.memGraphSource = 'wiki'; renderMemory(); })
         );
         bridgeCard.append(bg);
-        host.replaceChildren(confCard, bridgeCard);
+        host.replaceChildren(banner, confCard, bridgeCard);
       }
 
       // TASK-05: Read-Only Work-Item Explorer & Task-to-Memory Traceability UI
@@ -6268,12 +6679,228 @@ enum EmbeddedUIScript {
         return el('span', fallbackText || url || 'No external link', 'wi-ext-inert');
       }
 
+      function detectCyrillicLang(text) {
+        const s = String(text || '');
+        const cyr = (s.match(/[\u0400-\u04FF]/g) || []).length;
+        const lat = (s.match(/[A-Za-z]/g) || []).length;
+        return cyr > 0 && cyr >= lat * 0.25 ? 'ru' : 'en';
+      }
+      function formatWiNsBadge(item, compact = false) {
+        const scope = String(item?.key?.resolved_scope || item?.namespace || 'default').trim();
+        const prov = String(item?.provider || '').trim();
+        let shortNs = scope
+          .replace(/^personal\/principalwater\/work\//, '')
+          .replace(/^personal\/happyfox\/work\//, 'happyfox/')
+          .replace(/^personal\//, '');
+        if (compact) {
+          const segs = shortNs.split('/').filter(Boolean);
+          shortNs = segs.length > 2 ? `${segs[segs.length - 2]}/${segs[segs.length - 1]}` : shortNs;
+        }
+        return prov ? `${shortNs} · ${prov}` : shortNs;
+      }
+      async function patchWorkItemStatus(item, nextStatus) {
+        if (!item?.key) return;
+        const prevStatus = String(item.status || 'todo').toLowerCase();
+        if (prevStatus === nextStatus) return;
+        // Optimistic update
+        item.status = nextStatus;
+        if (state.wiData?.items) {
+          state.wiData.items.forEach(it => {
+            if (it?.key?.canonical_task_ref === item.key.canonical_task_ref && it?.key?.collection === item.key.collection) it.status = nextStatus;
+          });
+        }
+        if (state.wiSelected?.key?.canonical_task_ref === item.key.canonical_task_ref) {
+          state.wiSelected.status = nextStatus;
+        }
+        renderWorkItems();
+        renderWorkItemInspector();
+        try {
+          const encodedKey = encodeURIComponent(item.key.canonical_task_ref);
+          await api(`memory/work-items/${encodedKey}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              status: nextStatus,
+              collection: item.key.collection,
+              project: item.key.resolved_scope,
+              canonical_task_ref: item.key.canonical_task_ref,
+            }),
+          });
+          toast(`${item.key.canonical_task_ref} → ${nextStatus}`);
+        } catch (err) {
+          // Rollback on failure
+          item.status = prevStatus;
+          if (state.wiData?.items) {
+            state.wiData.items.forEach(it => {
+              if (it?.key?.canonical_task_ref === item.key.canonical_task_ref && it?.key?.collection === item.key.collection) it.status = prevStatus;
+            });
+          }
+          if (state.wiSelected?.key?.canonical_task_ref === item.key.canonical_task_ref) {
+            state.wiSelected.status = prevStatus;
+          }
+          toast(err?.message || 'Failed to update status — reverted', true);
+          renderWorkItems();
+          renderWorkItemInspector();
+        }
+      }
+      function renderWorkItemInspector() {
+        const insp = byId('mem-inspector');
+        if (!insp) return;
+        const det = state.wiSelected;
+        if (!det || !det.key) {
+          bindMemInspectorEmpty('work-items');
+          return;
+        }
+        const parts = [];
+        parts.push(el('div', det.title || det.key.canonical_task_ref, 'insp-name'));
+        const topBadges = el('div'); topBadges.style.display = 'flex'; topBadges.style.gap = '6px'; topBadges.style.flexWrap = 'wrap'; topBadges.style.alignItems = 'center';
+        topBadges.append(
+          el('span', det.key.canonical_task_ref, 'wi-ref'),
+          el('span', formatWiNsBadge(det), 'wi-card-ns-badge')
+        );
+        parts.push(topBadges);
+
+        const kvs = el('div', null, 'kv-rows');
+        const stRow = el('div', null, 'kv-row');
+        const stSel = document.createElement('select');
+        stSel.className = 'wi-status-select';
+        stSel.setAttribute('aria-label', 'Work item status');
+        [['todo', 'Todo'], ['doing', 'Doing'], ['blocked', 'Blocked'], ['done', 'Done']].forEach(([v, lbl]) => {
+          const opt = document.createElement('option');
+          opt.value = v; opt.textContent = lbl;
+          if (String(det.status || 'todo').toLowerCase() === v) opt.selected = true;
+          stSel.append(opt);
+        });
+        stSel.addEventListener('change', () => patchWorkItemStatus(det, stSel.value));
+        stRow.append(el('span', 'Status', 'kv-k'), stSel);
+        kvs.append(stRow);
+        [
+          ['Task Key', det.key.canonical_task_ref],
+          ['Namespace', det.key.resolved_scope || 'default'],
+          ['Collection', det.key.collection || '-'],
+          ['Provider', det.provider || '-'],
+        ].forEach(([k, v]) => {
+          const r = el('div', null, 'kv-row');
+          const vv = el('span', v, 'kv-v mono'); vv.title = v;
+          r.append(el('span', k, 'kv-k'), vv);
+          kvs.append(r);
+        });
+        parts.push(kvs);
+
+        if (det.source_locator) {
+          const cp = el('button', `Copy path: ${det.source_locator}`, 'btn capsule sm'); cp.type = 'button';
+          cp.addEventListener('click', () => copyText(det.source_locator, 'Copied local task path'));
+          parts.push(cp);
+        } else if (det.external_url) {
+          parts.push(renderValidatedLink(det.external_url, det.external_url_valid, det.key.canonical_task_ref));
+        }
+
+        // Action Buttons: Open in Memory Graph + Export Markdown/Obsidian/Bear
+        const foot = el('div', null, 'insp-foot');
+        const graphBtn = el('button', 'Open in Memory Graph', 'btn prominent sm'); graphBtn.type = 'button';
+        graphBtn.addEventListener('click', () => {
+          if (sheetState?.kind === 'mem-reader') closeSheet(true);
+          const firstMem = (det.timeline || []).find(ev => ev.id || ev.node_id || ev.memory_id);
+          state.memView = 'graph';
+          state.memSearch = firstMem ? '' : det.key.canonical_task_ref;
+          state.memGraphFocus = firstMem ? (firstMem.id || firstMem.node_id || firstMem.memory_id) : null;
+          state.memSelectedId = state.memGraphFocus;
+          if (byId('mem-search')) byId('mem-search').value = state.memSearch;
+          renderMemory();
+        });
+        const exportBtn = el('button', 'Export Markdown / Obsidian / Bear', 'btn sm'); exportBtn.type = 'button';
+        exportBtn.addEventListener('click', async () => {
+          exportBtn.disabled = true;
+          try {
+            const res = await api('memory/work-items/export', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                task_ref: det.key.canonical_task_ref,
+                collection: det.key.collection,
+                project: det.key.resolved_scope,
+                format: 'markdown',
+              }),
+            });
+            const md = res?.markdown || res?.content || '';
+            if (md) {
+              await copyText(md, 'Exported Markdown copied');
+            } else {
+              toast(res?.message || 'Exported work item');
+            }
+            if (res?.obsidian_url && isSafeExternalURLClient(res.obsidian_url)) {
+              const obLink = document.createElement('a');
+              obLink.href = res.obsidian_url;
+              obLink.className = 'btn capsule sm';
+              obLink.textContent = 'Open in Obsidian';
+              foot.append(obLink);
+            }
+          } catch (err) {
+            // Clean client-side Markdown fallback if backend export endpoint isn't live yet
+            const lines = [
+              `# ${det.key.canonical_task_ref} — ${det.title || ''}`,
+              `- Status: ${det.status || 'todo'}`,
+              `- Namespace: ${det.key.resolved_scope || 'default'}`,
+              `- Collection: ${det.key.collection || '-'}`,
+              `- Provider: ${det.provider || '-'}`,
+              '',
+              '## Linked Memory Points',
+              ...(det.timeline || []).map(ev => `- **${ev.title || ev.link_kind}**: ${String(ev.content || '').slice(0, 220)}`),
+            ];
+            await copyText(lines.join('\n'), 'Copied Markdown export');
+            if (err?.status && err.status !== 404) toast(err.message, true);
+          } finally {
+            exportBtn.disabled = false;
+          }
+        });
+        foot.append(graphBtn, exportBtn);
+        parts.push(foot);
+
+        if ((det.incoming_edges || []).length || (det.outgoing_edges || []).length) {
+          parts.push(el('div', 'Dependencies', 'mem-facet-lbl'));
+          const erow = el('div', null, 'hop-list');
+          (det.incoming_edges || []).forEach(e => erow.append(el('span', `← ${e.predicate}: ${e.to_ref}`, 'hop-chip')));
+          (det.outgoing_edges || []).forEach(e => erow.append(el('span', `→ ${e.predicate}: ${e.to_ref}`, 'hop-chip')));
+          parts.push(erow);
+        }
+
+        const linked = det.timeline || [];
+        parts.push(el('div', `Linked Memory Points (${linked.length})`, 'mem-facet-lbl'));
+        if (!linked.length) {
+          parts.push(el('div', 'No linked memory points recorded yet.', 'dim'));
+        } else {
+          const lCol = el('div'); lCol.style.display = 'flex'; lCol.style.flexDirection = 'column'; lCol.style.gap = '6px';
+          linked.forEach(ev => {
+            const memId = ev.id || ev.node_id || ev.memory_id || ev.point_id || '';
+            const row = el('button', null, 'wi-linked-mem-btn'); row.type = 'button';
+            row.append(
+              el('div', ev.title || ev.link_kind || 'Memory point', 'wi-linked-mem-title'),
+              el('div', [ev.link_kind, ev.timestamp ? relTime(ev.timestamp) : '', memId ? String(memId).slice(0, 10) : ''].filter(Boolean).join(' · '), 'wi-linked-mem-meta'),
+              el('div', String(ev.content || '').slice(0, 140), 'muted')
+            );
+            if (memId) {
+              row.addEventListener('click', () => {
+                state.memSelectedId = memId;
+                loadMemoryDetail(memId, det.key.collection);
+              });
+            } else {
+              row.disabled = true;
+            }
+            lCol.append(row);
+          });
+          parts.push(lCol);
+        }
+        insp.replaceChildren(...parts);
+      }
+
       async function loadWorkItems(appendCursor) {
         const qs = new URLSearchParams({ limit: '100' });
         if (state.memCol) qs.set('collection', state.memCol);
-        if (state.memNs) qs.set('project', state.memNs);
+        const effNs = state.wiNamespace || state.memNs;
+        if (effNs) qs.set('project', effNs);
         if (state.wiProvider) qs.set('provider', state.wiProvider);
         if (state.wiStatus) qs.set('status', state.wiStatus);
+        if (state.wiStateFilter && state.wiStateFilter !== 'all') qs.set('state', state.wiStateFilter);
         if (state.wiQuery) qs.set('q', state.wiQuery);
         if (appendCursor) qs.set('cursor', appendCursor);
         let data;
@@ -6337,6 +6964,8 @@ enum EmbeddedUIScript {
           }
           throw err;
         }
+        renderWorkItemInspector();
+        if (isCompact()) openSheet('Work Item', byId('mem-inspector'), { borrow: true, kind: 'mem-reader' });
         renderWorkItems();
       }
 
@@ -6401,9 +7030,16 @@ enum EmbeddedUIScript {
       function renderWorkItems() {
         const host = byId('mem-work-items-wrap');
         if (!host) return;
-        const toolbar = el('div', null, 'wi-toolbar');
+        host.classList.add('wi-active-pane');
+        const banner = obsSubtitleBanner(
+          'Work Items:',
+          'Track canonical tasks across projects, drag cards between columns, inspect linked memories, or export Markdown.'
+        );
+        const layout = el('div', null, 'wi-layout' + (state.wiMode === 'board' ? ' wi-board-mode' : ''));
+        const filterBar = el('div', null, 'wi-filter-bar');
+        const toolbar = el('div', null, 'wi-filter-row');
         const seg = el('div', null, 'capsule-group glass seg');
-        [['list', 'List'], ['board', 'Board'], ['dag', 'Dependency DAG'], ['timeline', 'Traceability']].forEach(([m, lbl]) => {
+        [['board', 'Kanban'], ['list', 'List'], ['dag', 'Dependency DAG'], ['timeline', 'Traceability']].forEach(([m, lbl]) => {
           const b = el('button', lbl, 'cap-btn' + (state.wiMode === m ? ' active' : ''));
           b.type = 'button';
           b.addEventListener('click', async () => {
@@ -6418,23 +7054,70 @@ enum EmbeddedUIScript {
           });
           seg.append(b);
         });
+        const stateSeg = el('div', null, 'capsule-group glass seg');
+        [['active', 'Active'], ['archived', 'Archived'], ['all', 'All']].forEach(([stVal, lbl]) => {
+          const b = el('button', lbl, 'cap-btn' + (state.wiStateFilter === stVal ? ' active' : ''));
+          b.type = 'button';
+          b.addEventListener('click', async () => {
+            state.wiStateFilter = stVal;
+            await loadWorkItems();
+            renderWorkItems();
+          });
+          stateSeg.append(b);
+        });
+        const nsHost = el('div');
+        const nsOptions = [
+          { value: '', label: 'All Namespaces' },
+          { value: 'homelab', label: 'homelab' },
+          { value: 'personal/principalwater/work/oktech', label: 'oktech' },
+          { value: 'personal/happyfox/work/azur', label: 'happyfox/azur' },
+          { value: 'personal/principalwater', label: 'principalwater' },
+          { value: 'personal/happyfox', label: 'happyfox' },
+          { value: 'bots', label: 'bots' },
+        ];
+        mountListbox(nsHost, nsOptions, state.wiNamespace, async v => {
+          state.wiNamespace = v;
+          await loadWorkItems();
+          renderWorkItems();
+        }, 'Project');
         const qIn = el('input', null, 'input');
         qIn.type = 'search';
-        qIn.placeholder = 'Filter task_ref or title…';
+        qIn.placeholder = 'Search task key or title…';
         qIn.value = state.wiQuery;
         qIn.style.maxWidth = '220px';
-        qIn.addEventListener('change', async () => { state.wiQuery = qIn.value.trim(); await loadWorkItems(); renderWorkItems(); });
-        toolbar.append(seg, qIn);
+        qIn.addEventListener('input', () => {
+          clearTimeout(state._wiSearchTimer);
+          state._wiSearchTimer = setTimeout(async () => {
+            state.wiQuery = qIn.value.trim();
+            await loadWorkItems();
+            renderWorkItems();
+          }, 200);
+        });
+        toolbar.append(seg, stateSeg, nsHost, qIn);
 
-        const parts = [toolbar];
+        const provRow = el('div', null, 'wi-chip-row');
+        [['', 'All Providers'], ['jira', 'jira'], ['gh', 'gh'], ['ops', 'ops'], ['local', 'local'], ['notion', 'notion']].forEach(([pv, lbl]) => {
+          const cb = el('button', lbl, 'wi-chip' + (state.wiProvider === pv ? ' active' : ''));
+          cb.type = 'button';
+          cb.addEventListener('click', async () => {
+            state.wiProvider = pv;
+            await loadWorkItems();
+            renderWorkItems();
+          });
+          provRow.append(cb);
+        });
+        filterBar.append(toolbar, provRow);
+
+        const parts = [banner, filterBar];
         const data = state.wiData;
         if (!data) {
-          emptyBox(host, 'Loading work items…', 'Scanning scoped work_item records.');
+          emptyBox(layout, 'Loading work items…', 'Scanning scoped work_item records.');
+          host.replaceChildren(banner, filterBar, layout);
           return;
         }
         if (data.incomplete) {
-          const banner = el('div', null, 'wi-banner-partial');
-          banner.append(el('span', 'Partial results — load more to continue'));
+          const partialBanner = el('div', null, 'wi-banner-partial');
+          partialBanner.append(el('span', 'Partial results — load more to continue'));
           if (data.next_cursor) {
             const moreBtn = el('button', 'Load more', 'btn capsule prominent sm');
             moreBtn.type = 'button';
@@ -6448,57 +7131,62 @@ enum EmbeddedUIScript {
                 toast(err?.message || 'Failed to load more work items', true);
               }
             });
-            banner.append(moreBtn);
+            partialBanner.append(moreBtn);
           }
-          parts.push(banner);
+          layout.append(partialBanner);
         }
 
-        const items = mergeWorkItemsByCanonical(data.items || []);
+        const rawItems = mergeWorkItemsByCanonical(data.items || []);
+        const items = rawItems.filter(it => {
+          if (state.wiStateFilter === 'archived') return Boolean(it.archived || String(it.state || '').toLowerCase() === 'archived');
+          if (state.wiStateFilter === 'active') return !(it.archived || String(it.state || '').toLowerCase() === 'archived');
+          return true;
+        });
         if (state.wiMode === 'dag') {
           const dag = state.wiDAG || { nodes: [], edges: [], has_cycles: false, cycles: [] };
+          const nodes = dag.nodes || [];
+          const edges = dag.edges || [];
           const dagCard = el('div', null, 'wi-dag-wrap');
-          const dBar = el('div', null, 'wi-toolbar');
+          const dHead = el('div', null, 'wi-dag-head');
+          const dLeft = el('div');
+          dLeft.append(el('strong', 'Dependency DAG — '), el('span', 'Cross-task depends_on / blocks relations'));
+          const dRight = el('div'); dRight.style.display = 'flex'; dRight.style.gap = '8px'; dRight.style.alignItems = 'center';
           const memToggle = el('label'); memToggle.style.display = 'inline-flex'; memToggle.style.gap = '6px'; memToggle.style.alignItems = 'center'; memToggle.style.fontSize = '12.5px';
           const cb = el('input'); cb.type = 'checkbox'; cb.checked = state.wiIncludeMemories;
           cb.addEventListener('change', async () => { state.wiIncludeMemories = cb.checked; await loadWorkItemDAG(state.wiSelected?.key?.canonical_task_ref); renderWorkItems(); });
-          memToggle.append(cb, el('span', 'Overlay Layer 1 Memory Nodes (focused only)'));
-          dBar.append(memToggle);
-          if (dag.has_cycles) dBar.append(el('span', `Cycle warning (${(dag.cycles || []).length})`, 'obs-status-chip contradicts'));
-          dagCard.append(dBar);
+          memToggle.append(cb, el('span', 'Overlay Memory Nodes'));
+          dRight.append(memToggle);
+          if (dag.has_cycles) dRight.append(el('span', `Cycle warning (${(dag.cycles || []).length})`, 'obs-status-chip contradicts'));
+          dHead.append(dLeft, dRight);
+          dagCard.append(dHead);
 
-          const nodes = dag.nodes || [];
-          const edges = dag.edges || [];
-          if (!nodes.length) {
-            const emptyDag = el('div', null, 'wi-dag-empty');
-            emptyDag.append(
-              el('strong', 'No dependency edges yet'),
-              el('span', 'Explicit blocks or implemented_by relations between work items will appear here as a DAG. Showing root work items below when available.')
-            );
-            dagCard.append(emptyDag);
-            if (items.length) {
-              const rootStack = el('div', null, 'wi-dag-stack');
-              rootStack.style.display = 'flex';
-              rootStack.style.marginTop = '10px';
-              items.slice(0, 12).forEach(it => {
-                const c = el('button', null, 'wi-card'); c.type = 'button';
-                c.append(el('div', it.key?.canonical_task_ref || it.title, 'wi-ref'), el('div', it.title || '-'), renderWiProjectPills(it));
-                c.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(it.key); });
-                rootStack.append(c);
-              });
-              dagCard.append(rootStack);
-            }
-            parts.push(dagCard);
+          if (!edges.length) {
+            const det = document.createElement('details');
+            det.className = 'wi-legacy-details';
+            det.style.marginTop = '8px';
+            const sum = document.createElement('summary');
+            sum.textContent = `No cross-task edges in current filter (${nodes.length || items.length} standalone tasks) — expand to browse`;
+            det.append(sum);
+            const grid = el('div', null, 'obs-grid');
+            grid.style.marginTop = '8px';
+            (nodes.length ? nodes : items.slice(0, 12)).forEach(n => {
+              const key = n.key;
+              const c = el('button', null, 'wi-card'); c.type = 'button';
+              c.append(el('div', key?.canonical_task_ref || n.label || n.title, 'wi-ref'), el('div', n.label || n.title || '-'));
+              if (key) c.addEventListener('click', () => loadWorkItemDetail(key));
+              grid.append(c);
+            });
+            det.append(grid);
+            dagCard.append(det);
+            layout.append(dagCard);
           } else {
-            if (!edges.length) {
-              dagCard.append(el('div', 'No explicit blocks edges recorded yet — showing root work items.', 'wi-meta'));
-            }
             const stack = el('div', null, 'wi-dag-stack');
             nodes.forEach(n => {
               const c = el('div', null, 'wi-card' + (n.in_cycle ? ' cycle' : ''));
               c.append(el('div', n.key?.canonical_task_ref || n.label, 'wi-ref'), el('div', n.label), el('div', `blocked_by: ${n.blocked_by_count} · blocks: ${n.blocks_count}${n.in_cycle ? ' · CYCLE' : ''}`, 'wi-meta'));
               if (n.kind === 'work_item') {
                 c.style.cursor = 'pointer';
-                c.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(n.key); });
+                c.addEventListener('click', () => loadWorkItemDetail(n.key));
               }
               stack.append(c);
             });
@@ -6556,80 +7244,118 @@ enum EmbeddedUIScript {
             });
             svgWrap.append(svg);
             dagCard.append(svgWrap);
-            parts.push(dagCard);
+            layout.append(dagCard);
           }
         } else if (state.wiMode === 'timeline') {
           if (!state.wiSelected || !isWiSelectedAuthorized(data)) {
             const card = el('div', null, 'obs-card');
-            card.append(el('div', 'Select an authorized work item from List or Board to view its traceability timeline.', 'muted'));
-            parts.push(card);
+            card.append(el('div', 'Select an authorized work item from Kanban or List to view its traceability timeline.', 'muted'));
+            layout.append(card);
           } else {
-          const det = state.wiSelected;
-          const card = el('div', null, 'obs-card');
-          card.append(el('h3', `${det.key.canonical_task_ref} · ${det.title || det.key.resolved_scope}`));
-          const linkRow = el('div', null, 'wi-meta');
-          linkRow.append(el('span', det.provider, 'mem-pill'), el('span', det.key.collection, 'mem-pill'), el('span', det.key.resolved_scope, 'mono'));
-          if (det.source_locator) {
-            const cp = el('button', `Copy path: ${det.source_locator}`, 'btn capsule sm'); cp.type = 'button';
-            cp.addEventListener('click', () => copyText(det.source_locator, 'Copied local task path'));
-            linkRow.append(cp);
-          } else {
-            linkRow.append(renderValidatedLink(det.external_url, det.external_url_valid, det.key.canonical_task_ref));
-          }
-          card.append(linkRow);
-          if ((det.incoming_edges || []).length || (det.outgoing_edges || []).length) {
-            const erow = el('div', null, 'hop-list');
-            (det.incoming_edges || []).forEach(e => erow.append(el('span', `← ${e.predicate}${e.is_computed_inverse ? ' (inverse)' : ''}: ${e.to_ref}`, 'hop-chip')));
-            (det.outgoing_edges || []).forEach(e => erow.append(el('span', `→ ${e.predicate}: ${e.to_ref}`, 'hop-chip')));
-            card.append(erow);
-          }
-          (det.timeline || []).forEach(ev => {
-            const row = el('div', null, 'obs-stage');
-            row.append(
-              el('strong', `${ev.title} (${ev.link_kind})`),
-              el('div', `${ev.session_id || 'no-session'} · ${ev.agent_id || 'unknown-agent'} · ${ev.timestamp || ''}`, 'wi-meta'),
-              el('div', String(ev.content || '').slice(0, 260), 'muted')
-            );
-            if (ev.evidence_ref || (ev.sources || []).length) {
-              const evWrap = el('div', null, 'wi-evidence');
-              const evText = String(ev.evidence_ref || ev.sources.join(', '));
-              const evChip = el('span', null, 'obs-status-chip machine');
-              evChip.append(document.createTextNode('Evidence: '));
-              appendWithDocChips(evChip, evText);
-              evWrap.append(evChip);
-              row.append(evWrap);
-            }
-            card.append(row);
-          });
-          parts.push(card);
+            const det = state.wiSelected;
+            const card = el('div', null, 'obs-card');
+            card.append(el('h3', `${det.key.canonical_task_ref} · ${det.title || det.key.resolved_scope}`));
+            const linkRow = el('div', null, 'wi-meta');
+            linkRow.append(el('span', formatWiNsBadge(det), 'wi-card-ns-badge'), el('span', det.key.collection, 'mem-pill'));
+            card.append(linkRow);
+            (det.timeline || []).forEach(ev => {
+              const row = el('div', null, 'obs-stage');
+              row.append(
+                el('strong', `${ev.title} (${ev.link_kind})`),
+                el('div', `${ev.session_id || 'no-session'} · ${ev.agent_id || 'unknown-agent'} · ${ev.timestamp || ''}`, 'wi-meta'),
+                el('div', String(ev.content || '').slice(0, 260), 'muted')
+              );
+              if (ev.evidence_ref || (ev.sources || []).length) {
+                const evWrap = el('div', null, 'wi-evidence');
+                const evText = String(ev.evidence_ref || ev.sources.join(', '));
+                const evChip = el('span', null, 'obs-status-chip machine');
+                evChip.append(document.createTextNode('Evidence: '));
+                appendWithDocChips(evChip, evText);
+                evWrap.append(evChip);
+                row.append(evWrap);
+              }
+              card.append(row);
+            });
+            layout.append(card);
           }
         } else if (state.wiMode === 'board') {
-          const board = el('div', null, 'wi-kanban');
-          ['todo', 'doing', 'blocked', 'done'].forEach(colStatus => {
+          const board = el('div', null, 'wi-board');
+          const statuses = [['todo', 'Todo'], ['doing', 'Doing'], ['blocked', 'Blocked'], ['done', 'Done']];
+          statuses.forEach(([colStatus, colLabel]) => {
             const col = el('div', null, 'wi-col');
-            const colItems = items.filter(x => String(x.status || 'todo').toLowerCase() === colStatus);
-            const ch = el('div', null, 'wi-col-head');
-            ch.append(el('span', colStatus.toUpperCase()), el('span', fmtNum(colItems.length), 'num'));
-            col.append(ch);
-            colItems.forEach(item => {
-              const card = el('button', null, 'wi-card'); card.type = 'button';
-              card.append(
-                el('div', item.key.canonical_task_ref, 'wi-ref'),
-                el('div', item.title),
-                renderWiProjectPills(item),
-                el('div', `${item.key.collection} · part_of:${item.part_of_count} · assoc:${item.associated_count}`, 'wi-meta')
-              );
-              card.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(item.key); });
-              col.append(card);
+            col.dataset.status = colStatus;
+            const colItems = items.filter(x => {
+              const s = String(x.status || 'todo').toLowerCase();
+              if (colStatus === 'doing' && (s === 'in_progress' || s === 'active')) return true;
+              if (colStatus === 'todo' && !['doing', 'in_progress', 'active', 'blocked', 'done', 'closed', 'completed'].includes(s)) return true;
+              if (colStatus === 'done' && (s === 'closed' || s === 'completed')) return true;
+              return s === colStatus;
             });
+            const ch = el('div', null, 'wi-col-head');
+            ch.append(el('span', colLabel), el('span', fmtNum(colItems.length), 'num'));
+            col.append(ch);
+
+            // Drag-and-drop handlers
+            col.addEventListener('dragover', e => { e.preventDefault(); col.classList.add('drag-over'); });
+            col.addEventListener('dragleave', e => { if (!col.contains(e.relatedTarget)) col.classList.remove('drag-over'); });
+            col.addEventListener('drop', async e => {
+              e.preventDefault();
+              col.classList.remove('drag-over');
+              const dragSig = e.dataTransfer?.getData('text/plain') || state.wiDragKey;
+              state.wiDragKey = null;
+              if (!dragSig) return;
+              const dragged = items.find(x => wiKeySig(x.key) === dragSig);
+              if (dragged) await patchWorkItemStatus(dragged, colStatus);
+            });
+
+            const cardsWrap = el('div', null, 'wi-col-cards');
+            colItems.forEach(item => {
+              const isSel = state.wiSelected?.key && wiKeySig(state.wiSelected.key) === wiKeySig(item.key);
+              const card = el('div', null, 'wi-card' + (isSel ? ' sel' : ''));
+              card.draggable = true;
+              card.tabIndex = 0;
+              card.addEventListener('dragstart', e => {
+                state.wiDragKey = wiKeySig(item.key);
+                card.classList.add('dragging');
+                e.dataTransfer?.setData('text/plain', state.wiDragKey);
+              });
+              card.addEventListener('dragend', () => { card.classList.remove('dragging'); state.wiDragKey = null; });
+              const top = el('div', null, 'wi-card-stack-top');
+              const refSpan = el('span', item.key.canonical_task_ref, 'wi-ref');
+              refSpan.title = item.key.canonical_task_ref;
+              const nsBadge = el('span', formatWiNsBadge(item, true), 'wi-card-ns-badge');
+              nsBadge.title = formatWiNsBadge(item, false);
+              top.append(refSpan, nsBadge);
+              const qSel = document.createElement('select');
+              qSel.className = 'wi-status-select';
+              qSel.setAttribute('aria-label', `Move ${item.key.canonical_task_ref}`);
+              statuses.forEach(([sv, sl]) => {
+                const opt = document.createElement('option'); opt.value = sv; opt.textContent = sl;
+                if (sv === colStatus) opt.selected = true;
+                qSel.append(opt);
+              });
+              qSel.addEventListener('click', e => e.stopPropagation());
+              qSel.addEventListener('change', e => { e.stopPropagation(); patchWorkItemStatus(item, qSel.value); });
+              const footRow = el('div', null, 'wi-meta');
+              footRow.style.justifyContent = 'space-between';
+              footRow.append(el('span', `p:${item.part_of_count} · a:${item.associated_count}`, 'num'), qSel);
+              const titleEl = el('div', item.title || item.key.canonical_task_ref, 'wi-card-title-clamp');
+              titleEl.title = item.title || item.key.canonical_task_ref;
+              card.append(top, titleEl, footRow);
+              card.addEventListener('click', () => loadWorkItemDetail(item.key));
+              card.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); loadWorkItemDetail(item.key); } });
+              cardsWrap.append(card);
+            });
+            col.append(cardsWrap);
             board.append(col);
           });
-          parts.push(board);
+          layout.append(board);
         } else {
+          const listWrap = el('div', null, 'wi-list-wrap');
           if (!items.length) {
             const listCard = el('div', null, 'obs-card');
-            listCard.append(el('div', 'No canonical work items found in authorized scopes.', 'muted'));
-            parts.push(listCard);
+            listCard.append(el('div', 'No canonical work items found matching current filters.', 'muted'));
+            listWrap.append(listCard);
           } else if (isMobile()) {
             const mc = el('div', null, 'wi-mobile-cards');
             items.forEach(item => {
@@ -6642,43 +7368,53 @@ enum EmbeddedUIScript {
               if (item.title && item.title !== item.key.canonical_task_ref) {
                 card.append(el('div', item.title, 'muted'));
               }
-              card.append(renderWiProjectPills(item));
-              const meta = el('div', `${item.provider} · p:${item.part_of_count} a:${item.associated_count}`, 'wi-meta num');
+              card.append(el('span', formatWiNsBadge(item), 'wi-card-ns-badge'));
+              const meta = el('div', `p:${item.part_of_count} · a:${item.associated_count}`, 'wi-meta num');
               card.append(meta);
-              card.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(item.key); });
+              card.addEventListener('click', () => loadWorkItemDetail(item.key));
               mc.append(card);
             });
-            parts.push(mc);
+            listWrap.append(mc);
           } else {
             const listCard = el('div', null, 'obs-card');
+            listCard.style.padding = '0';
+            listCard.style.overflow = 'hidden';
             const sc = el('div', null, 'table-scroll hug');
             const tbl = el('table', null, 'dt wi-table');
             const hr = tbl.createTHead().insertRow();
-            [['Task Ref', 'wi-ref-cell'], ['Provider', ''], ['Status', ''], ['Scope', 'wi-scope-cell'], ['Title', 'wi-title-cell'], ['Links', 'wi-links-cell'], ['External', '']].forEach(([h, cls]) => hr.append(el('th', h, cls || undefined)));
+            [['Task', 'wi-col-task'], ['Namespace', 'wi-col-ns'], ['Status', 'wi-col-st'], ['Mem', 'wi-col-mem']].forEach(([h, cls]) => hr.append(el('th', h, cls)));
             const tb = tbl.createTBody();
             items.forEach(item => {
+              const isSel = state.wiSelected?.key && wiKeySig(state.wiSelected.key) === wiKeySig(item.key);
               const tr = tb.insertRow();
+              tr.className = 'ev-row-click' + (isSel ? ' sel' : '');
+              const refTd = el('td', null, 'wi-col-task');
               const refBtn = el('button', item.key.canonical_task_ref, 'wi-ref'); refBtn.type = 'button';
-              refBtn.style.background = 'transparent'; refBtn.style.border = '0'; refBtn.style.padding = '0'; refBtn.style.whiteSpace = 'nowrap';
-              refBtn.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(item.key); });
-              const refTd = el('td', null, 'wi-ref-cell'); refTd.append(refBtn);
-              const scopeTd = el('td', null, 'wi-scope-cell');
-              scopeTd.append(renderWiProjectPills(item));
-              const extTd = document.createElement('td'); extTd.append(renderValidatedLink(item.external_url, item.external_url_valid, item.source_locator || '—'));
-              tr.append(
-                refTd,
-                el('td', item.provider, 'mono'),
-                el('td', item.status),
-                scopeTd,
-                el('td', item.title, 'wi-title-cell'),
-                el('td', `p:${item.part_of_count} a:${item.associated_count}`, 'num muted wi-links-cell'),
-                extTd
-              );
+              refBtn.style.background = 'transparent'; refBtn.style.border = '0'; refBtn.style.padding = '0';
+              refBtn.style.maxWidth = '100%'; refBtn.style.overflow = 'hidden'; refBtn.style.textOverflow = 'ellipsis'; refBtn.style.whiteSpace = 'nowrap'; refBtn.style.display = 'block';
+              refBtn.title = item.key.canonical_task_ref;
+              refBtn.addEventListener('click', e => { e.stopPropagation(); loadWorkItemDetail(item.key); });
+              refTd.append(refBtn);
+              if (item.title && item.title !== item.key.canonical_task_ref) {
+                const subT = el('div', item.title, 'wi-task-cell-title');
+                subT.title = item.title;
+                refTd.append(subT);
+              }
+              const scopeTd = el('td', null, 'wi-col-ns');
+              const nsPill = el('span', formatWiNsBadge(item, true), 'wi-card-ns-badge');
+              nsPill.title = formatWiNsBadge(item, false);
+              scopeTd.append(nsPill);
+              const stTd = el('td', null, 'wi-col-st');
+              stTd.append(el('span', item.status || 'todo', 'mem-pill'));
+              const memTd = el('td', `p:${item.part_of_count} a:${item.associated_count}`, 'num muted wi-col-mem');
+              tr.append(refTd, scopeTd, stTd, memTd);
+              tr.addEventListener('click', () => loadWorkItemDetail(item.key));
             });
             sc.append(tbl);
             listCard.append(sc);
-            parts.push(listCard);
+            listWrap.append(listCard);
           }
+          layout.append(listWrap);
         }
 
         const legacy = data.legacy_items || [];
@@ -6693,10 +7429,11 @@ enum EmbeddedUIScript {
             row.style.marginTop = '6px';
             det.append(row);
           });
-          parts.push(det);
+          layout.append(det);
         }
 
-        host.replaceChildren(...parts);
+        host.replaceChildren(...parts, layout);
+        renderWorkItemInspector();
       }
 
       // ARI-09 View 4: Multi-Hop Supersession & Bitemporal Timeline
@@ -6745,16 +7482,21 @@ enum EmbeddedUIScript {
               ts: ev.ts || '',
               title: `${ev.action || 'lifecycle'}${ev.reason ? ' · ' + ev.reason : ''}`,
               desc: ev.record_id || ev.node_id ? `Target ${String(ev.record_id || ev.node_id).slice(0, 12)}` : (ev.redacted ? 'Redacted lifecycle event' : ''),
-              col: '',
-              ns: '',
+              col: ev.collection || '',
+              ns: ev.namespace || '',
               item: null,
+              event: ev,
             });
           });
         }
 
+        const banner = obsSubtitleBanner(
+          'Timeline:',
+          'Chronological stream of memories, dreams, and lifecycle events. Switch clocks and click any row to inspect.'
+        );
         entries.sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
         const chainItems = (state.memItems || []).filter(m => m.supersedes_id || m.superseded_by || m.revision_of || m.derived_from);
-        const parts = [filters];
+        const parts = [banner, filters];
         if (chainItems.length) {
           const chCard = el('div', null, 'obs-card');
           chCard.append(el('h3', `Multi-Hop Supersession & Lineage Chains (${chainItems.length})`));
@@ -6798,8 +7540,9 @@ enum EmbeddedUIScript {
           const grp = el('div', null, 'tl-group');
           grp.append(el('div', dayLabel, 'tl-day'));
           list.forEach(en => {
-            const row = el(en.item ? 'button' : 'div', null, 'tl-item' + (en.item ? ' click' : ''));
-            if (en.item) row.type = 'button';
+            const isClickable = Boolean(en.item || en.event);
+            const row = el(isClickable ? 'button' : 'div', null, 'tl-item' + (isClickable ? ' click' : ''));
+            if (isClickable) row.type = 'button';
             const content = el('div', null, 'tl-content');
             content.append(el('div', en.title, 'tl-title'));
             if (en.desc) content.append(el('div', en.desc, 'tl-desc'));
@@ -6815,6 +7558,11 @@ enum EmbeddedUIScript {
                 state.memSelectedId = en.item.id;
                 loadMemoryDetail(en.item.id, en.item.collection);
                 if (isCompact()) openSheet('Memory Reader', byId('mem-inspector'), { borrow: true, restoreFocus: row, kind: 'mem-reader' });
+              });
+            } else if (en.event) {
+              row.addEventListener('click', () => {
+                state.memSelectedEvent = en.event;
+                renderEventInspector(en.event);
               });
             }
             grp.append(row);
@@ -6959,14 +7707,30 @@ enum EmbeddedUIScript {
           parts.push(backBar);
         }
         const metaObj = m.metadata || {};
-        const cacheKey = `${m.id}:ru`;
+        const origTitle = cleanDisplayTitle(m.title, m.collection || 'Memory');
+        const origContent = String(m.content || '');
+        const targetLang = state.memLang === 'ru' ? 'ru' : 'en';
+        const cacheKey = `${m.id}:${targetLang}`;
+        const localDetectedLang = detectCyrillicLang(`${origTitle} ${origContent}`);
+        const transMeta = state.memTransMeta.get(cacheKey);
+        const detectedLang = String(transMeta?.detectedLang || localDetectedLang).toLowerCase() === 'ru' ? 'ru' : 'en';
         const hasNativeRu = Boolean(metaObj.title_ru || metaObj.content_ru);
-        const cachedRu = state.memTransCache.get(cacheKey);
-        const showRu = state.memLang === 'ru';
+        const hasNativeEn = Boolean(metaObj.title_en || metaObj.content_en);
+        const cachedTrans = state.memTransCache.get(cacheKey);
+        const isTargetSameAsOriginal = targetLang === detectedLang;
         const isTransLoading = state.memTransLoading.has(cacheKey);
         const isTransOffline = state.memTransOffline.has(cacheKey);
-        const dispTitle = (showRu && (metaObj.title_ru || cachedRu?.title)) || cleanDisplayTitle(m.title, m.collection || 'Memory');
-        const dispContent = (showRu && (metaObj.content_ru || cachedRu?.content)) || m.content;
+
+        let dispTitle = origTitle;
+        let dispContent = origContent;
+        let isShowingTranslated = false;
+        if (targetLang === 'ru' && !isTargetSameAsOriginal) {
+          if (hasNativeRu) { dispTitle = metaObj.title_ru || origTitle; dispContent = metaObj.content_ru || origContent; isShowingTranslated = true; }
+          else if (cachedTrans) { dispTitle = cachedTrans.title || origTitle; dispContent = cachedTrans.content || origContent; isShowingTranslated = true; }
+        } else if (targetLang === 'en' && !isTargetSameAsOriginal) {
+          if (hasNativeEn) { dispTitle = metaObj.title_en || origTitle; dispContent = metaObj.content_en || origContent; isShowingTranslated = true; }
+          else if (cachedTrans) { dispTitle = cachedTrans.title || origTitle; dispContent = cachedTrans.content || origContent; isShowingTranslated = true; }
+        }
 
         const titleRow = el('div', null, 'mem-reader-title-row');
         titleRow.append(el('div', dispTitle, 'insp-name'));
@@ -6976,28 +7740,38 @@ enum EmbeddedUIScript {
         ['en', 'ru'].forEach(code => {
           const lb = el('button', code.toUpperCase(), 'mem-lang-btn' + (state.memLang === code ? ' active' : ''));
           lb.type = 'button';
-          lb.disabled = isTransLoading && code === 'ru';
+          lb.disabled = isTransLoading && state.memLang === code;
           lb.addEventListener('click', async () => {
             state.memLang = code;
-            if (code === 'ru' && !hasNativeRu && !cachedRu && !state.memTransLoading.has(cacheKey)) {
-              state.memTransLoading.add(cacheKey);
-              state.memTransOffline.delete(cacheKey);
+            const reqKey = `${m.id}:${code}`;
+            const alreadyNative = (code === 'ru' && hasNativeRu) || (code === 'en' && hasNativeEn);
+            const needCall = code !== localDetectedLang && !alreadyNative && !state.memTransCache.has(reqKey) && !state.memTransLoading.has(reqKey);
+            if (needCall) {
+              state.memTransLoading.add(reqKey);
+              state.memTransOffline.delete(reqKey);
               renderMemoryInspector(detail);
               try {
                 const res = await api('memory/translate', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ nodeId: m.id, lang: 'ru', title: cleanDisplayTitle(m.title, ''), content: String(m.content || '') }),
+                  body: JSON.stringify({ nodeId: m.id, lang: code, title: cleanDisplayTitle(m.title, ''), content: origContent }),
                 });
-                state.memTransLoading.delete(cacheKey);
+                state.memTransLoading.delete(reqKey);
+                if (res) {
+                  state.memTransMeta.set(reqKey, {
+                    detectedLang: res.detectedLang || localDetectedLang,
+                    provider: res.provider || null,
+                    reason: res.reason || null,
+                  });
+                }
                 if (res && res.available !== false && (res.title || res.content)) {
-                  state.memTransCache.set(cacheKey, { title: res.title, content: res.content });
+                  state.memTransCache.set(reqKey, { title: res.title, content: res.content });
                 } else {
-                  state.memTransOffline.add(cacheKey);
+                  state.memTransOffline.add(reqKey);
                 }
               } catch (_) {
-                state.memTransLoading.delete(cacheKey);
-                state.memTransOffline.add(cacheKey);
+                state.memTransLoading.delete(reqKey);
+                state.memTransOffline.add(reqKey);
               }
             }
             if (state.memSelectedId === m.id) renderMemoryInspector(detail);
@@ -7006,8 +7780,21 @@ enum EmbeddedUIScript {
         });
         titleRow.append(langTog);
         parts.push(titleRow);
-        if (showRu && isTransLoading) parts.push(el('div', 'Translating locally…', 'mem-lang-note'));
-        else if (showRu && !hasNativeRu && !cachedRu && isTransOffline) parts.push(el('div', 'Local translator offline — showing original EN.', 'mem-lang-note'));
+
+        const langRow = el('div'); langRow.style.display = 'flex'; langRow.style.gap = '6px'; langRow.style.flexWrap = 'wrap'; langRow.style.alignItems = 'center';
+        const pillText = isShowingTranslated
+          ? `Translated ${targetLang.toUpperCase()}`
+          : `Original ${detectedLang.toUpperCase()}`;
+        langRow.append(el('span', pillText, 'mem-lang-pill' + (isShowingTranslated ? ' translated' : '')));
+        if (isTransLoading) {
+          langRow.append(el('span', 'Translating locally…', 'mem-lang-note'));
+        } else if (!isTargetSameAsOriginal && !isShowingTranslated && isTransOffline) {
+          const reason = transMeta?.reason ? ` (${transMeta.reason})` : '';
+          langRow.append(el('span', `Local translator unavailable${reason} — showing original ${detectedLang.toUpperCase()}.`, 'mem-lang-note'));
+        } else if (isShowingTranslated && transMeta?.provider) {
+          langRow.append(el('span', transMeta.provider, 'mem-lang-note'));
+        }
+        parts.push(langRow);
 
         const statusRow = el('div'); statusRow.style.display = 'flex'; statusRow.style.gap = '6px'; statusRow.style.flexWrap = 'wrap'; statusRow.style.alignItems = 'center';
         statusRow.append(stInline(m.archived ? 'archived' : 'active'));
@@ -7617,7 +8404,11 @@ enum EmbeddedUIScript {
         right.append(graphBtn, lintBtn, cpBtn);
         head.append(left, right);
 
-        const parts = [head];
+        const wikiBanner = obsSubtitleBanner(
+          'Wiki:',
+          'Browse compiled Markdown pages, inspect frontmatter and backlinks, and jump straight to the Wiki Graph.'
+        );
+        const parts = [wikiBanner, head];
         const metaEntries = Object.entries(meta).filter(([k]) => k !== 'title');
         if (metaEntries.length) {
           const mCard = el('div', null, 'wiki-meta-card');
@@ -7704,6 +8495,11 @@ enum EmbeddedUIScript {
         const wiWrap = byId('mem-work-items-wrap');
         if (wiWrap) wiWrap.hidden = state.memView !== 'work-items';
         if (state.memView !== 'graph') stopMemSim();
+        // Right Inspector Hygiene: clear/rebind inspector on every subtab switch so stale content never lingers
+        if (sheetState?.kind === 'mem-reader') closeSheet(true);
+        if (!soft && ['telemetry', 'dreams', 'timeline', 'okf', 'work-items', 'wiki'].includes(state.memView)) {
+          bindMemInspectorEmpty(state.memView);
+        }
         syncObsSidebar();
         if (state.space === 'memory') syncHashRoute(true);
 
@@ -9201,6 +9997,128 @@ enum EmbeddedUIScript {
       const obStopDeliveryPoll = () => {
         if (state.obDeliveryPollId) { clearInterval(state.obDeliveryPollId); state.obDeliveryPollId = null; }
       };
+      const obStopPendingPoll = () => {
+        if (state.obPendingPollId) { clearTimeout(state.obPendingPollId); state.obPendingPollId = null; }
+      };
+      const setObThreadFullscreen = on => {
+        const next = Boolean(on);
+        state.obThreadFullscreen = next;
+        const overlay = byId('ob-fs-overlay');
+        if (!overlay) return;
+        if (!next) {
+          overlay.hidden = true;
+          overlay.replaceChildren();
+          document.body.style.overflow = '';
+        }
+        renderOpenBotReader();
+      };
+      const reconcileObMessages = (serverMsgs, threadId) => {
+        const srv = Array.isArray(serverMsgs) ? serverMsgs.slice() : [];
+        const srvClientIds = new Set(srv.map(m => String(m.clientMessageId || m.client_message_id || '')).filter(Boolean));
+        const srvTexts = srv.map(m => ({
+          author: String(m.author || '').toLowerCase(),
+          text: String(m.text || '').trim(),
+          ts: m.createdAt ? new Date(m.createdAt).getTime() : 0,
+        }));
+        const pendingOpts = (state.obOptimisticMsgs || []).filter(o => {
+          if (o.threadId !== threadId) return false;
+          if (o.clientMessageId && srvClientIds.has(o.clientMessageId)) return false;
+          // Also reconcile by identical user text arriving after optimistic creation
+          const matchedText = srvTexts.some(s => (s.author === 'user' || s.author === 'human') && s.text === String(o.text || '').trim() && s.ts >= (o.createdMs - 5000));
+          return !matchedText;
+        });
+        state.obOptimisticMsgs = [
+          ...(state.obOptimisticMsgs || []).filter(o => o.threadId !== threadId),
+          ...pendingOpts,
+        ];
+        const merged = [
+          ...srv,
+          ...pendingOpts.map(o => ({
+            author: o.author || 'user',
+            text: o.text,
+            status: o.status || 'queued',
+            clientMessageId: o.clientMessageId,
+            createdAt: o.createdAt,
+            _optimistic: true,
+          })),
+        ];
+        merged.sort((a, b) => {
+          const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+          const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+          if (ta && tb && ta !== tb) return ta - tb;
+          if (a._optimistic && !b._optimistic) return 1;
+          if (!a._optimistic && b._optimistic) return -1;
+          return 0;
+        });
+        return merged;
+      };
+      const obHasPendingItems = p => {
+        if (!p) return false;
+        return Boolean((p.prompts && p.prompts.length) || (p.approvals && p.approvals.length) || (p.browserTakeovers && p.browserTakeovers.length));
+      };
+      const obRefreshPendingAndThread = async (instId, agentId, threadId) => {
+        if (!instId || !agentId) return;
+        const expectedSel = `thread:${instId}:${threadId}`;
+        if (state.obSelectedId !== expectedSel) return;
+        try {
+          const [pRes, tRes] = await Promise.allSettled([
+            api(`connectors/${encodeURIComponent(instId)}/agents/${encodeURIComponent(agentId)}/pending`),
+            api(`connectors/${encodeURIComponent(instId)}/threads/${encodeURIComponent(threadId)}?limit=80`),
+          ]);
+          if (state.obSelectedId !== expectedSel) return;
+          let changed = false;
+          if (pRes.status === 'fulfilled' && pRes.value) {
+            const prevSig = JSON.stringify(state.obPendingData || {});
+            const nextSig = JSON.stringify(pRes.value);
+            state.obPendingData = pRes.value;
+            state.obPendingAgentKey = `${instId}:${agentId}`;
+            if (prevSig !== nextSig) changed = true;
+          }
+          if (tRes.status === 'fulfilled' && tRes.value) {
+            const prevMsgLen = (state.obSelectedThreadDetail?.messages || []).length;
+            const prevActLen = (state.obSelectedThreadDetail?.activities || []).length;
+            const nextMsgLen = (tRes.value.messages || []).length;
+            const nextActLen = (tRes.value.activities || []).length;
+            const prevLast = (state.obSelectedThreadDetail?.messages || []).slice(-1)[0]?.text || '';
+            const nextLast = (tRes.value.messages || []).slice(-1)[0]?.text || '';
+            const prevStatus = state.obSelectedThreadDetail?.thread?.status || '';
+            const nextStatus = tRes.value.thread?.status || '';
+            state.obSelectedThreadDetail = { ...tRes.value, _instanceId: instId };
+            if (prevMsgLen !== nextMsgLen || prevActLen !== nextActLen || prevLast !== nextLast || prevStatus !== nextStatus) changed = true;
+          }
+          if (changed) {
+            // Preserve composer draft when re-rendering
+            const activeTa = document.querySelector('#ob-fs-overlay .ob-composer-pinned textarea, #ob-reader .ob-composer-pinned textarea');
+            const draft = activeTa ? activeTa.value : '';
+            const wasFocused = activeTa && document.activeElement === activeTa;
+            renderOpenBotReader();
+            if (draft || wasFocused) {
+              const nextTa = document.querySelector('#ob-fs-overlay .ob-composer-pinned textarea, #ob-reader .ob-composer-pinned textarea');
+              if (nextTa) {
+                nextTa.value = draft;
+                if (wasFocused) nextTa.focus();
+              }
+            }
+          }
+        } catch (_) {}
+      };
+      const obStartPendingPoll = (instId, agentId, threadId) => {
+        obStopPendingPoll();
+        if (!instId || !agentId || !threadId) return;
+        const scheduleNext = async () => {
+          if (state.space !== 'plugin-openbot' && !state.obThreadFullscreen) return;
+          if (state.obSelectedId !== `thread:${instId}:${threadId}`) return;
+          await obRefreshPendingAndThread(instId, agentId, threadId);
+          if (state.obSelectedId !== `thread:${instId}:${threadId}`) return;
+          const isWaiting = obHasPendingItems(state.obPendingData);
+          const hasOpt = (state.obOptimisticMsgs || []).some(o => o.threadId === threadId);
+          const thStatus = String(state.obSelectedThreadDetail?.thread?.status || '').toLowerCase();
+          const isRunning = Boolean(state.obDeliveryPollId) || isWaiting || hasOpt || ['running', 'queued', 'pending', 'thinking', 'streaming'].includes(thStatus);
+          const delay = isRunning ? 1500 : 6000;
+          state.obPendingPollId = setTimeout(scheduleNext, delay);
+        };
+        state.obPendingPollId = setTimeout(scheduleNext, 600);
+      };
 
       function obGoToAgent(agentId, instId, backLabel) {
         if (!agentId) return;
@@ -9247,7 +10165,10 @@ enum EmbeddedUIScript {
           if (state.obSelectedId === `thread:${instId}:${threadId}`) {
             state.obSelectedThreadDetail = { ...detail, _instanceId: instId };
             state.obThreadLoading = false;
+            state.obPendingData = null;
             renderOpenBotReader();
+            const aid = detail?.thread?.agentID;
+            if (aid) obStartPendingPoll(instId, aid, threadId);
           }
         } catch (err) {
           if (state.obSelectedId === `thread:${instId}:${threadId}`) {
@@ -9739,41 +10660,78 @@ enum EmbeddedUIScript {
           renderSkeletonCards(host, 3);
           return;
         }
+        if (!(state.obSelectedId && String(state.obSelectedId).startsWith('thread:'))) {
+          obStopPendingPoll();
+          if (state.obThreadFullscreen) {
+            state.obThreadFullscreen = false;
+            const fsOv = byId('ob-fs-overlay');
+            if (fsOv) { fsOv.hidden = true; fsOv.replaceChildren(); }
+            document.body.style.overflow = '';
+          }
+        }
         if (state.obSelectedId && String(state.obSelectedId).startsWith('thread:') && state.obSelectedThreadDetail) {
           host.classList.add('ob-thread-mode');
           const td = state.obSelectedThreadDetail;
           const th = td.thread || {};
           const instId = td._instanceId;
           const inst = obGetInst(instId);
+          const threadId = th.threadID || th.id || '';
           const writable = obInstanceWritable(inst, th.agentID);
-          const shell = el('div', null, 'ob-thread-shell');
+          const agObj = state.obAgents.find(a => a._instanceId === instId && a.id === th.agentID);
+          const pending = (state.obPendingAgentKey === `${instId}:${th.agentID}` && state.obPendingData) ? state.obPendingData : null;
+          const pendingPrompts = Array.isArray(pending?.prompts) ? pending.prompts : [];
+          const pendingApprovals = Array.isArray(pending?.approvals) ? pending.approvals : [];
+          const isWaitingAnswer = pendingPrompts.length > 0 || pendingApprovals.length > 0;
+          const isFs = Boolean(state.obThreadFullscreen);
+          const shell = el('div', null, 'ob-thread-shell' + (isFs ? ' is-fullscreen' : ''));
 
           // Sticky Top Header
           const head = el('div', null, 'ob-thread-head');
           const topRow = el('div', null, 'ob-thread-head-row');
-          const leftGrp = el('div'); leftGrp.style.display = 'flex'; leftGrp.style.alignItems = 'center'; leftGrp.style.gap = '6px'; leftGrp.style.minWidth = '0';
+          const leftGrp = el('div'); leftGrp.style.display = 'flex'; leftGrp.style.alignItems = 'center'; leftGrp.style.gap = '8px'; leftGrp.style.minWidth = '0'; leftGrp.style.flexWrap = 'wrap';
           const bBtn = el('button', '←', 'btn ghost sm nav-back-btn'); bBtn.type = 'button';
           bBtn.setAttribute('aria-label', 'Back');
-          bBtn.addEventListener('click', popNav);
+          bBtn.addEventListener('click', () => {
+            if (state.obThreadFullscreen) setObThreadFullscreen(false);
+            else popNav();
+          });
           leftGrp.append(bBtn, el('h3', th.title || th.id || 'Thread', 'ob-thread-title'));
-          const rightGrp = el('div'); rightGrp.style.display = 'flex'; rightGrp.style.alignItems = 'center'; rightGrp.style.gap = '6px'; rightGrp.style.flexShrink = '0';
+          if (isWaitingAnswer) {
+            const wc = el('span', null, 'ob-waiting-chip');
+            wc.append(el('span', null, 'ob-waiting-dot'), el('span', 'Waiting for your answer'));
+            leftGrp.append(wc);
+          }
+          const rightGrp = el('div'); rightGrp.style.display = 'flex'; rightGrp.style.alignItems = 'center'; rightGrp.style.gap = '6px'; rightGrp.style.flexShrink = '0'; rightGrp.style.flexWrap = 'wrap';
           if (th.agentID) {
             const agLink = el('button', obAgentName(th.agentID, instId), 'btn capsule sm'); agLink.type = 'button';
-            agLink.addEventListener('click', () => obGoToAgent(th.agentID, instId, 'Thread'));
+            agLink.addEventListener('click', () => {
+              if (state.obThreadFullscreen) setObThreadFullscreen(false);
+              obGoToAgent(th.agentID, instId, 'Thread');
+            });
             rightGrp.append(agLink);
           }
+          const modelLabel = th.model || agObj?.model || agObj?.defaultModel || '';
+          if (modelLabel) rightGrp.append(el('span', String(modelLabel).split('/').pop(), 'ob-model-pill'));
           if (writable && th.agentID) {
             const newChatBtn = el('button', 'New Chat', 'btn capsule sm'); newChatBtn.type = 'button';
             newChatBtn.addEventListener('click', async () => {
               newChatBtn.disabled = true;
               await obMutate(instId, `agents/${encodeURIComponent(th.agentID)}/context/clear`, {}, 'Started new chat');
+              state.obOptimisticMsgs = (state.obOptimisticMsgs || []).filter(o => o.threadId !== threadId);
+              state.obPendingData = null;
               newChatBtn.disabled = false;
+              obRefreshPendingAndThread(instId, th.agentID, threadId);
             });
             rightGrp.append(newChatBtn);
           }
+          const fsBtn = el('button', isFs ? 'Exit Fullscreen' : 'Expand', 'btn capsule sm' + (isFs ? ' prominent' : ''));
+          fsBtn.type = 'button';
+          fsBtn.setAttribute('aria-pressed', String(isFs));
+          fsBtn.addEventListener('click', () => setObThreadFullscreen(!isFs));
+          rightGrp.append(fsBtn);
           topRow.append(leftGrp, rightGrp);
           head.append(topRow);
-          const subLine = [th.agentID ? obAgentName(th.agentID, instId) : null, th.threadID || th.id || ''].filter(Boolean).join(' · ');
+          const subLine = [th.agentID ? obAgentName(th.agentID, instId) : null, threadId || ''].filter(Boolean).join(' · ');
           if (subLine) head.append(el('div', subLine, 'ob-thread-sub'));
           const ctx = td.contextUsage || th.contextUsage;
           if (ctx && ctx.windowTokens > 0) {
@@ -9790,21 +10748,23 @@ enum EmbeddedUIScript {
             const errScroll = el('div', null, 'ob-chat-scroll');
             errScroll.append(el('div', td._error, 'ob-run-err'));
             shell.append(errScroll);
-            host.replaceChildren(shell);
+            const fsOv = byId('ob-fs-overlay');
+            if (isFs && fsOv) { fsOv.hidden = false; fsOv.replaceChildren(shell); host.replaceChildren(); }
+            else { host.replaceChildren(shell); }
             return;
           }
 
-          // Scrollable Messages Stream (auto-scrolled to newest at bottom)
+          // Scrollable Messages Stream (reconciled by clientMessageId, auto-scrolled to newest at bottom)
           const scroll = el('div', null, 'ob-chat-scroll');
-          const msgs = Array.isArray(td.messages) ? td.messages : [];
+          const msgs = reconcileObMessages(td.messages, threadId);
           const acts = Array.isArray(td.activities) ? td.activities : [];
 
           if (acts.length) {
             const actBar = el('div'); actBar.style.display = 'flex'; actBar.style.justifyContent = 'space-between'; actBar.style.alignItems = 'center';
-            const actTog = el('button', `${state.obThreadShowActs ? 'Hide' : 'Show'} Activities (${acts.length})`, 'btn ghost sm');
+            const actTog = el('button', `${state.obThreadShowActs ? 'Hide' : 'Show'} Tool Activities (${acts.length})`, 'btn ghost sm');
             actTog.type = 'button';
             actTog.addEventListener('click', () => { state.obThreadShowActs = !state.obThreadShowActs; renderOpenBotReader(); });
-            actBar.append(actTog, el('span', 'Newest first', 'dim mono'));
+            actBar.append(actTog, el('span', 'Chronological', 'dim mono'));
             scroll.append(actBar);
             if (state.obThreadShowActs) {
               const actCard = el('div', null, 'ob-activity');
@@ -9815,13 +10775,16 @@ enum EmbeddedUIScript {
             }
           }
 
-          if (!msgs.length) scroll.append(el('div', 'No messages recorded in this thread yet.', 'dim'));
+          if (!msgs.length && !pendingPrompts.length && !pendingApprovals.length) {
+            scroll.append(el('div', 'No messages recorded in this thread yet.', 'dim'));
+          }
           msgs.forEach(m => {
             const role = String(m.author || 'assistant').toLowerCase();
             const isUser = role === 'user' || role === 'human';
             const card = el('div', null, 'ob-msg ' + (isUser ? 'user' : 'assistant'));
             const meta = el('div', null, 'ob-msg-meta');
-            meta.append(el('span', m.author || role, 'ob-msg-author'), el('span', [m.deliveryStatus || m.status, m.createdAt ? relTime(m.createdAt) : ''].filter(Boolean).join(' · ')));
+            const stText = [m.deliveryStatus || m.status, m.createdAt ? relTime(m.createdAt) : ''].filter(Boolean).join(' · ');
+            meta.append(el('span', m.author || role, 'ob-msg-author'), el('span', stText));
             card.append(meta, renderMarkdownSafe(m.text || ''));
             const turnActs = m.turnID ? acts.filter(a => a.turnID === m.turnID).slice().reverse() : [];
             if (turnActs.length) {
@@ -9830,6 +10793,135 @@ enum EmbeddedUIScript {
               turnActs.forEach(a => det.append(el('div', `${a.activityType || 'activity'}: ${a.summary || ''}`, 'muted mono')));
               card.append(det);
             }
+            scroll.append(card);
+          });
+
+          // Focus helper for "Reply in chat"
+          let composerInputRef = null;
+
+          // Native Orca-style Approval Cards (Allow / Deny)
+          pendingApprovals.forEach(ap => {
+            const rid = ap.id || ap.requestId || ap.request_id || '';
+            const card = el('div', null, 'ob-approval-card');
+            const eyebrow = el('div', null, 'ob-card-eyebrow');
+            eyebrow.append(el('span', ap.title || 'Approval required'), el('span', ap.tool || ap.kind || 'action', 'mono'));
+            card.append(eyebrow);
+            if (ap.description || ap.command || ap.summary) {
+              card.append(el('div', String(ap.description || ap.command || ap.summary), 'ob-prompt-q-text'));
+            }
+            if (ap.command || ap.input) {
+              const pre = el('pre', typeof ap.input === 'string' ? ap.input : (ap.command || JSON.stringify(ap.input, null, 2)), 'sql-preview');
+              pre.style.maxHeight = '140px';
+              pre.style.overflowY = 'auto';
+              card.append(pre);
+            }
+            const actRow = el('div', null, 'ob-card-actions');
+            const denyBtn = el('button', 'Deny', 'btn danger sm'); denyBtn.type = 'button';
+            const allowBtn = el('button', 'Allow', 'btn prominent sm'); allowBtn.type = 'button';
+            const sendDecision = async (decision, btn) => {
+              allowBtn.disabled = true; denyBtn.disabled = true;
+              const ok = await obMutate(instId, `agents/${encodeURIComponent(th.agentID)}/approvals/${encodeURIComponent(rid)}`, { decision }, decision === 'allow' ? 'Approved' : 'Denied');
+              if (ok !== null) {
+                state.obPendingData = {
+                  ...(state.obPendingData || {}),
+                  approvals: pendingApprovals.filter(x => (x.id || x.requestId || x.request_id) !== rid),
+                };
+                renderOpenBotReader();
+                obRefreshPendingAndThread(instId, th.agentID, threadId);
+              } else {
+                allowBtn.disabled = false; denyBtn.disabled = false;
+              }
+            };
+            denyBtn.addEventListener('click', () => sendDecision('deny', denyBtn));
+            allowBtn.addEventListener('click', () => sendDecision('allow', allowBtn));
+            actRow.append(denyBtn, allowBtn);
+            card.append(actRow);
+            scroll.append(card);
+          });
+
+          // Native Orca-style Interactive Question / Prompt Cards
+          pendingPrompts.forEach(pr => {
+            const rid = pr.id || pr.requestId || pr.request_id || '';
+            const qsList = Array.isArray(pr.questions) && pr.questions.length
+              ? pr.questions
+              : [{ id: pr.questionId || pr.id || 'q0', header: pr.header, question: pr.question || pr.prompt || pr.body || pr.title || '', options: pr.options || [], multiSelect: Boolean(pr.multiSelect || pr.multiple) }];
+            const card = el('div', null, 'ob-prompt-card');
+            const firstHeader = qsList[0]?.header || pr.header || 'The agent needs more information';
+            const eyebrow = el('div', null, 'ob-card-eyebrow');
+            eyebrow.append(el('span', firstHeader));
+            card.append(eyebrow);
+
+            qsList.forEach((q, qi) => {
+              const qid = q.id || q.questionId || q.key || `q${qi}`;
+              const selKey = `${rid}:${qid}`;
+              if (!state.obPromptSelections.has(selKey)) state.obPromptSelections.set(selKey, new Set());
+              const selSet = state.obPromptSelections.get(selKey);
+              const isMulti = Boolean(q.multiSelect || q.multiple);
+              const qBlock = el('div', null, 'ob-prompt-q-block');
+              if (qi > 0 && q.header) qBlock.append(el('div', q.header, 'kv-k'));
+              const qBody = q.question || q.prompt || q.body || q.text || '';
+              if (qBody) qBlock.append(el('div', qBody, 'ob-prompt-q-text'));
+              const opts = Array.isArray(q.options) ? q.options : [];
+              if (opts.length) {
+                const optRow = el('div', null, 'ob-prompt-options');
+                opts.forEach(o => {
+                  const val = typeof o === 'string' ? o : (o.value ?? o.label ?? o.id ?? '');
+                  const label = typeof o === 'string' ? o : (o.label ?? o.value ?? '');
+                  const desc = typeof o === 'object' && o ? (o.description || '') : '';
+                  const pill = el('button', null, 'ob-opt-pill' + (selSet.has(val) ? ' sel' : ''));
+                  pill.type = 'button';
+                  pill.setAttribute('aria-pressed', String(selSet.has(val)));
+                  pill.append(el('span', label));
+                  if (desc) pill.append(el('span', desc, 'ob-opt-desc'));
+                  pill.addEventListener('click', () => {
+                    if (isMulti) {
+                      if (selSet.has(val)) selSet.delete(val);
+                      else selSet.add(val);
+                    } else {
+                      selSet.clear();
+                      selSet.add(val);
+                    }
+                    renderOpenBotReader();
+                  });
+                  optRow.append(pill);
+                });
+                qBlock.append(optRow);
+              }
+              card.append(qBlock);
+            });
+
+            const actRow = el('div', null, 'ob-card-actions');
+            const replyBtn = el('button', 'Reply in chat', 'btn ghost sm ob-act-spacer'); replyBtn.type = 'button';
+            replyBtn.addEventListener('click', () => { if (composerInputRef) composerInputRef.focus(); });
+            const skipBtn = el('button', 'Skip', 'btn capsule sm'); skipBtn.type = 'button';
+            const doneBtn = el('button', 'Done', 'btn prominent sm'); doneBtn.type = 'button';
+            const submitPrompt = async (payload, okMsg) => {
+              skipBtn.disabled = true; doneBtn.disabled = true;
+              const ok = await obMutate(instId, `agents/${encodeURIComponent(th.agentID)}/prompts/${encodeURIComponent(rid)}`, payload, okMsg);
+              if (ok !== null) {
+                qsList.forEach((q, qi) => state.obPromptSelections.delete(`${rid}:${q.id || q.questionId || q.key || `q${qi}`}`));
+                state.obPendingData = {
+                  ...(state.obPendingData || {}),
+                  prompts: pendingPrompts.filter(x => (x.id || x.requestId || x.request_id) !== rid),
+                };
+                renderOpenBotReader();
+                obRefreshPendingAndThread(instId, th.agentID, threadId);
+              } else {
+                skipBtn.disabled = false; doneBtn.disabled = false;
+              }
+            };
+            skipBtn.addEventListener('click', () => submitPrompt({ answers: {}, skipped: true }, 'Prompt skipped'));
+            doneBtn.addEventListener('click', () => {
+              const answers = {};
+              qsList.forEach((q, qi) => {
+                const qid = q.id || q.questionId || q.key || `q${qi}`;
+                const sel = Array.from(state.obPromptSelections.get(`${rid}:${qid}`) || []);
+                answers[qid] = sel;
+              });
+              submitPrompt({ answers }, 'Answer submitted');
+            });
+            actRow.append(replyBtn, skipBtn, doneBtn);
+            card.append(actRow);
             scroll.append(card);
           });
 
@@ -9855,65 +10947,93 @@ enum EmbeddedUIScript {
           }, { passive: true });
           shell.append(scroll, jumpBtn);
 
-          // Bottom-Pinned Reply Composer
+          // Bottom-Pinned Reply Composer + Queued Follow-Up Banner
           if (writable && th.agentID) {
             const comp = el('div', null, 'ob-composer-pinned');
+            const queuedOpts = (state.obOptimisticMsgs || []).filter(o => o.threadId === threadId && o.status === 'queued');
+            if (queuedOpts.length) {
+              const qLast = queuedOpts[queuedOpts.length - 1];
+              const qBanner = el('div', null, 'ob-queued-banner');
+              const preview = String(qLast.text || '').replace(/\s+/g, ' ').slice(0, 80);
+              qBanner.append(el('span', '⏱', 'ob-qb-tag'), el('span', preview, 'ob-qb-text'), el('span', queuedOpts.length > 1 ? `Queued (${queuedOpts.length})` : 'Queued', 'ob-qb-tag'));
+              comp.append(qBanner);
+            }
             const delivEl = el('div');
             const row = el('div', null, 'ob-composer-row');
             const ta = el('textarea', null, 'input');
             ta.rows = 1;
-            ta.placeholder = `Reply to ${obAgentName(th.agentID, instId)}…`;
+            ta.placeholder = `Reply to ${obAgentName(th.agentID, instId)}… (Enter to send, Shift+Enter newline)`;
+            composerInputRef = ta;
             const sendBtn = el('button', 'Send', 'btn capsule prominent sm'); sendBtn.type = 'button';
             const doSend = async () => {
               const text = ta.value.trim(); if (!text) return;
-              sendBtn.disabled = true;
-              const res = await obMutate(instId, `agents/${encodeURIComponent(th.agentID)}/messages`, { text, threadId: th.threadID || th.id }, 'Message queued');
-              sendBtn.disabled = false;
-              const did = res?.deliveryId || res?.deliveries?.[0]?.id;
-              if (!did) return;
+              const clientMessageId = `cli-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
               ta.value = '';
-              msgs.push({ author: 'user', text, status: res.status || 'queued', createdAt: new Date().toISOString() });
-              const uCard = el('div', null, 'ob-msg user');
-              uCard.append(el('div', 'user · just now', 'ob-msg-meta'), renderMarkdownSafe(text));
-              scroll.append(uCard);
-              scroll.scrollTop = scroll.scrollHeight;
-              obStopDeliveryPoll();
-              const dCard = el('div', null, 'ob-delivery-inline');
-              const drawD = d => {
-                dCard.classList.toggle('err', Boolean(d.error));
-                dCard.textContent = d.error ? `Error: ${d.error}` : (d.answer || d.replyText || `Delivery ${d.status || 'queued'}…`);
+              sendBtn.disabled = true;
+              const optEntry = {
+                clientMessageId,
+                threadId,
+                author: 'user',
+                text,
+                status: 'queued',
+                createdAt: new Date().toISOString(),
+                createdMs: Date.now(),
               };
-              drawD({ status: res.status || 'queued' });
-              delivEl.replaceChildren(dCard);
-              state.obDeliveryPollId = setInterval(async () => {
-                try {
-                  const d = await api(`connectors/${encodeURIComponent(instId)}/agents/${encodeURIComponent(th.agentID)}/deliveries/${encodeURIComponent(did)}`);
-                  drawD(d);
-                  const st = String(d.status || '').toLowerCase();
-                  if (['completed', 'succeeded', 'delivered', 'failed', 'error', 'cancelled'].includes(st)) {
-                    obStopDeliveryPoll();
-                    const reply = d.answer || d.replyText;
-                    if (reply) {
-                      const aCard = el('div', null, 'ob-msg assistant');
-                      aCard.append(el('div', `${obAgentName(th.agentID, instId)} · ${st}`, 'ob-msg-meta'), renderMarkdownSafe(reply));
-                      scroll.append(aCard);
-                      scroll.scrollTop = scroll.scrollHeight;
-                      delivEl.replaceChildren();
+              state.obOptimisticMsgs = [...(state.obOptimisticMsgs || []), optEntry];
+              renderOpenBotReader();
+              const res = await obMutate(instId, `agents/${encodeURIComponent(th.agentID)}/messages`, { text, threadId, clientMessageId }, 'Message sent');
+              sendBtn.disabled = false;
+              if (!res) {
+                state.obOptimisticMsgs = (state.obOptimisticMsgs || []).filter(o => o.clientMessageId !== clientMessageId);
+                renderOpenBotReader();
+                return;
+              }
+              const did = res?.deliveryId || res?.deliveries?.[0]?.id;
+              if (res.status) optEntry.status = String(res.status).toLowerCase();
+              if (did) optEntry.deliveryId = did;
+              renderOpenBotReader();
+              obStartPendingPoll(instId, th.agentID, threadId);
+              if (did) {
+                obStopDeliveryPoll();
+                const dCard = el('div', null, 'ob-delivery-inline');
+                const drawD = d => {
+                  dCard.classList.toggle('err', Boolean(d.error));
+                  dCard.textContent = d.error ? `Error: ${d.error}` : (d.answer || d.replyText || `Delivery ${d.status || 'queued'}…`);
+                };
+                drawD({ status: res.status || 'queued' });
+                delivEl.replaceChildren(dCard);
+                state.obDeliveryPollId = setInterval(async () => {
+                  try {
+                    const d = await api(`connectors/${encodeURIComponent(instId)}/agents/${encodeURIComponent(th.agentID)}/deliveries/${encodeURIComponent(did)}`);
+                    drawD(d);
+                    const st = String(d.status || '').toLowerCase();
+                    if (['completed', 'succeeded', 'delivered', 'failed', 'error', 'cancelled'].includes(st)) {
+                      obStopDeliveryPoll();
+                      await obRefreshPendingAndThread(instId, th.agentID, threadId);
                     }
-                  }
-                } catch (_) { obStopDeliveryPoll(); }
-              }, 1200);
+                  } catch (_) { obStopDeliveryPoll(); }
+                }, 1200);
+              }
             };
             sendBtn.addEventListener('click', doSend);
             ta.addEventListener('keydown', e => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); doSend(); }
+              if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); doSend(); }
             });
             row.append(ta, sendBtn);
             comp.append(delivEl, row);
             shell.append(comp);
           }
 
-          host.replaceChildren(shell);
+          const fsOv = byId('ob-fs-overlay');
+          if (isFs && fsOv) {
+            fsOv.hidden = false;
+            document.body.style.overflow = 'hidden';
+            fsOv.replaceChildren(shell);
+            host.replaceChildren();
+          } else {
+            if (fsOv && !fsOv.hidden) { fsOv.hidden = true; fsOv.replaceChildren(); document.body.style.overflow = ''; }
+            host.replaceChildren(shell);
+          }
           requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
           return;
         }
@@ -10988,6 +12108,7 @@ enum EmbeddedUIScript {
       window.addEventListener('keydown', e => {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); byId('cmd-bg').hidden ? openCmd() : (byId('cmd-bg').hidden = true); return; }
         if (e.key === 'Escape') {
+          if (state.obThreadFullscreen) { setObThreadFullscreen(false); return; }
           if (state.lvOpen) { closeRunLogViewer(); return; }
           if (!byId('cmd-bg').hidden) { byId('cmd-bg').hidden = true; return; }
           if (!byId('drawer-bg').hidden) { closeDrawer(); return; }

@@ -291,14 +291,21 @@ struct ArisooMCPTests {
     let wikiRead = [
       "arisoo_wiki_search", "arisoo_wiki_read", "arisoo_wiki_lint", "arisoo_graphify_context",
     ]
+    let openbotRead = [
+      "arisoo_plugins_list", "arisoo_openbot_overview", "arisoo_openbot_agents",
+      "arisoo_openbot_routines", "arisoo_openbot_runs", "arisoo_openbot_threads",
+      "arisoo_openbot_pending", "arisoo_openbot_mcp_list", "arisoo_openbot_catalog",
+    ]
     let ingestAuthor = ["arisoo_ingest_document", "arisoo_ingest_event"]
     #expect(names == (mode == .readOnly
-      ? discovery + semantic + wikiRead
-      : discovery + semantic + author + ["arisoo_ingest_upsert"] + ingestAuthor + wikiRead))
+      ? discovery + semantic + wikiRead + openbotRead
+      : discovery + semantic + author + ["arisoo_ingest_upsert"] + ingestAuthor + wikiRead + openbotRead))
     #expect(!names.contains("arisoo_connector_list"))
     #expect(!names.contains("arisoo_connector_inspect"))
     #expect(!names.contains("arisoo_connector_routine_update"))
     #expect(!names.contains("arisoo_ingest_approve"))
+    #expect(!names.contains("arisoo_openbot_send_message"))
+    #expect(!names.contains("arisoo_plugin_pin"))
     let query = try #require(tools.first { $0.objectValue?["name"] == .string("arisoo_query") })
     let properties = query.objectValue?["inputSchema"]?.objectValue?["properties"]?.objectValue
     #expect(properties?["max_rows"]?.objectValue?["default"] == .integer(50))

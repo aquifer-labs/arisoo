@@ -269,7 +269,7 @@ struct ArisooWebTests {
     #expect(swReply.headers["x-content-type-options"] == "nosniff")
     let sw = String(decoding: swReply.body, as: UTF8.self)
     for required in [
-      "arisoo-shell-v10", "arisoo-api-v2", "SKIP_WAITING", "PURGE_RUNTIME",
+      "arisoo-shell-v11", "arisoo-api-v2", "SKIP_WAITING", "PURGE_RUNTIME",
       "req.method !== 'GET'", "url.origin !== self.location.origin",
       "NEVER_CACHE_PREFIXES", "READ_API_ALLOWLIST",
       "/api/memory", "/api/wiki", "/api/connectors", "/api/docs", "/api/semantic", "/api/catalog",

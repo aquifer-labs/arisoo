@@ -589,6 +589,7 @@ private struct HTTPRequest {
         let namespace = queryItems.first { $0.name == "namespace" }?.value
         let tag = queryItems.first { $0.name == "tag" }?.value
         let recordKind = queryItems.first { $0.name == "record_kind" }?.value
+        let tier = queryItems.first { $0.name == "tier" || $0.name == "okf_tier" }?.value
         let query = queryItems.first { $0.name == "q" }?.value ?? ""
         let archivedFlag = queryItems.first { $0.name == "archived" }?.value
         let state = queryItems.first { $0.name == "state" }?.value
@@ -605,7 +606,7 @@ private struct HTTPRequest {
         if let legacy = queryItems.first(where: { $0.name == "legacy" })?.value, legacy == "1" {
           let page = try await memory.query(MemoryQuery(
             collections: scopedCols, namespace: namespace, tag: tag, recordKind: recordKind,
-            state: state, query: query, sort: sort, limit: max(1, min(limit, 250)), offset: offset
+            tier: tier, state: state, query: query, sort: sort, limit: max(1, min(limit, 250)), offset: offset
           ))
           return try .json(page.items)
         }
@@ -614,7 +615,7 @@ private struct HTTPRequest {
         }
         let page = try await memory.query(MemoryQuery(
           collections: scopedCols, namespace: namespace, tag: tag, recordKind: recordKind,
-          state: state, query: query, sort: sort, limit: max(1, min(limit, 250)), offset: offset
+          tier: tier, state: state, query: query, sort: sort, limit: max(1, min(limit, 250)), offset: offset
         ))
         return try .json(MemoryPageEnvelope(
           items: page.items,
@@ -624,6 +625,92 @@ private struct HTTPRequest {
           unlocked: access.unlocked,
           lockedCollections: access.locked
         ))
+      case "/api/memory/nodes":
+        try require("GET")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        let access = await memoryAccess(using: backend, store: memory)
+        let requestedCols = queryItems.first { $0.name == "collection" }?.value
+          .flatMap { $0.isEmpty ? nil : [$0] }
+        if let requestedCols, requestedCols.contains(where: access.locked.contains) {
+          throw HTTPFailure(403, "Private memory collection is locked. Unlock to view.")
+        }
+        let scopedCols = access.intersect(requestedCols)
+        let namespace = queryItems.first { $0.name == "namespace" }?.value
+        let tier = queryItems.first { $0.name == "tier" || $0.name == "okf_tier" }?.value
+        let q = queryItems.first { $0.name == "q" }?.value ?? ""
+        let state = queryItems.first { $0.name == "state" }?.value ?? "all"
+        let limit = max(1, min(queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 50, 250))
+        let page = try await memory.query(MemoryQuery(
+          collections: scopedCols, namespace: namespace, tier: tier, state: state,
+          query: q, sort: "recent", limit: limit, offset: 0
+        ))
+        return try .json(MemoryPageEnvelope(
+          items: page.items,
+          total: page.total,
+          hasMore: page.hasMore,
+          collections: access.allowed ?? page.collections,
+          unlocked: access.unlocked,
+          lockedCollections: access.locked
+        ))
+      case "/api/memory/timeline", "/api/memory/lifecycle":
+        try require("GET")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        let access = await memoryAccess(using: backend, store: memory)
+        let limit = max(1, min(queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 50, 100))
+        let telemetryDir = backend.artesianTelemetryDirectory
+        let lifecycle = ArtesianTelemetryReader.readLifecycleEvents(
+          in: telemetryDir,
+          redactPrivateDetails: !access.unlocked,
+          recentLimit: limit
+        )
+        let events: [JSONValue] = lifecycle.recent.map { ev in
+          let ts = ev.timestamp ?? ev.ts ?? ""
+          return .object([
+            "node_id": ev.nodeID.map(JSONValue.string) ?? .null,
+            "record_id": ev.recordID.map(JSONValue.string) ?? .null,
+            "collection": ev.collection.map(JSONValue.string) ?? .null,
+            "project": ev.project.map(JSONValue.string) ?? .null,
+            "title": ev.title.map(JSONValue.string) ?? .string(ev.reason),
+            "reason": .string(ev.reason),
+            "timestamp": .string(ts),
+            "ts": .string(ts),
+            "action": .string(ev.action),
+            "redacted": .bool(ev.redacted),
+          ])
+        }
+        return try .json(JSONValue.object([
+          "available": .bool(lifecycle.available),
+          "total": .integer(Int64(lifecycle.total)),
+          "redacted": .bool(lifecycle.redacted),
+          "by_action": try JSONValue.from(lifecycle.byAction),
+          "by_reason": try JSONValue.from(lifecycle.byReason),
+          "events": .array(events),
+          "recent": .array(events),
+        ]))
+      case "/api/memory/upkeep":
+        try require("POST")
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to run upkeep.")
+        }
+        let req = body.isEmpty ? nil : try? JSONDecoder().decode(DryRunRequest.self, from: body)
+        let dryRun = req?.dryRun ?? true
+        let res = try await backend.runMemoryUpkeep(dryRun: dryRun)
+        await backend.memoryStore?.invalidateCaches()
+        return try .json(res)
+      case "/api/memory/dream":
+        try require("POST")
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to run dream consolidation.")
+        }
+        let req = body.isEmpty ? nil : try? JSONDecoder().decode(DryRunRequest.self, from: body)
+        let dryRun = req?.dryRun ?? true
+        let res = try await backend.runMemoryDream(dryRun: dryRun)
+        await backend.memoryStore?.invalidateCaches()
+        return try .json(res)
       case "/api/memory/facets":
         try require("GET")
         guard let memory = backend.memoryStore else {
@@ -718,20 +805,85 @@ private struct HTTPRequest {
           throw HTTPFailure(403, "Private memory collection is locked.")
         }
         let project = queryItems.first { $0.name == "project" }?.value.flatMap { $0.isEmpty ? nil : $0 }
-        let provider = queryItems.first { $0.name == "provider" }?.value
-        let status = queryItems.first { $0.name == "status" }?.value
+        let namespace = queryItems.first { $0.name == "namespace" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        let owner = queryItems.first { $0.name == "owner" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        let provider = queryItems.first { $0.name == "provider" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        let stateParam = queryItems.first { $0.name == "state" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        let statusParam = queryItems.first { $0.name == "status" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        let includeSessionsRaw = queryItems.first { $0.name == "include_sessions" }?.value?.lowercased()
+        let includeSessions = includeSessionsRaw == "1" || includeSessionsRaw == "true"
         let q = queryItems.first { $0.name == "q" }?.value ?? ""
         let limit = queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 100
         let cursor = queryItems.first { $0.name == "cursor" }?.value
-        return try await .json(memory.workItems(WorkItemQuery(
+        var resp = try await memory.workItems(WorkItemQuery(
           collections: scopedCols,
           project: project,
+          namespace: namespace,
+          owner: owner,
           provider: provider,
-          status: status,
+          state: stateParam,
+          status: nil,
+          includeSessions: includeSessions,
           query: q,
           limit: max(1, min(limit, 500)),
           cursor: cursor
-        )))
+        ))
+        let overrides = await backend.workItemOverrides()
+        if !overrides.isEmpty {
+          resp.items = resp.items.map { item in
+            var copy = item
+            if let ov = overrides[item.key.canonicalTaskRef] ?? overrides[item.key.compositeID] {
+              copy.status = ov
+            }
+            return copy
+          }
+          resp.legacyItems = resp.legacyItems.map { item in
+            var copy = item
+            if let ov = overrides[item.key.canonicalTaskRef] ?? overrides[item.key.compositeID] {
+              copy.status = ov
+            }
+            return copy
+          }
+        }
+        if let wantStatus = statusParam?.lowercased(), !wantStatus.isEmpty, wantStatus != "all" {
+          resp.items = resp.items.filter { $0.status.lowercased() == wantStatus }
+          resp.legacyItems = resp.legacyItems.filter { $0.status.lowercased() == wantStatus }
+        }
+        return try .json(resp)
+      case "/api/memory/work-items/export":
+        try require("POST")
+        guard let memory = backend.memoryStore else {
+          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+        }
+        let access = await memoryAccess(using: backend, store: memory)
+        let req = body.isEmpty ? nil : try? JSONDecoder().decode(WorkItemExportRequest.self, from: body)
+        let requestedCols = req?.collection.flatMap { $0.isEmpty ? nil : [$0] }
+        let scopedCols = access.intersect(requestedCols)
+        var resp = try await memory.workItems(WorkItemQuery(
+          collections: scopedCols,
+          project: req?.project,
+          namespace: req?.namespace,
+          provider: req?.provider,
+          state: req?.state ?? "active",
+          includeSessions: req?.includeSessions ?? false,
+          limit: 500
+        ))
+        let overrides = await backend.workItemOverrides()
+        if !overrides.isEmpty {
+          resp.items = resp.items.map { item in
+            var copy = item
+            if let ov = overrides[item.key.canonicalTaskRef] ?? overrides[item.key.compositeID] {
+              copy.status = ov
+            }
+            return copy
+          }
+        }
+        let exported = try await backend.exportWorkItems(
+          items: resp.items,
+          title: req?.title ?? "Arisoo Work Items",
+          writeToDisk: req?.writeToDisk ?? false
+        )
+        return try .json(exported)
       case "/api/memory/work-items/detail":
         try require("GET")
         guard let memory = backend.memoryStore else {
@@ -1183,7 +1335,8 @@ private struct HTTPRequest {
         return try await .json(backend.recentRuns(jobID: jobID, status: status, limit: limit))
       case "/api/models":
         try require("GET")
-        return try await .json(backend.listModels())
+        let unlocked = await hasPrivateAccess(using: backend)
+        return try await .json(backend.listModelsWithCatalog(allowTenantCatalogs: unlocked))
       case "/api/models/plan":
         try require("POST")
         let lines = try await backend.planModels()
@@ -1409,6 +1562,48 @@ private struct HTTPRequest {
         return try .json(JSONValue.object(["ok": .bool(true)]))
       default:
         let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+        if segments.count == 5, segments[1] == "api", segments[2] == "memory", segments[3] == "work-items" {
+          let rawKey = String(segments[4])
+          guard let decodedKey = rawKey.removingPercentEncoding, !decodedKey.isEmpty,
+            !decodedKey.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+          else {
+            throw HTTPFailure.badRequest("Invalid work item key.")
+          }
+          if method == "PATCH" {
+            guard await hasPrivateAccess(using: backend) else {
+              throw HTTPFailure(403, "Private session is locked. Unlock to update work item status.")
+            }
+            guard let req = try? JSONDecoder().decode(WorkItemStatusPatchRequest.self, from: body),
+              !req.status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+              throw HTTPFailure.badRequest("Expected {\"status\": \"todo|doing|blocked|done\"}.")
+            }
+            return try await .json(backend.setWorkItemStatus(taskKey: decodedKey, status: req.status))
+          }
+          try require("GET")
+          guard let memory = backend.memoryStore else {
+            throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+          }
+          let access = await memoryAccess(using: backend, store: memory)
+          let col = queryItems.first { $0.name == "collection" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+          if let col, access.locked.contains(col) {
+            throw HTTPFailure(403, "Private memory collection is locked.")
+          }
+          let project = queryItems.first { $0.name == "project" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+          var detail = try await memory.workItemDetail(
+            taskRef: decodedKey,
+            collection: col,
+            project: project,
+            allowedCollections: access.allowed,
+            includeLegacy: true,
+            cursor: nil
+          )
+          let overrides = await backend.workItemOverrides()
+          if let ov = overrides[detail.key.canonicalTaskRef] ?? overrides[detail.key.compositeID] {
+            detail.status = ov
+          }
+          return try .json(detail)
+        }
         if segments.count >= 5, segments[1] == "api", segments[2] == "connectors" {
           return try await handleConnectorRoute(segments: segments, queryItems: queryItems, using: backend)
         }
@@ -1655,6 +1850,37 @@ private struct HTTPRequest {
           try require("GET")
           let did = try Self.safeConnectorSegment(segments[7])
           return try await .json(backend.connectorGetDelivery(id: connectorID, agentID: aid, deliveryID: did))
+        }
+        if action == "prompts" {
+          try require("POST")
+          let rid = try Self.safeConnectorSegment(segments[7])
+          let json = try parseJSONBody()
+          var answers: [String: [String]] = [:]
+          if let rawAnswers = json.objectValue?["answers"]?.objectValue {
+            for (k, v) in rawAnswers {
+              if let arr = v.arrayValue {
+                answers[k] = arr.compactMap(\.stringValue)
+              } else if let s = v.stringValue {
+                answers[k] = [s]
+              }
+            }
+          }
+          return try await .json(backend.connectorAnswerPrompt(
+            id: connectorID, agentID: aid, requestID: rid, answers: answers
+          ))
+        }
+        if action == "approvals" {
+          try require("POST")
+          let rid = try Self.safeConnectorSegment(segments[7])
+          let json = try parseJSONBody()
+          guard let decision = json.objectValue?["decision"]?.stringValue,
+            !decision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          else {
+            throw HTTPFailure.badRequest("Expected 'decision' in request body.")
+          }
+          return try await .json(backend.connectorAnswerApproval(
+            id: connectorID, agentID: aid, requestID: rid, decision: decision
+          ))
         }
         if action == "context", segments[7] == "clear" {
           try require("POST")
@@ -1954,6 +2180,25 @@ private struct MemoryTranslateRequest: Decodable {
   let lang: String?
   let title: String?
   let content: String?
+}
+
+private struct DryRunRequest: Decodable {
+  let dryRun: Bool?
+}
+
+private struct WorkItemStatusPatchRequest: Decodable {
+  let status: String
+}
+
+private struct WorkItemExportRequest: Decodable {
+  let collection: String?
+  let project: String?
+  let namespace: String?
+  let provider: String?
+  let state: String?
+  let title: String?
+  let writeToDisk: Bool?
+  let includeSessions: Bool?
 }
 
 private struct MemoryUnlockRequest: Decodable {

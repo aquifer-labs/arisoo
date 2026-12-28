@@ -306,6 +306,7 @@ public struct MemoryQuery: Sendable, Codable {
   public var namespace: String?
   public var tag: String?
   public var recordKind: String?
+  public var tier: String?
   public var state: String
   public var query: String
   public var sort: String
@@ -317,6 +318,7 @@ public struct MemoryQuery: Sendable, Codable {
     namespace: String? = nil,
     tag: String? = nil,
     recordKind: String? = nil,
+    tier: String? = nil,
     state: String = "active",
     query: String = "",
     sort: String = "recent",
@@ -327,6 +329,7 @@ public struct MemoryQuery: Sendable, Codable {
     self.namespace = namespace
     self.tag = tag
     self.recordKind = recordKind
+    self.tier = tier
     self.state = state
     self.query = query
     self.sort = sort
@@ -1399,6 +1402,35 @@ public actor FileMemoryStore: MemoryStoreProvider {
     return page.items
   }
 
+  public static func matchesTier(_ requested: String?, tier: String?, trustTier: String?, isDream: Bool = false) -> Bool {
+    guard let raw = requested?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return true
+    }
+    let want = raw.lowercased()
+    let t = (tier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let tt = (trustTier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if t == want || tt == want { return true }
+    switch want {
+    case "t0", "l0":
+      return tt.hasPrefix("t0") || t.hasPrefix("t0") || t.hasPrefix("l0")
+        || t == "raw" || t == "ephemeral" || t == "scratch"
+    case "t1", "l1":
+      return tt.hasPrefix("t1") || t.hasPrefix("t1") || t.hasPrefix("l1")
+        || t == "working" || t == "short_term" || t == "session"
+    case "t2", "l2":
+      return tt.hasPrefix("t2") || t.hasPrefix("t2") || t.hasPrefix("l2")
+        || t == "long_term" || t == "episodic" || t == "semantic" || isDream
+    case "t3", "l3":
+      return tt.hasPrefix("t3") || t.hasPrefix("t3") || t.hasPrefix("l3")
+        || t == "okf" || t == "verified" || t == "procedural" || t == "canonical"
+    case "t4", "l4":
+      return tt.hasPrefix("t4") || t.hasPrefix("t4") || t.hasPrefix("l4")
+        || t == "archived" || t == "cold" || t == "evicted"
+    default:
+      return t.hasPrefix(want) || tt.hasPrefix(want)
+    }
+  }
+
   public func query(_ filter: MemoryQuery) async throws -> MemorySearchPage {
     guard filter.query.utf8.count <= 1024, filter.namespace?.utf8.count ?? 0 <= 256 else {
       throw ArisooError.invalidData("Memory search limit exceeded.")
@@ -1413,13 +1445,14 @@ public actor FileMemoryStore: MemoryStoreProvider {
         || entry.tags.contains(filter.tag ?? "")
       let kindOK = filter.recordKind == nil || filter.recordKind?.isEmpty == true
         || entry.recordKind == filter.recordKind
+      let tierOK = Self.matchesTier(filter.tier, tier: entry.tier, trustTier: entry.trustTier, isDream: entry.isDream)
       let colOK = filter.collections == nil || filter.collections?.isEmpty == true
         || (entry.collection.map { filter.collections?.contains($0) == true } ?? true)
       let qOK = filter.query.isEmpty
         || ([entry.title, entry.content, entry.namespace] + entry.tags).contains {
           $0.localizedCaseInsensitiveContains(filter.query)
         }
-      return stateOK && nsOK && tagOK && kindOK && colOK && qOK
+      return stateOK && nsOK && tagOK && kindOK && tierOK && colOK && qOK
     }
     switch filter.sort {
     case "used":

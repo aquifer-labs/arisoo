@@ -75,6 +75,16 @@ public protocol ArisooMCPBackend: Sendable {
     update: [String: JSONValue],
     callerRole: MCPAccessMode
   ) async throws -> JSONValue
+
+  // v0.5.6 Plugins + OpenBot MCP tools
+  func pluginsList() async throws -> JSONValue
+  func pluginPin(id: String, pinned: Bool) async throws -> JSONValue
+  func openbotRead(tool: String, arguments: [String: JSONValue]) async throws -> JSONValue
+  func openbotWrite(
+    tool: String,
+    arguments: [String: JSONValue],
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue
 }
 
 public extension ArisooMCPBackend {
@@ -171,6 +181,26 @@ public extension ArisooMCPBackend {
     callerRole: MCPAccessMode
   ) async throws -> JSONValue {
     throw ArisooError.executionFailed("Connector registry is unavailable.")
+  }
+
+  func pluginsList() async throws -> JSONValue {
+    throw ArisooError.executionFailed("Plugin registry is unavailable.")
+  }
+
+  func pluginPin(id: String, pinned: Bool) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Plugin registry is unavailable.")
+  }
+
+  func openbotRead(tool: String, arguments: [String: JSONValue]) async throws -> JSONValue {
+    throw ArisooError.executionFailed("OpenBot connector is unavailable.")
+  }
+
+  func openbotWrite(
+    tool: String,
+    arguments: [String: JSONValue],
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    throw ArisooError.executionFailed("OpenBot connector is unavailable.")
   }
 }
 
@@ -919,6 +949,38 @@ public struct ArisooMCPServer: Sendable {
         update: updateObj,
         callerRole: effectiveCallerRole
       ).jsonString()
+    case .pluginsList:
+      if case .tenant = tenant {
+        throw ArisooError.securityViolation("Plugin registry is restricted to shared/admin profiles.")
+      }
+      return try await backend.pluginsList().jsonString()
+    case .pluginPin:
+      guard effectiveCallerRole == .admin else {
+        throw ArisooError.securityViolation("Pinning plugins requires admin role.")
+      }
+      let pluginID = try args.requiredString("id")
+      let pinned = try args.value("pinned", as: \.boolValue) ?? true
+      return try await backend.pluginPin(id: pluginID, pinned: pinned).jsonString()
+    case .openbotOverview, .openbotAgents, .openbotRoutines, .openbotRuns,
+      .openbotThreads, .openbotPending, .openbotMCPList, .openbotCatalog:
+      if case .tenant = tenant {
+        throw ArisooError.securityViolation("OpenBot tools are restricted to shared/admin profiles (tenant isolation).")
+      }
+      return try await backend.openbotRead(tool: tool.rawValue, arguments: args.values).jsonString()
+    case .openbotSendMessage, .openbotAnswerPrompt, .openbotAnswerApproval,
+      .openbotRoutineCreate, .openbotRoutineUpdate, .openbotRoutineDelete,
+      .openbotAgentSettings, .openbotAgentInstructions, .openbotMCPACLSet, .openbotMCPTest:
+      guard effectiveCallerRole == .admin else {
+        throw ArisooError.securityViolation("OpenBot mutation tool '\(tool.rawValue)' requires admin role.")
+      }
+      if case .tenant = tenant {
+        throw ArisooError.securityViolation("OpenBot mutation tools are restricted to shared/admin profiles (tenant isolation).")
+      }
+      return try await backend.openbotWrite(
+        tool: tool.rawValue,
+        arguments: args.values,
+        callerRole: effectiveCallerRole
+      ).jsonString()
     }
   }
 
@@ -1068,6 +1130,26 @@ private enum Tool: String, CaseIterable {
   case connectorList = "arisoo_connector_list"
   case connectorInspect = "arisoo_connector_inspect"
   case connectorRoutineUpdate = "arisoo_connector_routine_update"
+  case pluginsList = "arisoo_plugins_list"
+  case pluginPin = "arisoo_plugin_pin"
+  case openbotOverview = "arisoo_openbot_overview"
+  case openbotAgents = "arisoo_openbot_agents"
+  case openbotRoutines = "arisoo_openbot_routines"
+  case openbotRuns = "arisoo_openbot_runs"
+  case openbotThreads = "arisoo_openbot_threads"
+  case openbotPending = "arisoo_openbot_pending"
+  case openbotMCPList = "arisoo_openbot_mcp_list"
+  case openbotCatalog = "arisoo_openbot_catalog"
+  case openbotSendMessage = "arisoo_openbot_send_message"
+  case openbotAnswerPrompt = "arisoo_openbot_answer_prompt"
+  case openbotAnswerApproval = "arisoo_openbot_answer_approval"
+  case openbotRoutineCreate = "arisoo_openbot_routine_create"
+  case openbotRoutineUpdate = "arisoo_openbot_routine_update"
+  case openbotRoutineDelete = "arisoo_openbot_routine_delete"
+  case openbotAgentSettings = "arisoo_openbot_agent_settings"
+  case openbotAgentInstructions = "arisoo_openbot_agent_instructions"
+  case openbotMCPACLSet = "arisoo_openbot_mcp_acl_set"
+  case openbotMCPTest = "arisoo_openbot_mcp_test"
 
   static let directions = ["upstream", "downstream", "both"]
 
@@ -1083,7 +1165,10 @@ private enum Tool: String, CaseIterable {
 
   var requiresAdmin: Bool {
     switch self {
-    case .ingestApprove, .connectorList, .connectorInspect, .connectorRoutineUpdate:
+    case .ingestApprove, .connectorList, .connectorInspect, .connectorRoutineUpdate,
+      .pluginPin, .openbotSendMessage, .openbotAnswerPrompt, .openbotAnswerApproval,
+      .openbotRoutineCreate, .openbotRoutineUpdate, .openbotRoutineDelete,
+      .openbotAgentSettings, .openbotAgentInstructions, .openbotMCPACLSet, .openbotMCPTest:
       true
     default:
       false
@@ -1242,6 +1327,101 @@ private enum Tool: String, CaseIterable {
         "update": Self.property("object"),
       ]
       required = ["connector_id", "agent_id", "routine_id", "update"]
+    case .pluginsList:
+      description = "List Arisoo plugins and their pinned state."
+      properties = [:]
+      required = []
+    case .pluginPin:
+      description = "Admin-only pin or unpin of an Arisoo plugin."
+      properties = ["id": string, "pinned": bool]
+      required = ["id", "pinned"]
+    case .openbotOverview:
+      description = "Read-only OpenBot connector overview and health counts."
+      properties = ["connector_id": string]
+      required = []
+    case .openbotAgents:
+      description = "Read-only listing of OpenBot agents."
+      properties = ["connector_id": string]
+      required = []
+    case .openbotRoutines:
+      description = "Read-only listing of OpenBot routines."
+      properties = ["connector_id": string, "agent_id": string]
+      required = []
+    case .openbotRuns:
+      description = "Read-only listing of recent OpenBot routine runs."
+      properties = ["connector_id": string, "routine_id": string, "agent_id": string, "limit": Self.property("integer")]
+      required = []
+    case .openbotThreads:
+      description = "Read-only listing of OpenBot conversation threads."
+      properties = ["connector_id": string, "agent_id": string, "limit": Self.property("integer")]
+      required = []
+    case .openbotPending:
+      description = "Read-only inspection of pending prompts and approvals for an OpenBot agent."
+      properties = ["connector_id": string, "agent_id": string]
+      required = ["agent_id"]
+    case .openbotMCPList:
+      description = "Read-only listing of redacted OpenBot MCP servers and ACL rules."
+      properties = ["connector_id": string]
+      required = []
+    case .openbotCatalog:
+      description = "Read-only listing of available OpenBot provider/model catalog entries."
+      properties = ["connector_id": string]
+      required = []
+    case .openbotSendMessage:
+      description = "Admin-only message send to an allowlisted OpenBot agent via official HTTP API."
+      properties = ["connector_id": string, "agent_id": string, "text": string, "client_message_id": string]
+      required = ["agent_id", "text"]
+    case .openbotAnswerPrompt:
+      description = "Admin-only answer to a pending OpenBot interactive prompt."
+      properties = ["connector_id": string, "agent_id": string, "request_id": string, "answers": Self.property("object")]
+      required = ["agent_id", "request_id", "answers"]
+    case .openbotAnswerApproval:
+      description = "Admin-only decision on a pending OpenBot approval request."
+      properties = ["connector_id": string, "agent_id": string, "request_id": string, "decision": string]
+      required = ["agent_id", "request_id", "decision"]
+    case .openbotRoutineCreate:
+      description = "Admin-only creation of an OpenBot routine via official HTTP API."
+      properties = [
+        "connector_id": string, "agent_id": string, "name": string,
+        "instruction": string, "schedule": Self.property("object"),
+        "active": bool, "timezone": string,
+      ]
+      required = ["agent_id", "name", "instruction", "schedule"]
+    case .openbotRoutineUpdate:
+      description = "Admin-only update of an OpenBot routine via official HTTP API."
+      properties = [
+        "connector_id": string, "agent_id": string, "routine_id": string,
+        "name": string, "instruction": string, "active": bool,
+        "timezone": string, "schedule": Self.property("object"),
+      ]
+      required = ["agent_id", "routine_id"]
+    case .openbotRoutineDelete:
+      description = "Admin-only deletion of an OpenBot routine via official HTTP API."
+      properties = ["connector_id": string, "agent_id": string, "routine_id": string]
+      required = ["agent_id", "routine_id"]
+    case .openbotAgentSettings:
+      description = "Admin-only update of an OpenBot agent's model/provider/reasoning settings."
+      properties = [
+        "connector_id": string, "agent_id": string,
+        "model": string, "provider": string, "reasoning_effort": string, "provider_account_id": string,
+      ]
+      required = ["agent_id"]
+    case .openbotAgentInstructions:
+      description = "Admin-only read or update of an OpenBot agent's AGENTS.md instructions."
+      properties = ["connector_id": string, "agent_id": string, "text": string]
+      required = ["agent_id"]
+    case .openbotMCPACLSet:
+      description = "Admin-only atomic update of OpenBot MCP server access rules."
+      properties = [
+        "connector_id": string, "server_id": string,
+        "everyone": Self.property("string", choices: ["none", "use", "manage"]),
+        "agents": Self.property("array"),
+      ]
+      required = ["server_id", "everyone"]
+    case .openbotMCPTest:
+      description = "Admin-only safe JSON-RPC initialize probe against a configured OpenBot MCP server."
+      properties = ["connector_id": string, "server_id": string]
+      required = ["server_id"]
     }
 
     var schema: [String: JSONValue] = ["type": .string("object"), "properties": .object(properties)]

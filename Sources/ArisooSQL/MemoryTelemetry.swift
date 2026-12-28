@@ -191,33 +191,45 @@ public struct ArtesianTokenSavings: Sendable, Codable, Equatable {
 /// Sanitized eviction/lifecycle event from `~/.artesian/eviction.jsonl`.
 public struct ArtesianEvictionEvent: Sendable, Codable, Equatable {
   public var ts: String?
+  public var timestamp: String?
   public var action: String
   public var reason: String
   public var recordID: String?
   public var nodeID: String?
+  public var collection: String?
+  public var project: String?
+  public var title: String?
   public var retrievalStrength: Double?
   public var redacted: Bool
 
   public init(
     ts: String? = nil,
+    timestamp: String? = nil,
     action: String,
     reason: String,
     recordID: String? = nil,
     nodeID: String? = nil,
+    collection: String? = nil,
+    project: String? = nil,
+    title: String? = nil,
     retrievalStrength: Double? = nil,
     redacted: Bool = false
   ) {
     self.ts = ts
+    self.timestamp = timestamp ?? ts
     self.action = action
     self.reason = reason
     self.recordID = recordID
     self.nodeID = nodeID
+    self.collection = collection
+    self.project = project
+    self.title = title
     self.retrievalStrength = retrievalStrength
     self.redacted = redacted
   }
 
   enum CodingKeys: String, CodingKey {
-    case ts, action, reason, redacted
+    case ts, timestamp, action, reason, redacted, collection, project, title
     case recordID = "record_id"
     case nodeID = "node_id"
     case retrievalStrength = "retrieval_strength"
@@ -900,22 +912,31 @@ public enum ArtesianTelemetryReader {
   }
 
   public static func readUpkeepStates(in directory: URL = defaultDirectory) -> [ArtesianUpkeepState] {
-    guard let entries = try? FileManager.default.contentsOfDirectory(
-      at: directory, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]
-    ) else { return [] }
-    let matches = entries
-      .filter { $0.lastPathComponent.hasPrefix("upkeep-state") && $0.pathExtension == "json" }
-      .sorted { $0.lastPathComponent < $1.lastPathComponent }
-    var states: [ArtesianUpkeepState] = []
-    for url in matches {
-      guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-        size <= 1024 * 1024,
-        let data = try? Data(contentsOf: url),
-        let state = parseUpkeepState(data: data, file: url.lastPathComponent)
-      else { continue }
-      states.append(state)
+    var directories = [directory]
+    if directory.standardizedFileURL == defaultDirectory.standardizedFileURL {
+      let cacheDir = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".cache/artesian", isDirectory: true)
+      directories.append(cacheDir)
     }
-    return states
+    var seen = Set<String>()
+    var states: [ArtesianUpkeepState] = []
+    for dir in directories {
+      guard let entries = try? FileManager.default.contentsOfDirectory(
+        at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]
+      ) else { continue }
+      let matches = entries
+        .filter { $0.lastPathComponent.hasPrefix("upkeep-state") && $0.pathExtension == "json" }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+      for url in matches where seen.insert(url.lastPathComponent).inserted {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+          size <= 1024 * 1024,
+          let data = try? Data(contentsOf: url),
+          let state = parseUpkeepState(data: data, file: url.lastPathComponent)
+        else { continue }
+        states.append(state)
+      }
+    }
+    return states.sorted { $0.file < $1.file }
   }
 
   public static func parseUpkeepState(data: Data, file: String) -> ArtesianUpkeepState? {
@@ -945,16 +966,66 @@ public enum ArtesianTelemetryReader {
     )
   }
 
+  private static func telemetryFiles(
+    named fileName: String,
+    in directory: URL,
+    includeDreamSubdirs: Bool
+  ) -> [URL] {
+    var candidates: [URL] = []
+    var seenPaths = Set<String>()
+    func add(_ url: URL) {
+      let std = url.standardizedFileURL.path
+      if FileManager.default.isReadableFile(atPath: std), seenPaths.insert(std).inserted {
+        candidates.append(url)
+      }
+    }
+    add(directory.appendingPathComponent(fileName))
+    if directory.standardizedFileURL == defaultDirectory.standardizedFileURL {
+      let cacheDir = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".cache/artesian", isDirectory: true)
+      add(cacheDir.appendingPathComponent(fileName))
+    }
+    if includeDreamSubdirs {
+      let dreamsRoot = directory.appendingPathComponent("dreams", isDirectory: true)
+      if let subdirs = try? FileManager.default.contentsOfDirectory(
+        at: dreamsRoot,
+        includingPropertiesForKeys: [.isDirectoryKey],
+        options: [.skipsHiddenFiles]
+      ) {
+        let sorted = subdirs.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        for sub in sorted {
+          add(sub.appendingPathComponent(fileName))
+        }
+      }
+    }
+    return candidates
+  }
+
   public static func readQualifySummary(
     in directory: URL = defaultDirectory,
     redactPrivateDetails: Bool = false,
     recentLimit: Int = 30
   ) -> ArtesianQualifySummary {
-    let url = directory.appendingPathComponent("qualify.jsonl")
-    guard let data = readCachedData(at: url, maxBytes: 8 * 1024 * 1024) else {
+    let urls = telemetryFiles(named: "qualify.jsonl", in: directory, includeDreamSubdirs: true)
+    guard !urls.isEmpty else {
       return ArtesianQualifySummary(available: false, redacted: redactPrivateDetails)
     }
-    return parseQualifySummary(data: data, redactPrivateDetails: redactPrivateDetails, recentLimit: recentLimit)
+    var combinedLines = Data()
+    var seenLines = Set<String>()
+    for url in urls {
+      guard let data = readCachedData(at: url, maxBytes: 8 * 1024 * 1024) else { continue }
+      let text = String(decoding: data, as: UTF8.self)
+      for rawLine in text.split(whereSeparator: \.isNewline) {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty, seenLines.insert(line).inserted else { continue }
+        combinedLines.append(contentsOf: line.utf8)
+        combinedLines.append(0x0A)
+      }
+    }
+    guard !combinedLines.isEmpty else {
+      return ArtesianQualifySummary(available: false, redacted: redactPrivateDetails)
+    }
+    return parseQualifySummary(data: combinedLines, redactPrivateDetails: redactPrivateDetails, recentLimit: recentLimit)
   }
 
   public static func parseQualifySummary(
@@ -1022,15 +1093,37 @@ public enum ArtesianTelemetryReader {
     redactPrivateDetails: Bool = false,
     limit: Int = 20
   ) -> ArtesianDreamsSummary {
-    let url = directory.appendingPathComponent("DREAMS.md")
-    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-      let size = (attrs[.size] as? NSNumber)?.intValue,
-      size <= 512 * 1024,
-      let data = try? Data(contentsOf: url)
-    else {
+    let urls = telemetryFiles(named: "DREAMS.md", in: directory, includeDreamSubdirs: true)
+    guard !urls.isEmpty else {
       return ArtesianDreamsSummary(available: false, redacted: redactPrivateDetails)
     }
-    return parseDreamsMarkdown(data: data, redactPrivateDetails: redactPrivateDetails, limit: limit)
+    var mergedEntries: [ArtesianDreamEntry] = []
+    var seenHeadings = Set<String>()
+    var totalCount = 0
+    for url in urls {
+      guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+        let size = (attrs[.size] as? NSNumber)?.intValue,
+        size <= 512 * 1024,
+        let data = try? Data(contentsOf: url)
+      else { continue }
+      let parsed = parseDreamsMarkdown(data: data, redactPrivateDetails: redactPrivateDetails, limit: limit)
+      guard parsed.available else { continue }
+      for entry in parsed.entries {
+        let key = "\(entry.heading)|\(entry.summary.prefix(64))"
+        if seenHeadings.insert(key).inserted {
+          totalCount += 1
+          if mergedEntries.count < max(1, min(limit, 50)) {
+            mergedEntries.append(entry)
+          }
+        }
+      }
+    }
+    return ArtesianDreamsSummary(
+      available: !mergedEntries.isEmpty || totalCount > 0,
+      entryCount: totalCount,
+      redacted: redactPrivateDetails,
+      entries: mergedEntries
+    )
   }
 
   public static func parseDreamsMarkdown(
@@ -1225,19 +1318,34 @@ public enum ArtesianTelemetryReader {
       let strength = doubleValue(obj["retrieval_strength"])
       let recordID: String?
       let nodeID: String?
+      let collection: String?
+      let project: String?
+      let title: String?
       if redactPrivateDetails {
         recordID = nil
         nodeID = nil
+        collection = nil
+        project = nil
+        title = nil
       } else {
-        recordID = sanitizeIdentifier(obj["record_id"] as? String, maxLength: 16)
-        nodeID = sanitizeIdentifier(obj["node_id"] as? String, maxLength: 16)
+        recordID = sanitizeIdentifier(obj["record_id"] as? String, maxLength: 64)
+        nodeID = sanitizeIdentifier(obj["node_id"] as? String, maxLength: 64)
+        let rawCol = sanitizeLabel(obj["collection"] as? String, fallback: "", maxLength: 64)
+        collection = rawCol.isEmpty ? nil : rawCol
+        let rawProj = sanitizeLabel(obj["project"] as? String ?? obj["namespace"] as? String, fallback: "", maxLength: 96)
+        project = rawProj.isEmpty ? nil : rawProj
+        title = (obj["title"] as? String).flatMap { Self.cleanSnippet($0, maxLength: 120) }
       }
       parsed.append(ArtesianEvictionEvent(
         ts: ts,
+        timestamp: ts,
         action: action,
         reason: reason,
         recordID: recordID,
         nodeID: nodeID,
+        collection: collection,
+        project: project,
+        title: title,
         retrievalStrength: strength,
         redacted: redactPrivateDetails
       ))

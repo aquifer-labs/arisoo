@@ -1350,6 +1350,19 @@ public protocol AgentRuntimeConnector: Sendable {
   ) async throws -> JSONValue
   func getDelivery(agentID: String, deliveryID: String) async throws -> JSONValue
   func getPending(agentID: String) async throws -> JSONValue
+  func listPending(agentID: String) async throws -> JSONValue
+  func answerPrompt(
+    agentID: String,
+    requestID: String,
+    answers: [String: [String]],
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue
+  func answerApproval(
+    agentID: String,
+    requestID: String,
+    decision: String,
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue
   func clearAgentContext(agentID: String, callerRole: MCPAccessMode) async throws
 
   // Deep v0.5.4 thread, run flow-step, webhook receipt, trigger, and teammate APIs
@@ -1551,9 +1564,37 @@ public extension AgentRuntimeConnector {
   }
 
   func getPending(agentID: String) async throws -> JSONValue {
+    try await listPending(agentID: agentID)
+  }
+
+  func listPending(agentID: String) async throws -> JSONValue {
     throw ConnectorConflictError(
       code: "unsupported",
       message: "Connector '\(id)' does not support pending approval inspection."
+    )
+  }
+
+  func answerPrompt(
+    agentID: String,
+    requestID: String,
+    answers: [String: [String]],
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    throw ConnectorConflictError(
+      code: "unsupported",
+      message: "Connector '\(id)' does not support answering prompts."
+    )
+  }
+
+  func answerApproval(
+    agentID: String,
+    requestID: String,
+    decision: String,
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    throw ConnectorConflictError(
+      code: "unsupported",
+      message: "Connector '\(id)' does not support answering approvals."
     )
   }
 

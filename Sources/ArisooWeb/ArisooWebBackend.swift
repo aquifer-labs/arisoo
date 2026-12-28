@@ -38,6 +38,7 @@ public protocol ArisooWebBackend: Sendable {
   func recentRuns(limit: Int) async throws -> [JobRunRecord]
   func triggerJob(id: String) async throws -> JobRunRecord
   func listModels() async -> [ModelSpec]
+  func listModelsWithCatalog(allowTenantCatalogs: Bool) async -> [JSONValue]
 
   /// Returns a graph with `nodes` (IDs or metadata objects) and `edges` (`from` and `to` IDs).
   func lineageGraph() async -> JSONValue
@@ -135,6 +136,12 @@ public protocol ArisooWebBackend: Sendable {
   func connectorSendAgentMessage(id: String, agentID: String, body: JSONValue) async throws -> JSONValue
   func connectorGetDelivery(id: String, agentID: String, deliveryID: String) async throws -> JSONValue
   func connectorGetPending(id: String, agentID: String) async throws -> JSONValue
+  func connectorAnswerPrompt(
+    id: String, agentID: String, requestID: String, answers: [String: [String]]
+  ) async throws -> JSONValue
+  func connectorAnswerApproval(
+    id: String, agentID: String, requestID: String, decision: String
+  ) async throws -> JSONValue
   func connectorClearAgentContext(id: String, agentID: String) async throws -> JSONValue
   func connectorThreads(id: String, agentID: String?, limit: Int) async throws -> JSONValue
   func connectorThreadTranscript(id: String, threadID: String, limit: Int) async throws -> JSONValue
@@ -155,6 +162,13 @@ public protocol ArisooWebBackend: Sendable {
   // v0.5.1 Official Arisoo Plugin System
   func listPlugins(unlocked: Bool) async -> JSONValue
   func setPluginPinned(id: String, pinned: Bool) async throws -> JSONValue
+
+  // v0.5.6 Work Items overrides/export & Artesian upkeep/dream triggers
+  func workItemOverrides() async -> [String: String]
+  func setWorkItemStatus(taskKey: String, status: String) async throws -> JSONValue
+  func exportWorkItems(items: [WorkItemSummary], title: String, writeToDisk: Bool) async throws -> JSONValue
+  func runMemoryUpkeep(dryRun: Bool) async throws -> JSONValue
+  func runMemoryDream(dryRun: Bool) async throws -> JSONValue
 }
 
 /// Shared constants and helpers for the official Arisoo plugin registry.
@@ -285,6 +299,52 @@ public extension ArisooWebBackend {
       slas: slas,
       freshnessStatuses: freshnessStatuses
     )
+  }
+
+  func listModelsWithCatalog(allowTenantCatalogs: Bool) async -> [JSONValue] {
+    let models = await listModels()
+    return models.compactMap { m in
+      guard var obj = (try? JSONValue.from(m))?.objectValue else { return nil }
+      if obj["catalog"] == nil {
+        obj["catalog"] = .string(sharedCatalogAlias)
+      }
+      return .object(obj)
+    }
+  }
+
+  func workItemOverrides() async -> [String: String] { [:] }
+
+  func setWorkItemStatus(taskKey: String, status: String) async throws -> JSONValue {
+    let normalized = WorkItemStatusInferrer.normalizeStatus(status)
+    guard WorkItemOverrideStore.validStatuses.contains(normalized) else {
+      throw ArisooError.invalidData("Invalid status '\(status)'. Use: todo, doing, blocked, done.")
+    }
+    return .object([
+      "ok": .bool(true),
+      "taskKey": .string(taskKey),
+      "status": .string(normalized),
+      "updatedAt": .string(ISO8601DateFormatter().string(from: .now)),
+    ])
+  }
+
+  func exportWorkItems(items: [WorkItemSummary], title: String, writeToDisk: Bool) async throws -> JSONValue {
+    let exported = WorkItemMarkdownExporter.export(items: items, title: title)
+    return .object([
+      "ok": .bool(true),
+      "filename": .string("arisoo-work-items.md"),
+      "markdown": .string(exported.markdown),
+      "notion": exported.notion,
+      "writtenPath": .null,
+      "count": .integer(Int64(items.count)),
+    ])
+  }
+
+  func runMemoryUpkeep(dryRun: Bool) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Memory upkeep is not supported by this backend.")
+  }
+
+  func runMemoryDream(dryRun: Bool) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Memory dream is not supported by this backend.")
   }
 
   func toggleJob(id: String, enabled: Bool) async throws -> JobSpec {
@@ -633,6 +693,18 @@ public extension ArisooWebBackend {
     throw ArisooError.notFound("Connector '\(id)' not found.")
   }
 
+  func connectorAnswerPrompt(
+    id: String, agentID: String, requestID: String, answers: [String: [String]]
+  ) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorAnswerApproval(
+    id: String, agentID: String, requestID: String, decision: String
+  ) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
   func connectorClearAgentContext(id: String, agentID: String) async throws -> JSONValue {
     throw ArisooError.notFound("Connector '\(id)' not found.")
   }
@@ -684,14 +756,29 @@ public extension ArisooWebBackend {
   }
 
   func translateMemory(nodeId: String, lang: String, title: String, content: String) async throws -> MemoryTranslationResponse {
-    MemoryTranslationResponse(
+    let detected = MemoryTranslationCache.detectLanguage(title: title, content: content)
+    if detected == lang.lowercased() {
+      return MemoryTranslationResponse(
+        available: true,
+        cached: true,
+        nodeId: nodeId,
+        lang: lang.lowercased(),
+        title: title,
+        content: content,
+        provider: "native",
+        reason: "already_in_target_language",
+        detectedLang: detected
+      )
+    }
+    return MemoryTranslationResponse(
       available: false,
       cached: false,
       nodeId: nodeId,
-      lang: lang,
+      lang: lang.lowercased(),
       title: title,
       content: content,
-      reason: "local_translator_offline"
+      reason: "translator_unavailable",
+      detectedLang: detected
     )
   }
 

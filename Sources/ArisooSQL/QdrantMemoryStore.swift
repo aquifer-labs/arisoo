@@ -34,8 +34,12 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   private struct WorkItemsCacheKey: Hashable, Sendable {
     let collections: [String]
     let project: String?
+    let namespace: String?
+    let owner: String?
     let provider: String?
+    let state: String?
     let status: String?
+    let includeSessions: Bool
     let query: String
     let cursor: String?
     let limit: Int
@@ -71,7 +75,22 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   private var cacheGeneration: UInt64 = 0
   private var telemetrySWR: [String: SWREntry<MemoryStoreTelemetry>] = [:]
   private var facetsSWR: [String: SWREntry<MemoryFacets>] = [:]
+  private struct WorkItemScanCacheKey: Hashable, Sendable {
+    let collections: [String]
+    let project: String?
+    let maxPages: Int
+  }
+
+  private struct WorkItemScanSnapshot: Sendable {
+    let records: [WorkItemRecordProjection]
+    let nextCursor: String?
+    let incomplete: Bool
+    let windowStartColIndex: Int
+    let windowStartOffset: JSONValue?
+  }
+
   private var workItemsSWR: [WorkItemsCacheKey: SWREntry<WorkItemListResponse>] = [:]
+  private var workItemScanSWR: [WorkItemScanCacheKey: SWREntry<WorkItemScanSnapshot>] = [:]
   private var memoryGraphSWR: [MemoryGraphCacheKey: SWREntry<MemoryGraph>] = [:]
   private var inFlightTelemetryRefresh: [String: Task<Void, Never>] = [:]
   private var inFlightFacetsRefresh: [String: Task<Void, Never>] = [:]
@@ -145,7 +164,10 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let targetCols = resolvedCollections(filter.collections)
     let wantTrim = filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
     let wantState = filter.state.lowercased()
-    let perColFetch = max(filter.limit + filter.offset + 20, 80)
+    let wantTier = filter.tier?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasTierFilter = (wantTier?.isEmpty == false)
+    let tierValues = Self.tierMatchValues(for: wantTier)
+    let perColFetch = hasTierFilter ? max(filter.limit + filter.offset + 50, 500) : max(filter.limit + filter.offset + 20, 80)
 
     struct ColQueryResult: Sendable {
       let collection: String
@@ -164,7 +186,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
             tag: filter.tag,
             recordKind: filter.recordKind,
             state: filter.state,
-            textQuery: wantTrim.isEmpty ? nil : wantTrim
+            textQuery: wantTrim.isEmpty ? nil : wantTrim,
+            tierValues: tierValues
           )
           var points: [JSONValue] = []
           var colTotal = 0
@@ -186,20 +209,21 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
               points = try await scrolled
             }
           } catch {
-            // Fallback when Qdrant rejects match.text (missing text index) or complex filter.
-            guard !wantTrim.isEmpty else { throw error }
-            fallback = true
+            // Fallback when Qdrant rejects match.text (missing text index) or complex tier filter.
+            guard !wantTrim.isEmpty || hasTierFilter else { throw error }
+            fallback = !wantTrim.isEmpty
             let baseFilter = Self.buildQdrantFilter(
               namespace: filter.namespace,
               tag: filter.tag,
               recordKind: filter.recordKind,
               state: filter.state,
-              textQuery: nil
+              textQuery: nil,
+              tierValues: nil
             )
             points = try await self.scrollMemoryPoints(
               collection: collection,
               filter: baseFilter,
-              limit: max(perColFetch, 500),
+              limit: max(perColFetch, 1000),
               apiKey: apiKey
             )
           }
@@ -230,6 +254,9 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         default:
           break
         }
+        if !FileMemoryStore.matchesTier(wantTier, tier: entry.tier, trustTier: entry.trustTier, isDream: entry.isDream) {
+          continue
+        }
         if r.usedTextFallback || !wantTrim.isEmpty {
           let hit = ([entry.title, entry.content, entry.namespace] + entry.tags).contains {
             $0.localizedCaseInsensitiveContains(wantTrim)
@@ -254,13 +281,13 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       collected.sort { ($0.createdAt ?? "", $0.title) > ($1.createdAt ?? "", $1.title) }
     }
 
-    let finalTotal = wantTrim.isEmpty ? max(totalEstimate, collected.count) : collected.count
+    let finalTotal = (wantTrim.isEmpty && !hasTierFilter) ? max(totalEstimate, collected.count) : collected.count
     let slice = Array(collected.dropFirst(filter.offset).prefix(filter.limit))
     return MemorySearchPage(
       items: slice,
       total: finalTotal,
       hasMore: filter.offset + slice.count < collected.count
-        || (wantTrim.isEmpty && filter.offset + slice.count < finalTotal),
+        || (wantTrim.isEmpty && !hasTierFilter && filter.offset + slice.count < finalTotal),
       collections: targetCols
     )
   }
@@ -688,6 +715,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     telemetrySWR.removeAll()
     facetsSWR.removeAll()
     workItemsSWR.removeAll()
+    workItemScanSWR.removeAll()
     memoryGraphSWR.removeAll()
     for task in inFlightTelemetryRefresh.values { task.cancel() }
     inFlightTelemetryRefresh.removeAll()
@@ -1044,7 +1072,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     collections targetCols: [String],
     project: String?,
     cursor: String?,
-    maxPages: Int
+    maxPages: Int,
+    bypassCache: Bool = false
   ) async throws -> (
     records: [WorkItemRecordProjection],
     nextCursor: String?,
@@ -1054,6 +1083,17 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let apiKey = resolveAPIKey()
     let sortedCols = targetCols.sorted()
     guard !sortedCols.isEmpty else { return ([], nil, false, (0, nil)) }
+
+    let canUseScanCache = (cursor == nil || cursor?.isEmpty == true)
+    let scanCacheKey = WorkItemScanCacheKey(collections: sortedCols, project: project, maxPages: maxPages)
+    if canUseScanCache, !bypassCache, let cached = workItemScanSWR[scanCacheKey] {
+      let age = Date().timeIntervalSince(cached.fetchedAt)
+      if age < swrStaleTTL {
+        let s = cached.value
+        return (s.records, s.nextCursor, s.incomplete, (s.windowStartColIndex, s.windowStartOffset))
+      }
+    }
+    let gen = cacheGeneration
     let start = WorkItemCursorCodec.decode(cursor)
     let startColIndex = max(0, start?.colIndex ?? 0)
     let startOffset = start?.offset
@@ -1111,8 +1151,26 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       } else {
         // Page budget reached mid-scan: return resume cursor + incomplete: true (zero silent truncation!)
         let resume = WorkItemCursorCodec.encode(WorkItemScanCursor(colIndex: colIndex, offset: nextOffset))
+        if canUseScanCache, gen == cacheGeneration {
+          workItemScanSWR[scanCacheKey] = SWREntry(
+            fetchedAt: Date(),
+            value: WorkItemScanSnapshot(
+              records: records, nextCursor: resume, incomplete: true,
+              windowStartColIndex: startColIndex, windowStartOffset: startOffset
+            )
+          )
+        }
         return (records, resume, true, (startColIndex, startOffset))
       }
+    }
+    if canUseScanCache, gen == cacheGeneration {
+      workItemScanSWR[scanCacheKey] = SWREntry(
+        fetchedAt: Date(),
+        value: WorkItemScanSnapshot(
+          records: records, nextCursor: nil, incomplete: false,
+          windowStartColIndex: startColIndex, windowStartOffset: startOffset
+        )
+      )
     }
     return (records, nil, false, (startColIndex, startOffset))
   }
@@ -1122,8 +1180,12 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let cacheKey = WorkItemsCacheKey(
       collections: targetCols,
       project: filter.project,
+      namespace: filter.namespace,
+      owner: filter.owner,
       provider: filter.provider,
+      state: filter.state,
       status: filter.status,
+      includeSessions: filter.includeSessions,
       query: filter.query,
       cursor: filter.cursor,
       limit: filter.limit,
@@ -1156,7 +1218,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       collections: targetCols,
       project: filter.project,
       cursor: filter.cursor,
-      maxPages: filter.maxScanPages
+      maxPages: filter.maxScanPages,
+      bypassCache: true
     )
     return WorkItemAggregator.buildList(
       records: scan.records,
@@ -1421,12 +1484,33 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     return true
   }
 
+  static func tierMatchValues(for requested: String?) -> [String]? {
+    guard let raw = requested?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+      !raw.isEmpty
+    else { return nil }
+    switch raw {
+    case "t0", "l0":
+      return ["t0", "T0", "l0", "l0-raw", "raw", "ephemeral", "scratch"]
+    case "t1", "l1":
+      return ["t1", "T1", "l1", "l1-atom", "working", "short_term", "session"]
+    case "t2", "l2":
+      return ["t2", "T2", "l2", "l2-scenario", "long_term", "episodic", "semantic", "dream"]
+    case "t3", "l3":
+      return ["t3", "T3", "l3", "l3-concept", "l3-okf", "okf", "verified", "procedural", "canonical"]
+    case "t4", "l4":
+      return ["t4", "T4", "l4", "archived", "cold", "evicted"]
+    default:
+      return [raw]
+    }
+  }
+
   static func buildQdrantFilter(
     namespace: String?,
     tag: String?,
     recordKind: String?,
     state: String,
-    textQuery: String?
+    textQuery: String?,
+    tierValues: [String]? = nil
   ) -> JSONValue {
     var must: [JSONValue] = [
       .object([
@@ -1509,6 +1593,15 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       must.append(.object([
         "key": .string("record_kind"),
         "match": .object(["value": .string(recordKind)]),
+      ]))
+    }
+    if let tierValues, !tierValues.isEmpty {
+      let arr = JSONValue.array(tierValues.map(JSONValue.string))
+      must.append(.object([
+        "should": .array([
+          .object(["key": .string("tier"), "match": .object(["any": arr])]),
+          .object(["key": .string("trust_tier"), "match": .object(["any": arr])]),
+        ]),
       ]))
     }
     if let textQuery, !textQuery.isEmpty {

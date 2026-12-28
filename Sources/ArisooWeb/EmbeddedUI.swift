@@ -23,7 +23,7 @@ enum EmbeddedUI {
     <meta name="theme-color" content="#0F1014" media="(prefers-color-scheme: dark)">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <meta name="apple-mobile-web-app-title" content="Arisoo">
     <title>Arisoo · %PROJECT_NAME%</title>
     <link rel="manifest" href="/manifest.webmanifest">
@@ -432,7 +432,7 @@ enum EmbeddedUI {
             <div id="mem-okf-wrap" class="mem-scroll-pane" hidden></div>
             <div id="mem-work-items-wrap" class="mem-scroll-pane" hidden></div>
           </div>
-          <aside id="mem-inspector" class="inspector-sheet" aria-label="Knowledge reader"></aside>
+          <aside id="mem-inspector" class="inspector-sheet" aria-label="Knowledge inspector"></aside>
         </section>
 
         <!-- 6. SETTINGS -->
@@ -562,6 +562,9 @@ enum EmbeddedUI {
         </button>
       </nav>
     </div>
+
+    <!-- Fullscreen Expanded OpenBot Chat Overlay -->
+    <div id="ob-fs-overlay" class="ob-fs-overlay" hidden role="dialog" aria-modal="true" aria-label="Expanded agent chat"></div>
 
     <!-- Reusable Mobile/Tablet Slide-Up Bottom Sheet -->
     <div id="sheet-bg" class="sheet-backdrop" hidden>

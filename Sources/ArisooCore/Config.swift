@@ -2,7 +2,7 @@ import Foundation
 
 /// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
 public enum ArisooVersion {
-  public static let current = "0.5.5"
+  public static let current = "0.5.6"
 }
 
 /// Declarative rolling retention policy applied before DuckLake maintenance compaction.
@@ -109,6 +109,43 @@ public struct LakeConfig: Sendable, Codable, Equatable {
   }
 }
 
+/// Optional translation provider configuration under `[memory.translation]`.
+public struct MemoryTranslationConfig: Sendable, Codable, Equatable {
+  public var geminiAPIKeyFile: String?
+  public var geminiModel: String
+  public var endpoints: [String]
+
+  public static let defaultGeminiModel = "gemini-3.5-flash-lite"
+  public static let defaultEndpoints: [String] = [
+    "http://127.0.0.1:1234",
+    "http://127.0.0.1:8080",
+    "http://127.0.0.1:11434",
+  ]
+
+  public init(
+    geminiAPIKeyFile: String? = nil,
+    geminiModel: String = MemoryTranslationConfig.defaultGeminiModel,
+    endpoints: [String] = MemoryTranslationConfig.defaultEndpoints
+  ) {
+    self.geminiAPIKeyFile = geminiAPIKeyFile
+    self.geminiModel = geminiModel.isEmpty ? Self.defaultGeminiModel : geminiModel
+    self.endpoints = endpoints.isEmpty ? Self.defaultEndpoints : endpoints
+  }
+}
+
+/// Optional Work Items Markdown/Obsidian/Bear sync configuration under `[work_items.sync]`.
+public struct WorkItemsSyncConfig: Sendable, Codable, Equatable {
+  public var enabled: Bool
+  public var directory: String?
+  public var filename: String
+
+  public init(enabled: Bool = false, directory: String? = nil, filename: String = "arisoo-work-items.md") {
+    self.enabled = enabled
+    self.directory = directory
+    self.filename = filename.isEmpty ? "arisoo-work-items.md" : filename
+  }
+}
+
 /// Optional Qdrant-backed memory store configuration under `[memory]`.
 public struct MemoryConfig: Sendable, Codable, Equatable {
   public var qdrantURL: String
@@ -120,6 +157,7 @@ public struct MemoryConfig: Sendable, Codable, Equatable {
   public var cliCommand: String?
   public var allowedOrigins: [String]
   public var allowLoopbackHTTP: Bool
+  public var translation: MemoryTranslationConfig
 
   public init(
     qdrantURL: String,
@@ -130,7 +168,8 @@ public struct MemoryConfig: Sendable, Codable, Equatable {
     unlockSecret: String? = nil,
     cliCommand: String? = nil,
     allowedOrigins: [String] = [],
-    allowLoopbackHTTP: Bool = false
+    allowLoopbackHTTP: Bool = false,
+    translation: MemoryTranslationConfig = MemoryTranslationConfig()
   ) {
     self.qdrantURL = qdrantURL
     self.collections = collections
@@ -141,6 +180,7 @@ public struct MemoryConfig: Sendable, Codable, Equatable {
     self.cliCommand = cliCommand
     self.allowedOrigins = allowedOrigins
     self.allowLoopbackHTTP = allowLoopbackHTTP
+    self.translation = translation
   }
 }
 
@@ -257,6 +297,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public var tfvarsPath: String?
   public var evidenceProjectionPath: String?
   public var memory: MemoryConfig?
+  public var workItemsSync: WorkItemsSyncConfig
   public var wiki: WikiConfig
   public var connectors: [String: ConnectorConfig]
   public var graphify: GraphifyConfig
@@ -286,6 +327,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     tfvarsPath: String? = nil,
     evidenceProjectionPath: String? = nil,
     memory: MemoryConfig? = nil,
+    workItemsSync: WorkItemsSyncConfig = WorkItemsSyncConfig(),
     wiki: WikiConfig = WikiConfig(),
     connectors: [String: ConnectorConfig] = [:],
     graphify: GraphifyConfig = GraphifyConfig(),
@@ -314,6 +356,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     self.tfvarsPath = tfvarsPath
     self.evidenceProjectionPath = evidenceProjectionPath
     self.memory = memory
+    self.workItemsSync = workItemsSync
     self.wiki = wiki
     self.connectors = connectors
     self.graphify = graphify
@@ -416,6 +459,13 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     if let memory = doc.tables["memory"],
       let qdrantURL = memory["qdrant_url"]?.stringValue, !qdrantURL.isEmpty
     {
+      let transTable = doc.tables["memory.translation"] ?? [:]
+      let transConfig = MemoryTranslationConfig(
+        geminiAPIKeyFile: transTable["gemini_api_key_file"]?.stringValue,
+        geminiModel: transTable["gemini_model"]?.stringValue ?? MemoryTranslationConfig.defaultGeminiModel,
+        endpoints: transTable["endpoints"]?.arrayValue?.compactMap(\.stringValue)
+          ?? MemoryTranslationConfig.defaultEndpoints
+      )
       config.memory = MemoryConfig(
         qdrantURL: qdrantURL,
         collections: memory["collections"]?.arrayValue?.compactMap(\.stringValue) ?? [],
@@ -425,7 +475,17 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
         unlockSecret: memory["unlock_secret"]?.stringValue,
         cliCommand: memory["cli_command"]?.stringValue,
         allowedOrigins: memory["allowed_origins"]?.arrayValue?.compactMap(\.stringValue) ?? [],
-        allowLoopbackHTTP: memory["allow_loopback_http"]?.boolValue ?? false
+        allowLoopbackHTTP: memory["allow_loopback_http"]?.boolValue ?? false,
+        translation: transConfig
+      )
+    }
+
+    if let wiSync = doc.tables["work_items.sync"] {
+      let dir = wiSync["directory"]?.stringValue ?? wiSync["dir"]?.stringValue
+      config.workItemsSync = WorkItemsSyncConfig(
+        enabled: wiSync["enabled"]?.boolValue ?? (dir != nil && !(dir?.isEmpty ?? true)),
+        directory: dir,
+        filename: wiSync["filename"]?.stringValue ?? "arisoo-work-items.md"
       )
     }
 

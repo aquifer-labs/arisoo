@@ -52,13 +52,25 @@ public struct MCPAccessProfile: Sendable, Codable, Equatable {
     "arisoo_ingest_upsert",
   ]
 
+  public static let openbotReadTools: [String] = [
+    "arisoo_plugins_list",
+    "arisoo_openbot_overview",
+    "arisoo_openbot_agents",
+    "arisoo_openbot_routines",
+    "arisoo_openbot_runs",
+    "arisoo_openbot_threads",
+    "arisoo_openbot_pending",
+    "arisoo_openbot_mcp_list",
+    "arisoo_openbot_catalog",
+  ]
+
   public static let opsReadOnlyTools: [String] = [
     "arisoo_catalog",
     "arisoo_freshness",
     "arisoo_lineage",
     "arisoo_runs",
     "arisoo_sources",
-  ]
+  ] + openbotReadTools
 
   public static let wikiReadTools: [String] = [
     "arisoo_wiki_search",
@@ -77,6 +89,17 @@ public struct MCPAccessProfile: Sendable, Codable, Equatable {
     "arisoo_connector_inspect",
     "arisoo_connector_routine_update",
     "arisoo_ingest_approve",
+    "arisoo_plugin_pin",
+    "arisoo_openbot_send_message",
+    "arisoo_openbot_answer_prompt",
+    "arisoo_openbot_answer_approval",
+    "arisoo_openbot_routine_create",
+    "arisoo_openbot_routine_update",
+    "arisoo_openbot_routine_delete",
+    "arisoo_openbot_agent_settings",
+    "arisoo_openbot_agent_instructions",
+    "arisoo_openbot_mcp_acl_set",
+    "arisoo_openbot_mcp_test",
   ]
 
   public static let authorTools: [String] = Array(
@@ -109,6 +132,7 @@ public struct MCPAccessProfile: Sendable, Codable, Equatable {
     "data_readonly": dataReadOnlyTools,
     "data_readwrite": dataReadWriteTools,
     "ops_readonly": opsReadOnlyTools,
+    "openbot_readonly": openbotReadTools,
     "wiki_readonly": wikiReadTools,
     "author": authorTools,
     "admin": adminOnlyTools,

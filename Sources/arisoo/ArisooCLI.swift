@@ -34,7 +34,7 @@ struct ArisooCLI {
       case "mcp":
         try await MCPCommand.run(args: rest)
       case "plugin":
-        try PluginCommand.run(args: rest)
+        try await PluginCommand.run(args: rest)
       case "ui":
         try await runUI(args: rest)
       case "daemon":

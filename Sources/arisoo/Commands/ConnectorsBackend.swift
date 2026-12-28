@@ -1,6 +1,7 @@
 import ArisooConnectors
 import ArisooCore
 import ArisooMCP
+import ArisooOrchestrator
 import ArisooWeb
 import Foundation
 
@@ -78,6 +79,225 @@ extension LiveMCPBackend {
       callerRole: callerRole
     )
     return try encodeConnectorJSON(updated)
+  }
+
+  private func resolveOpenBotConnector(_ explicitID: String?) throws -> any AgentRuntimeConnector {
+    if let explicitID, !explicitID.isEmpty {
+      guard let c = connectorRegistry.connector(id: explicitID) else {
+        throw ArisooError.notFound("Connector '\(explicitID)' is not configured or enabled.")
+      }
+      return c
+    }
+    let all = connectorRegistry.all()
+    if let ob = all.first(where: { $0.kind == .openbot }) { return ob }
+    guard let first = all.first else {
+      throw ArisooError.notFound("No connectors configured in arisoo.toml.")
+    }
+    return first
+  }
+
+  func pluginsList() async throws -> JSONValue {
+    let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+      .appendingPathComponent("runs.sqlite3").path
+    let ledger = try RunLedger(path: ledgerPath)
+    let vars = try await ledger.listVariables()
+    let rawPinned = vars.first(where: { $0.key == ArisooPluginRegistry.pinnedVariableKey })?.value
+    let pinnedIDs = ArisooPluginRegistry.parsePinnedIDs(from: rawPinned)
+    let statuses = await connectorRegistry.statuses()
+    let connectorsPayload = JSONValue.object(["connectors": (try? encodeConnectorJSON(statuses)) ?? .array([])])
+    let graphify = (try? await graphifyContext(query: nil, nodeID: nil, limit: 1)) ?? .object(["available": .bool(false)])
+    return .object([
+      "plugins": ArisooPluginRegistry.buildCatalog(
+        pinnedIDs: pinnedIDs,
+        connectorsPayload: connectorsPayload,
+        graphifyPayload: graphify,
+        unlocked: true
+      ),
+      "pinnedIds": .array(pinnedIDs.sorted().map(JSONValue.string)),
+    ])
+  }
+
+  func pluginPin(id: String, pinned: Bool) async throws -> JSONValue {
+    let normalized = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard ArisooPluginRegistry.knownPluginIDs.contains(normalized) else {
+      throw ArisooError.invalidData("Unknown plugin id '\(id)'.")
+    }
+    let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+      .appendingPathComponent("runs.sqlite3").path
+    let ledger = try RunLedger(path: ledgerPath)
+    let vars = try await ledger.listVariables()
+    let rawPinned = vars.first(where: { $0.key == ArisooPluginRegistry.pinnedVariableKey })?.value
+    var pinnedIDs = ArisooPluginRegistry.parsePinnedIDs(from: rawPinned)
+    if pinned { pinnedIDs.insert(normalized) } else { pinnedIDs.remove(normalized) }
+    try await ledger.setVariable(
+      key: ArisooPluginRegistry.pinnedVariableKey,
+      value: ArisooPluginRegistry.encodePinnedIDs(pinnedIDs),
+      description: "Pinned Arisoo UI rail plugins"
+    )
+    return .object([
+      "ok": .bool(true),
+      "id": .string(normalized),
+      "pinned": .bool(pinned),
+      "pinnedIds": .array(pinnedIDs.sorted().map(JSONValue.string)),
+    ])
+  }
+
+  func openbotRead(tool: String, arguments: [String: JSONValue]) async throws -> JSONValue {
+    let connector = try resolveOpenBotConnector(arguments["connector_id"]?.stringValue)
+    switch tool {
+    case "arisoo_openbot_overview":
+      return try encodeConnectorJSON(await connector.overview())
+    case "arisoo_openbot_agents":
+      return try encodeConnectorJSON(await connector.listAgents())
+    case "arisoo_openbot_routines":
+      return try encodeConnectorJSON(await connector.listRoutines(agentID: arguments["agent_id"]?.stringValue))
+    case "arisoo_openbot_runs":
+      let limit = max(1, min(arguments["limit"]?.intValue ?? 50, 200))
+      return try encodeConnectorJSON(await connector.listRuns(
+        routineID: arguments["routine_id"]?.stringValue,
+        agentID: arguments["agent_id"]?.stringValue,
+        limit: limit
+      ))
+    case "arisoo_openbot_threads":
+      let limit = max(1, min(arguments["limit"]?.intValue ?? 30, 100))
+      return try encodeConnectorJSON(await connector.listThreads(
+        agentID: arguments["agent_id"]?.stringValue,
+        limit: limit
+      ))
+    case "arisoo_openbot_pending":
+      guard let agentID = arguments["agent_id"]?.stringValue, !agentID.isEmpty else {
+        throw ArisooError.invalidData("Expected 'agent_id'.")
+      }
+      return try await connector.listPending(agentID: agentID)
+    case "arisoo_openbot_mcp_list":
+      return try encodeConnectorJSON(await connector.listMCPServers())
+    case "arisoo_openbot_catalog":
+      return try encodeConnectorJSON(await connector.modelCatalog())
+    default:
+      throw ArisooError.invalidData("Unknown OpenBot read tool '\(tool)'.")
+    }
+  }
+
+  func openbotWrite(
+    tool: String,
+    arguments: [String: JSONValue],
+    callerRole: MCPAccessMode
+  ) async throws -> JSONValue {
+    let connector = try resolveOpenBotConnector(arguments["connector_id"]?.stringValue)
+    switch tool {
+    case "arisoo_openbot_send_message":
+      guard let agentID = arguments["agent_id"]?.stringValue,
+        let text = arguments["text"]?.stringValue
+      else { throw ArisooError.invalidData("Expected 'agent_id' and 'text'.") }
+      return try await connector.sendAgentMessage(
+        agentID: agentID,
+        text: text,
+        clientMessageID: arguments["client_message_id"]?.stringValue,
+        callerRole: callerRole
+      )
+    case "arisoo_openbot_answer_prompt":
+      guard let agentID = arguments["agent_id"]?.stringValue,
+        let requestID = arguments["request_id"]?.stringValue,
+        let rawAnswers = arguments["answers"]?.objectValue
+      else { throw ArisooError.invalidData("Expected 'agent_id', 'request_id', and 'answers'.") }
+      var answers: [String: [String]] = [:]
+      for (k, v) in rawAnswers {
+        if let arr = v.arrayValue {
+          answers[k] = arr.compactMap(\.stringValue)
+        } else if let s = v.stringValue {
+          answers[k] = [s]
+        }
+      }
+      return try await connector.answerPrompt(
+        agentID: agentID, requestID: requestID, answers: answers, callerRole: callerRole
+      )
+    case "arisoo_openbot_answer_approval":
+      guard let agentID = arguments["agent_id"]?.stringValue,
+        let requestID = arguments["request_id"]?.stringValue,
+        let decision = arguments["decision"]?.stringValue
+      else { throw ArisooError.invalidData("Expected 'agent_id', 'request_id', and 'decision'.") }
+      return try await connector.answerApproval(
+        agentID: agentID, requestID: requestID, decision: decision, callerRole: callerRole
+      )
+    case "arisoo_openbot_routine_create":
+      guard let agentID = arguments["agent_id"]?.stringValue,
+        let name = arguments["name"]?.stringValue,
+        let instruction = arguments["instruction"]?.stringValue,
+        let schedule = arguments["schedule"]
+      else { throw ArisooError.invalidData("Expected 'agent_id', 'name', 'instruction', and 'schedule'.") }
+      return try encodeConnectorJSON(await connector.createRoutine(
+        agentID: agentID,
+        create: ConnectorRoutineCreate(
+          name: name,
+          instruction: instruction,
+          schedule: schedule,
+          active: arguments["active"]?.boolValue ?? true,
+          timezone: arguments["timezone"]?.stringValue
+        ),
+        callerRole: callerRole
+      ))
+    case "arisoo_openbot_routine_update":
+      guard let agentID = arguments["agent_id"]?.stringValue,
+        let routineID = arguments["routine_id"]?.stringValue
+      else { throw ArisooError.invalidData("Expected 'agent_id' and 'routine_id'.") }
+      return try encodeConnectorJSON(await connector.updateRoutine(
+        agentID: agentID,
+        routineID: routineID,
+        update: ConnectorRoutineUpdate(
+          name: arguments["name"]?.stringValue,
+          instruction: arguments["instruction"]?.stringValue,
+          active: arguments["active"]?.boolValue,
+          timezone: arguments["timezone"]?.stringValue,
+          schedule: arguments["schedule"]
+        ),
+        callerRole: callerRole
+      ))
+    case "arisoo_openbot_routine_delete":
+      guard let agentID = arguments["agent_id"]?.stringValue,
+        let routineID = arguments["routine_id"]?.stringValue
+      else { throw ArisooError.invalidData("Expected 'agent_id' and 'routine_id'.") }
+      try await connector.deleteRoutine(agentID: agentID, routineID: routineID, callerRole: callerRole)
+      return .object(["ok": .bool(true), "deleted": .string(routineID)])
+    case "arisoo_openbot_agent_settings":
+      guard let agentID = arguments["agent_id"]?.stringValue else {
+        throw ArisooError.invalidData("Expected 'agent_id'.")
+      }
+      return try await connector.updateAgentSettings(
+        agentID: agentID,
+        update: ConnectorAgentSettingsUpdate(
+          model: arguments["model"]?.stringValue,
+          provider: arguments["provider"]?.stringValue,
+          reasoningEffort: arguments["reasoning_effort"]?.stringValue,
+          providerAccountId: arguments["provider_account_id"]?.stringValue
+        ),
+        callerRole: callerRole
+      )
+    case "arisoo_openbot_agent_instructions":
+      guard let agentID = arguments["agent_id"]?.stringValue else {
+        throw ArisooError.invalidData("Expected 'agent_id'.")
+      }
+      if let text = arguments["text"]?.stringValue {
+        return try encodeConnectorJSON(await connector.setAgentInstructions(
+          agentID: agentID, text: text, callerRole: callerRole
+        ))
+      }
+      return try encodeConnectorJSON(await connector.getAgentInstructions(agentID: agentID))
+    case "arisoo_openbot_mcp_acl_set":
+      guard let serverID = arguments["server_id"]?.stringValue,
+        let everyone = arguments["everyone"]?.stringValue
+      else { throw ArisooError.invalidData("Expected 'server_id' and 'everyone'.") }
+      let agents = arguments["agents"]?.arrayValue?.compactMap(\.stringValue) ?? []
+      return try encodeConnectorJSON(await connector.updateMCPAccess(
+        serverID: serverID, everyone: everyone, agents: agents, callerRole: callerRole
+      ))
+    case "arisoo_openbot_mcp_test":
+      guard let serverID = arguments["server_id"]?.stringValue else {
+        throw ArisooError.invalidData("Expected 'server_id'.")
+      }
+      return try encodeConnectorJSON(await connector.testMCPServer(serverID: serverID))
+    default:
+      throw ArisooError.invalidData("Unknown OpenBot write tool '\(tool)'.")
+    }
   }
 }
 
@@ -297,7 +517,29 @@ extension LiveWebBackend {
   }
 
   func connectorGetPending(id: String, agentID: String) async throws -> JSONValue {
-    try await resolveConnector(id).getPending(agentID: agentID)
+    try await resolveConnector(id).listPending(agentID: agentID)
+  }
+
+  func connectorAnswerPrompt(
+    id: String, agentID: String, requestID: String, answers: [String: [String]]
+  ) async throws -> JSONValue {
+    try await resolveConnector(id).answerPrompt(
+      agentID: agentID,
+      requestID: requestID,
+      answers: answers,
+      callerRole: .admin
+    )
+  }
+
+  func connectorAnswerApproval(
+    id: String, agentID: String, requestID: String, decision: String
+  ) async throws -> JSONValue {
+    try await resolveConnector(id).answerApproval(
+      agentID: agentID,
+      requestID: requestID,
+      decision: decision,
+      callerRole: .admin
+    )
   }
 
   func connectorClearAgentContext(id: String, agentID: String) async throws -> JSONValue {

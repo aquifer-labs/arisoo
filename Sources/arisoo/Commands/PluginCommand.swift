@@ -1,4 +1,6 @@
 import ArisooCore
+import ArisooOrchestrator
+import ArisooWeb
 import Foundation
 
 /// Installs, inspects, and uninstalls the unified multi-harness Arisoo plugin bundle.
@@ -154,10 +156,10 @@ public enum PluginCommand {
     ])
   }
 
-  static func run(args: [String]) throws {
+  static func run(args: [String]) async throws {
     guard let sub = args.first else {
       throw ArisooError.invalidConfig(
-        "Usage: arisoo plugin <install|status|uninstall> [--harness agy|claude|codex|pi|openbot|all] [--profile name] [--config path] [--dry-run] [--json]"
+        "Usage: arisoo plugin <list|status|pin|unpin|install|uninstall> [id] [--harness agy|claude|codex|pi|openbot|all] [--profile name] [--config path] [--dry-run] [--json]"
       )
     }
     let rest = Array(args.dropFirst())
@@ -167,6 +169,67 @@ public enum PluginCommand {
       ?? defaultPluginSourceDirectory()
 
     switch sub {
+    case "list":
+      let config = try ArisooCLI.loadConfig(from: rest)
+      let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+        .appendingPathComponent("runs.sqlite3").path
+      let ledger = try RunLedger(path: ledgerPath)
+      let vars = try await ledger.listVariables()
+      let rawPinned = vars.first(where: { $0.key == ArisooPluginRegistry.pinnedVariableKey })?.value
+      let pinnedIDs = ArisooPluginRegistry.parsePinnedIDs(from: rawPinned)
+      let items: [JSONValue] = ArisooPluginRegistry.knownPluginIDs.map { pid in
+        .object([
+          "id": .string(pid),
+          "pinned": .bool(pinnedIDs.contains(pid)),
+          "defaultPinned": .bool(ArisooPluginRegistry.defaultPinnedIDs.contains(pid)),
+        ])
+      }
+      if asJSON {
+        print(try JSONValue.object(["plugins": .array(items), "pinnedIds": .array(pinnedIDs.sorted().map(JSONValue.string))]).jsonString(prettyPrinted: true))
+      } else {
+        for pid in ArisooPluginRegistry.knownPluginIDs {
+          print("\(pid)\t\(pinnedIDs.contains(pid) ? "pinned" : "unpinned")")
+        }
+      }
+
+    case "pin", "unpin":
+      guard let rawID = rest.first(where: { !$0.hasPrefix("-") }),
+        !rawID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      else {
+        throw ArisooError.invalidConfig("Usage: arisoo plugin \(sub) <id> [--config path] [--json]")
+      }
+      let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      guard ArisooPluginRegistry.knownPluginIDs.contains(normalized) else {
+        throw ArisooError.invalidData(
+          "Unknown plugin id '\(rawID)'. Known plugins: \(ArisooPluginRegistry.knownPluginIDs.joined(separator: ", "))."
+        )
+      }
+      let config = try ArisooCLI.loadConfig(from: rest)
+      let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+        .appendingPathComponent("runs.sqlite3").path
+      let ledger = try RunLedger(path: ledgerPath)
+      let vars = try await ledger.listVariables()
+      let rawPinned = vars.first(where: { $0.key == ArisooPluginRegistry.pinnedVariableKey })?.value
+      var pinnedIDs = ArisooPluginRegistry.parsePinnedIDs(from: rawPinned)
+      let pin = (sub == "pin")
+      if pin { pinnedIDs.insert(normalized) } else { pinnedIDs.remove(normalized) }
+      try await ledger.setVariable(
+        key: ArisooPluginRegistry.pinnedVariableKey,
+        value: ArisooPluginRegistry.encodePinnedIDs(pinnedIDs),
+        description: "Pinned Arisoo UI rail plugins"
+      )
+      let out = JSONValue.object([
+        "ok": .bool(true),
+        "id": .string(normalized),
+        "pinned": .bool(pin),
+        "pinnedIds": .array(pinnedIDs.sorted().map(JSONValue.string)),
+      ])
+      if asJSON {
+        print(try out.jsonString(prettyPrinted: true))
+      } else {
+        print("\(normalized)\t\(pin ? "pinned" : "unpinned")")
+      }
+
     case "status":
       let report = statusReport(pluginSource: sourceDir)
       if asJSON {
@@ -297,7 +360,7 @@ public enum PluginCommand {
       }
 
     default:
-      throw ArisooError.invalidConfig("Unknown plugin subcommand '\(sub)'. Use: install, status, uninstall.")
+      throw ArisooError.invalidConfig("Unknown plugin subcommand '\(sub)'. Use: list, status, pin, unpin, install, uninstall.")
     }
   }
 

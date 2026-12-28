@@ -203,7 +203,8 @@ struct ArisooWebServerTests {
     #expect((trr as? HTTPURLResponse)?.statusCode == 200)
     let trObj = try JSONValue.parse(data: trd).objectValue
     #expect(trObj?["available"]?.boolValue == false)
-    #expect(trObj?["reason"]?.stringValue == "local_translator_offline")
+    #expect(trObj?["reason"]?.stringValue == "translator_unavailable")
+    #expect(trObj?["detectedLang"]?.stringValue == "en")
 
     // 7. Verify v0.5.5 OpenBot catalog & MCP ACL/test routes.
     let (catD, catR) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/api/connectors/openbot/catalog")!)

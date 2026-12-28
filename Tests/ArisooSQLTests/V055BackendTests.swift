@@ -208,16 +208,20 @@ struct V055BackendTests {
 
     let cache = try MemoryTranslationCache(
       sqlitePath: sqlitePath,
-      endpoints: [MemoryTranslationCache.LocalEndpoint(name: "offline", baseURL: URL(string: "http://127.0.0.1:1")!)]
+      endpoints: [MemoryTranslationCache.LocalEndpoint(name: "offline", baseURL: URL(string: "http://127.0.0.1:1")!)],
+      geminiAPIKeyFile: "/nonexistent/test-gemini.key",
+      session: makeV055Session()
     )
+    V055MockURLProtocol.reset { _ in throw URLError(.cannotConnectToHost) }
 
     let miss = try await cache.translate(nodeId: "mem-1", lang: "ru", title: "Hello", content: "World")
     #expect(miss.available == false)
     #expect(miss.cached == false)
-    #expect(miss.reason == "local_translator_offline")
+    #expect(miss.reason == "translator_unavailable")
     #expect(miss.title == "Hello")
 
-    try await cache.store(nodeId: "mem-1", lang: "ru", title: "Привет", content: "Мир")
+    let hash = MemoryTranslationCache.contentHash(title: "Hello", content: "World")
+    try await cache.store(nodeId: "mem-1", lang: "ru", title: "Привет", content: "Мир", contentHash: hash, provider: "test")
     let hit = try await cache.translate(nodeId: "mem-1", lang: "ru", title: "Hello", content: "World")
     #expect(hit.available == true)
     #expect(hit.cached == true)
