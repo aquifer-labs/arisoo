@@ -254,7 +254,10 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
         default:
           break
         }
-        if !FileMemoryStore.matchesTier(wantTier, tier: entry.tier, trustTier: entry.trustTier, isDream: entry.isDream) {
+        if !FileMemoryStore.matchesTier(
+          wantTier, tier: entry.tier, trustTier: entry.trustTier,
+          okfTier: entry.okfTier, isDream: entry.isDream
+        ) {
           continue
         }
         if r.usedTextFallback || !wantTrim.isEmpty {
@@ -1338,7 +1341,8 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let body = JSONValue.object([
       "limit": .integer(200),
       "with_payload": .array([
-        .string("tier"), .string("is_dream"), .string("tags"), .string("metadata"),
+        .string("tier"), .string("okf_tier"), .string("trust_tier"),
+        .string("is_dream"), .string("tags"), .string("metadata"),
         .string("entity_kind"), .string("kind"), .string("node_id"),
       ]),
       "with_vector": .bool(false),
@@ -1366,13 +1370,18 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
           Self.isMemoryPlanePoint(rawID: rawID, payload: payload)
         else { continue }
         sampled += 1
-        let tier = payload["tier"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let tier, !tier.isEmpty { tiers[tier, default: 0] += 1 }
         let meta = payload["metadata"]?.objectValue
+        let okfTier = payload["okf_tier"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+          ?? meta?["okf_tier"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tier = payload["tier"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trustTier = payload["trust_tier"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bucketTier = [okfTier, tier, trustTier].compactMap { $0 }.first { !$0.isEmpty }
+        if let bucketTier { tiers[bucketTier, default: 0] += 1 }
         let tags = payload["tags"]?.arrayValue?.compactMap(\.stringValue) ?? []
         let isDream = payload["is_dream"]?.boolValue == true
           || meta?["is_dream"]?.boolValue == true
           || tier?.lowercased() == "dream"
+          || okfTier?.lowercased() == "dream"
           || tags.contains { $0.lowercased() == "dream" }
         if isDream { dreams += 1 }
       }
@@ -1490,17 +1499,35 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     else { return nil }
     switch raw {
     case "t0", "l0":
-      return ["t0", "T0", "l0", "l0-raw", "raw", "ephemeral", "scratch"]
+      return [
+        "t0", "T0", "t0_raw", "T0_raw", "t0_ephemeral", "T0_ephemeral",
+        "t0_working", "T0_working", "l0", "l0-raw", "raw", "ephemeral", "scratch",
+      ]
     case "t1", "l1":
-      return ["t1", "T1", "l1", "l1-atom", "working", "short_term", "session"]
+      return [
+        "t1", "T1", "t1_atom", "T1_atom", "t1_short_term", "T1_short_term",
+        "t1_working", "T1_working", "l1", "l1-atom", "working", "short_term", "session",
+      ]
     case "t2", "l2":
-      return ["t2", "T2", "l2", "l2-scenario", "long_term", "episodic", "semantic", "dream"]
+      return [
+        "t2", "T2", "t2_scenario", "T2_scenario", "t2_long_term", "T2_long_term",
+        "t2_episodic", "T2_episodic", "t2_semantic", "T2_semantic",
+        "l2", "l2-scenario", "long_term", "episodic", "semantic", "dream",
+      ]
     case "t3", "l3":
-      return ["t3", "T3", "l3", "l3-concept", "l3-okf", "okf", "verified", "procedural", "canonical"]
+      return [
+        "t3", "T3", "t3_canonical", "T3_canonical", "t3_okf", "T3_okf",
+        "t3_project", "T3_project", "t3_verified", "T3_verified",
+        "l3", "l3-concept", "l3-project", "l3-okf", "okf", "verified", "procedural", "canonical",
+      ]
     case "t4", "l4":
-      return ["t4", "T4", "l4", "archived", "cold", "evicted"]
+      return [
+        "t4", "T4", "t4_cold", "T4_cold", "t4_archived", "T4_archived",
+        "t4_evicted", "T4_evicted", "l4", "archived", "cold", "evicted",
+      ]
     default:
-      return [raw]
+      let trimmed = requested!.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed == raw ? [raw] : [raw, trimmed]
     }
   }
 
@@ -1599,6 +1626,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       let arr = JSONValue.array(tierValues.map(JSONValue.string))
       must.append(.object([
         "should": .array([
+          .object(["key": .string(QdrantField.okfTier), "match": .object(["any": arr])]),
           .object(["key": .string("tier"), "match": .object(["any": arr])]),
           .object(["key": .string("trust_tier"), "match": .object(["any": arr])]),
         ]),
@@ -1761,6 +1789,9 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       return nil
     }()
     let okfType = payload["okf_type"]?.stringValue ?? metaObj?["okf_type"]?.stringValue
+    let okfTier = payload[QdrantField.okfTier]?.stringValue
+      ?? metaObj?[QdrantField.okfTier]?.stringValue
+      ?? extDict?[QdrantField.okfTier]?.stringValue
     let trustTier = payload["trust_tier"]?.stringValue ?? extDict?["trust_tier"]?.stringValue
     let staleAfter = payload["stale_after"]?.stringValue ?? extDict?["stale_after"]?.stringValue
     let expiresAt = payload["expires_at"]?.stringValue ?? extDict?["expires_at"]?.stringValue
@@ -1815,6 +1846,7 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       supersedesID: supersedesID,
       relations: relations,
       okfType: okfType,
+      okfTier: okfTier,
       trustTier: trustTier,
       staleAfter: staleAfter,
       expiresAt: expiresAt,

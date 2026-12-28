@@ -5433,5 +5433,45 @@ enum EmbeddedUIStyles {
     @media (prefers-reduced-motion: reduce) {
       .ob-waiting-dot { animation: none; }
     }
+    .mem-provider-switcher {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: nowrap;
+      flex-shrink: 0;
+    }
+    .mem-provider-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .mem-provider-pill.active {
+      border-color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
+    }
+    .mem-provider-rec {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--accent) 18%, transparent);
+      color: var(--accent);
+    }
+    .sched-status-card .sched-meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
     """#
 }

@@ -41,13 +41,15 @@ public struct MemoryTranslationResponse: Sendable, Codable, Equatable {
 /// Zero-bloat SQLite-backed RU/EN translation cache storing UI-only translations in `state/runs.sqlite3`.
 /// Never mutates Qdrant. Provider chain:
 /// 1. Native Unicode Cyrillic/Latin check (`already_in_target_language`).
-/// 2. Local OpenAI-compatible endpoints (`127.0.0.1:1234`, `127.0.0.1:8080`, `127.0.0.1:11434`).
-/// 3. Optional Google AI Studio REST API (`gemini-2.5-flash-lite`) via key file only (never logged).
+/// 2. Local OpenAI-compatible endpoints (`127.0.0.1:8080` arisoo-mlx first, then `127.0.0.1:1234`, `127.0.0.1:11434`).
+/// 3. Optional Google AI Studio REST API (`gemini-3.5-flash-lite`) via key file only (never logged).
 public actor MemoryTranslationCache {
   private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
   public static let defaultGeminiModel = "gemini-3.5-flash-lite"
   public static let fallbackGeminiModels = ["gemini-3.5-flash-lite", "gemini-flash-lite-latest"]
   public static let defaultGeminiKeyFile = "~/.config/piaduct/secrets/google-openbot-home.key"
+  /// 45s accommodates cold local `arisoo-mlx` Gemma 4 E4B load (~14s) so translation stays $0.
+  public static let localRequestTimeoutSeconds: TimeInterval = 45
 
   public struct LocalEndpoint: Sendable {
     public let name: String
@@ -60,8 +62,8 @@ public actor MemoryTranslationCache {
   }
 
   public static let defaultEndpoints: [LocalEndpoint] = [
-    LocalEndpoint(name: "lmstudio", baseURL: URL(string: "http://127.0.0.1:1234")!),
     LocalEndpoint(name: "mlx", baseURL: URL(string: "http://127.0.0.1:8080")!),
+    LocalEndpoint(name: "lmstudio", baseURL: URL(string: "http://127.0.0.1:1234")!),
     LocalEndpoint(name: "ollama", baseURL: URL(string: "http://127.0.0.1:11434")!),
   ]
 
@@ -98,8 +100,8 @@ public actor MemoryTranslationCache {
       self.session = session
     } else {
       let cfg = URLSessionConfiguration.ephemeral
-      cfg.timeoutIntervalForRequest = 15
-      cfg.timeoutIntervalForResource = 20
+      cfg.timeoutIntervalForRequest = Self.localRequestTimeoutSeconds
+      cfg.timeoutIntervalForResource = Self.localRequestTimeoutSeconds + 15
       self.session = URLSession(configuration: cfg)
     }
 
@@ -430,14 +432,14 @@ public actor MemoryTranslationCache {
     }
 
     let targetLanguage = lang == "ru" ? "Russian" : "English"
-    let systemPrompt = "You are a precise technical translator. Translate title and content to \(targetLanguage). Preserve code, paths, identifiers, URLs, and Jira/task keys verbatim. Reply ONLY with compact JSON: {\"title\":\"...\",\"content\":\"...\"}."
+    let systemPrompt = "You are a precise technical translator. Translate BOTH \"title\" and \"content\" to \(targetLanguage) (do not leave \"title\" untranslated). Preserve code, paths, identifiers, URLs, and Jira/task keys verbatim. Reply ONLY with compact JSON: {\"title\":\"...\",\"content\":\"...\"}."
     let userPayload = (try? JSONEncoder().encode(["title": title, "content": content]))
       .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
 
     let chatURL = endpoint.baseURL.appendingPathComponent("v1/chat/completions")
     var req = URLRequest(url: chatURL)
     req.httpMethod = "POST"
-    req.timeoutInterval = 8
+    req.timeoutInterval = Self.localRequestTimeoutSeconds
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     let bodyObj: [String: Any] = [
       "model": modelID,

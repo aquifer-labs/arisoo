@@ -24,6 +24,8 @@ public protocol ArisooWebBackend: Sendable {
   var sharedCatalogAlias: String { get }
   var executor: any QueryExecutor { get }
   var memoryStore: (any MemoryStoreProvider)? { get }
+  var memoryProviderRegistry: MemoryProviderRegistry? { get }
+  func artesianSchedulerStatus() async -> ArtesianSchedulerStatus?
   var privateMemoryCollections: [String] { get }
   var privateSessionDefaultOpen: Bool { get }
   var artesianTelemetryDirectory: URL { get }
@@ -271,6 +273,8 @@ public enum ArisooPluginRegistry {
 public extension ArisooWebBackend {
   var sharedCatalogAlias: String { "lake" }
   var memoryStore: (any MemoryStoreProvider)? { nil }
+  var memoryProviderRegistry: MemoryProviderRegistry? { nil }
+  func artesianSchedulerStatus() async -> ArtesianSchedulerStatus? { nil }
   var privateMemoryCollections: [String] { [] }
   var privateSessionDefaultOpen: Bool { false }
   var artesianTelemetryDirectory: URL { ArtesianTelemetryReader.defaultDirectory }

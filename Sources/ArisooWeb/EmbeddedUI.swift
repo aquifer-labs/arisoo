@@ -116,6 +116,8 @@ enum EmbeddedUI {
               </div>
             </div>
 
+            <div id="home-catalog-banner" class="obs-subtitle-banner" hidden></div>
+
             <div>
               <div class="sec-row">
                 <h2>Needs Attention</h2>
@@ -317,6 +319,7 @@ enum EmbeddedUI {
           <div class="assets-center">
             <div class="capsule-bar mem-header-bar">
               <div class="mem-header-row mem-header-row-1">
+                <div id="mem-provider-switcher" class="mem-provider-switcher" hidden aria-label="Memory provider"></div>
                 <div class="capsule-group glass seg obs-view-seg" id="mem-view-mode" role="group" aria-label="Knowledge observatory view">
                   <button type="button" class="cap-btn active" data-view="graph">Graph</button>
                   <button type="button" class="cap-btn" data-view="wiki">Wiki</button>

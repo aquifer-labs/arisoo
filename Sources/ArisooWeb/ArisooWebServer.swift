@@ -555,8 +555,42 @@ private struct HTTPRequest {
       case "/api/mcp/profiles":
         try require("GET")
         return try await .json(backend.listMCPProfiles())
+      case WebRoute.memoryProviders:
+        try require("GET")
+        if let registry = backend.memoryProviderRegistry {
+          let descriptors = await registry.listDescriptors()
+          return try .json(JSONValue.object([
+            "active": .string(registry.defaultProviderID),
+            "providers": try JSONValue.from(descriptors),
+          ]))
+        }
+        guard let memory = backend.memoryStore else {
+          return try .json(JSONValue.object([
+            "active": .null,
+            "providers": .array([]),
+          ]))
+        }
+        let fallbackCaps = MemoryProviderCapabilities(
+          graph: true, workItems: true, dreams: true, okfTiers: true, timeline: true, write: true
+        )
+        let fallbackDesc = MemoryProviderDescriptor(
+          id: "default",
+          kind: "default",
+          displayName: "Default Memory",
+          recommended: true,
+          isDefault: true,
+          available: true,
+          capabilities: fallbackCaps,
+          collections: memory.configuredCollections
+        )
+        return try .json(JSONValue.object([
+          "active": .string(fallbackDesc.id),
+          "providers": try JSONValue.from([fallbackDesc]),
+        ]))
       case "/api/memory/status":
         try require("GET")
+        let selectedProvider = resolveMemoryProvider(queryItems: queryItems, using: backend)
+        let memory = selectedProvider?.store ?? backend.memoryStore
         let priv = backend.privateMemoryCollections
         let hasFull = await hasPrivateAccess(using: backend)
         let settings = await backend.privateSessionSettings()
@@ -564,10 +598,11 @@ private struct HTTPRequest {
           ? Set(settings.keptOpenCollections).intersection(priv)
           : Set<String>()
         let effectiveLocked = (priv.isEmpty || hasFull) ? [] : priv.filter { !kept.contains($0) }
-        let configured = backend.memoryStore?.configuredCollections ?? []
+        let configured = memory?.configuredCollections ?? []
         let hint = await backend.memoryUnlockHint()
         var obj: [String: JSONValue] = [
-          "available": .bool(backend.memoryStore != nil),
+          "available": .bool(memory != nil),
+          "provider": selectedProvider.map { .string($0.id) } ?? .null,
           "unlocked": .bool(priv.isEmpty || effectiveLocked.isEmpty),
           "defaultOpen": .bool(backend.privateSessionDefaultOpen),
           "manuallyLocked": .bool(cookieValue(named: ArisooConstants.memoryLockedCookieName) == "1"),
@@ -576,20 +611,28 @@ private struct HTTPRequest {
           "lockedCollections": .array(effectiveLocked.map(JSONValue.string)),
           "keptOpenCollections": .array(Array(kept).sorted().map(JSONValue.string)),
           "keepOpenEnabled": .bool(settings.keepOpenEnabled),
-          "supportsLinkAndRetract": .bool(backend.memoryStore?.supportsLinkAndRetract ?? false),
+          "supportsLinkAndRetract": .bool(memory?.supportsLinkAndRetract ?? false),
         ]
+        if let caps = selectedProvider?.capabilities {
+          obj["capabilities"] = try JSONValue.from(caps)
+        }
         if let hint { obj["unlock_hint"] = hint }
         return try .json(JSONValue.object(obj))
       case "/api/memory":
         try require("GET")
-        guard let memory = backend.memoryStore else {
-          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
-        }
+        let (provider, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
         let access = await memoryAccess(using: backend, store: memory)
         let namespace = queryItems.first { $0.name == "namespace" }?.value
         let tag = queryItems.first { $0.name == "tag" }?.value
         let recordKind = queryItems.first { $0.name == "record_kind" }?.value
         let tier = queryItems.first { $0.name == "tier" || $0.name == "okf_tier" }?.value
+        if let tier, !tier.isEmpty, let caps = provider?.capabilities, !caps.okfTiers {
+          return try .json(MemoryPageEnvelope(
+            items: [], total: 0, hasMore: false,
+            collections: access.allowed ?? memory.configuredCollections,
+            unlocked: access.unlocked, lockedCollections: access.locked
+          ))
+        }
         let query = queryItems.first { $0.name == "q" }?.value ?? ""
         let archivedFlag = queryItems.first { $0.name == "archived" }?.value
         let state = queryItems.first { $0.name == "state" }?.value
@@ -627,9 +670,7 @@ private struct HTTPRequest {
         ))
       case "/api/memory/nodes":
         try require("GET")
-        guard let memory = backend.memoryStore else {
-          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
-        }
+        let (provider, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
         let access = await memoryAccess(using: backend, store: memory)
         let requestedCols = queryItems.first { $0.name == "collection" }?.value
           .flatMap { $0.isEmpty ? nil : [$0] }
@@ -639,6 +680,13 @@ private struct HTTPRequest {
         let scopedCols = access.intersect(requestedCols)
         let namespace = queryItems.first { $0.name == "namespace" }?.value
         let tier = queryItems.first { $0.name == "tier" || $0.name == "okf_tier" }?.value
+        if let tier, !tier.isEmpty, let caps = provider?.capabilities, !caps.okfTiers {
+          return try .json(MemoryPageEnvelope(
+            items: [], total: 0, hasMore: false,
+            collections: access.allowed ?? memory.configuredCollections,
+            unlocked: access.unlocked, lockedCollections: access.locked
+          ))
+        }
         let q = queryItems.first { $0.name == "q" }?.value ?? ""
         let state = queryItems.first { $0.name == "state" }?.value ?? "all"
         let limit = max(1, min(queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 50, 250))
@@ -656,12 +704,21 @@ private struct HTTPRequest {
         ))
       case "/api/memory/timeline", "/api/memory/lifecycle":
         try require("GET")
-        guard let memory = backend.memoryStore else {
-          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
-        }
+        let (provider, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
         let access = await memoryAccess(using: backend, store: memory)
+        if let caps = provider?.capabilities, !caps.timeline {
+          return try .json(JSONValue.object([
+            "available": .bool(false),
+            "total": .integer(0),
+            "redacted": .bool(!access.unlocked),
+            "by_action": .object([:]),
+            "by_reason": .object([:]),
+            "events": .array([]),
+            "recent": .array([]),
+          ]))
+        }
         let limit = max(1, min(queryItems.first { $0.name == "limit" }?.value.flatMap(Self.decimal) ?? 50, 100))
-        let telemetryDir = backend.artesianTelemetryDirectory
+        let telemetryDir = provider?.telemetryDirectory() ?? backend.artesianTelemetryDirectory
         let lifecycle = ArtesianTelemetryReader.readLifecycleEvents(
           in: telemetryDir,
           redactPrivateDetails: !access.unlocked,
@@ -713,9 +770,7 @@ private struct HTTPRequest {
         return try .json(res)
       case "/api/memory/facets":
         try require("GET")
-        guard let memory = backend.memoryStore else {
-          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
-        }
+        let (_, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
         let access = await memoryAccess(using: backend, store: memory)
         let requestedCols = queryItems.first { $0.name == "collection" }?.value
           .flatMap { $0.isEmpty ? nil : [$0] }
@@ -728,9 +783,7 @@ private struct HTTPRequest {
         ))
       case "/api/memory/telemetry":
         try require("GET")
-        guard let memory = backend.memoryStore else {
-          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
-        }
+        let (provider, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
         let access = await memoryAccess(using: backend, store: memory)
         let requestedCols = queryItems.first { $0.name == "collection" }?.value
           .flatMap { $0.isEmpty ? nil : [$0] }
@@ -750,26 +803,43 @@ private struct HTTPRequest {
           }
           storeTelemetry.totalPoints = storeTelemetry.collectionCounts.values.reduce(0, +)
         }
-        let telemetryDir = backend.artesianTelemetryDirectory
-        let tokenSavings = ArtesianTelemetryReader.readTokenSavings(in: telemetryDir)
+        let dreamsAllowed = provider?.capabilities.dreams ?? true
+        let telemetryDir = provider?.telemetryDirectory() ?? backend.artesianTelemetryDirectory
+        let tokenSavings = dreamsAllowed ? ArtesianTelemetryReader.readTokenSavings(in: telemetryDir) : ArtesianTokenSavings(available: false)
         let redact = !access.unlocked
-        let lifecycle = ArtesianTelemetryReader.readLifecycleEvents(
-          in: telemetryDir,
-          redactPrivateDetails: redact,
-          recentLimit: 25
-        )
-        let upkeepStates = ArtesianTelemetryReader.readUpkeepStates(in: telemetryDir)
-        let qualify = ArtesianTelemetryReader.readQualifySummary(
-          in: telemetryDir,
-          redactPrivateDetails: redact,
-          recentLimit: 30
-        )
-        let dreams = ArtesianTelemetryReader.readDreamsSummary(
-          in: telemetryDir,
-          redactPrivateDetails: redact,
-          limit: 20
-        )
-        let telemetryV2 = ArtesianTelemetryReader.readTelemetryV2(in: telemetryDir)
+        let lifecycle = (provider?.capabilities.timeline ?? true)
+          ? ArtesianTelemetryReader.readLifecycleEvents(
+            in: telemetryDir,
+            redactPrivateDetails: redact,
+            recentLimit: 25
+          )
+          : ArtesianLifecycleEvents(available: false, redacted: redact)
+        let upkeepStates = dreamsAllowed ? ArtesianTelemetryReader.readUpkeepStates(in: telemetryDir) : []
+        let qualify = dreamsAllowed
+          ? ArtesianTelemetryReader.readQualifySummary(
+            in: telemetryDir,
+            redactPrivateDetails: redact,
+            recentLimit: 30
+          )
+          : ArtesianQualifySummary(available: false, redacted: redact)
+        let dreams = dreamsAllowed
+          ? ArtesianTelemetryReader.readDreamsSummary(
+            in: telemetryDir,
+            redactPrivateDetails: redact,
+            limit: 20
+          )
+          : ArtesianDreamsSummary(available: false, redacted: redact)
+        let telemetryV2 = dreamsAllowed ? ArtesianTelemetryReader.readTelemetryV2(in: telemetryDir) : ArtesianTelemetryV2(available: false)
+        let scheduler: ArtesianSchedulerStatus?
+        if dreamsAllowed {
+          if let provider {
+            scheduler = await provider.schedulerStatus()
+          } else {
+            scheduler = await backend.artesianSchedulerStatus()
+          }
+        } else {
+          scheduler = nil
+        }
         let resp = MemoryTelemetryResponse(
           available: true,
           unlocked: access.unlocked,
@@ -785,16 +855,40 @@ private struct HTTPRequest {
           qualify: qualify,
           dreams: dreams,
           telemetryV2: telemetryV2,
+          scheduler: scheduler,
           statsDir: telemetryDir.path,
           generatedAt: ISO8601DateFormatter().string(from: .now)
         )
         return try .json(resp)
       case "/api/memory/work-items":
         try require("GET")
-        guard let memory = backend.memoryStore else {
+        // Allow `?memory_provider=` or `?provider=` for backend selection without breaking
+        // legacy `?provider=jira|linear|github` work-item source filtering.
+        let memProvParam = queryItems.first { $0.name == "memory_provider" }?.value
+          ?? queryItems.first { $0.name == "provider" }?.value
+        let memProvider: (any MemoryProvider)?
+        let memory: any MemoryStoreProvider
+        if let registry = backend.memoryProviderRegistry, let matched = registry.resolve(id: memProvParam) {
+          memProvider = matched
+          memory = matched.store
+        } else if backend.memoryProviderRegistry != nil,
+          queryItems.contains(where: { $0.name == "memory_provider" }),
+          let explicit = memProvParam, !explicit.isEmpty
+        {
+          throw HTTPFailure(404, "Memory provider '\(explicit)' not found.")
+        } else if let def = backend.memoryProviderRegistry?.defaultProvider() {
+          memProvider = def
+          memory = def.store
+        } else if let fallback = backend.memoryStore {
+          memProvider = nil
+          memory = fallback
+        } else {
           throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
         }
         let access = await memoryAccess(using: backend, store: memory)
+        if let caps = memProvider?.capabilities, !caps.workItems {
+          return try .json(WorkItemListResponse(items: [], collections: []))
+        }
         let requestedCols = queryItems.first { $0.name == "collection" }?.value
           .flatMap { $0.isEmpty ? nil : [$0] }
         if let requestedCols, requestedCols.contains(where: access.locked.contains) {
@@ -807,7 +901,9 @@ private struct HTTPRequest {
         let project = queryItems.first { $0.name == "project" }?.value.flatMap { $0.isEmpty ? nil : $0 }
         let namespace = queryItems.first { $0.name == "namespace" }?.value.flatMap { $0.isEmpty ? nil : $0 }
         let owner = queryItems.first { $0.name == "owner" }?.value.flatMap { $0.isEmpty ? nil : $0 }
-        let provider = queryItems.first { $0.name == "provider" }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        let workItemSourceProvider = queryItems.first { $0.name == "provider" }?.value.flatMap { raw in
+          (raw.isEmpty || (backend.memoryProviderRegistry?.resolve(id: raw) != nil)) ? nil : raw
+        }
         let stateParam = queryItems.first { $0.name == "state" }?.value.flatMap { $0.isEmpty ? nil : $0 }
         let statusParam = queryItems.first { $0.name == "status" }?.value.flatMap { $0.isEmpty ? nil : $0 }
         let includeSessionsRaw = queryItems.first { $0.name == "include_sessions" }?.value?.lowercased()
@@ -820,7 +916,7 @@ private struct HTTPRequest {
           project: project,
           namespace: namespace,
           owner: owner,
-          provider: provider,
+          provider: workItemSourceProvider,
           state: stateParam,
           status: nil,
           includeSessions: includeSessions,
@@ -886,9 +982,7 @@ private struct HTTPRequest {
         return try .json(exported)
       case "/api/memory/work-items/detail":
         try require("GET")
-        guard let memory = backend.memoryStore else {
-          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
-        }
+        let (_, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
         guard let taskRef = queryItems.first(where: { $0.name == "task_ref" })?.value?
           .trimmingCharacters(in: .whitespacesAndNewlines),
           !taskRef.isEmpty
@@ -930,9 +1024,7 @@ private struct HTTPRequest {
         }
       case "/api/memory/work-items/dag":
         try require("GET")
-        guard let memory = backend.memoryStore else {
-          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
-        }
+        let (_, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
         let access = await memoryAccess(using: backend, store: memory)
         let col = queryItems.first { $0.name == "collection" }?.value.flatMap { $0.isEmpty ? nil : $0 }
         if let col, access.locked.contains(col) {
@@ -973,9 +1065,7 @@ private struct HTTPRequest {
         }
       case "/api/memory/item":
         try require("GET")
-        guard let memory = backend.memoryStore else {
-          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
-        }
+        let (_, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
         guard let idStr = queryItems.first(where: { $0.name == "id" })?.value,
           let id = UUID(uuidString: idStr)
         else { throw HTTPFailure.badRequest("Expected valid memory id UUID.") }
@@ -987,9 +1077,7 @@ private struct HTTPRequest {
         return try await .json(memory.getItem(id: id, collection: col, allowedCollections: access.allowed))
       case WebRoute.memoryCommunities:
         try require("GET")
-        guard let memory = backend.memoryStore else {
-          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
-        }
+        let (_, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
         let access = await memoryAccess(using: backend, store: memory)
         let requestedCols = queryItems.first { $0.name == "collection" }?.value
           .flatMap { $0.isEmpty ? nil : [$0] }
@@ -1008,10 +1096,11 @@ private struct HTTPRequest {
         ]))
       case "/api/memory/graph":
         try require("GET")
-        guard let memory = backend.memoryStore else {
-          throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
-        }
+        let (provider, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
         let access = await memoryAccess(using: backend, store: memory)
+        if let caps = provider?.capabilities, !caps.graph {
+          return try .json(MemoryGraph(nodes: [], edges: [], totalMemories: 0))
+        }
         let requestedCols = queryItems.first { $0.name == "collection" }?.value
           .flatMap { $0.isEmpty ? nil : [$0] }
         if let requestedCols, requestedCols.contains(where: access.locked.contains) {
@@ -1038,8 +1127,11 @@ private struct HTTPRequest {
         )))
       case "/api/memory/store":
         try require("POST")
-        guard let memory = backend.memoryStore,
-          let req = try? JSONDecoder().decode(MemoryCreateRequest.self, from: body)
+        let (provider, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
+        if let caps = provider?.capabilities, !caps.write {
+          throw HTTPFailure(403, "Memory provider '\(provider?.id ?? "")' is read-only.")
+        }
+        guard let req = try? JSONDecoder().decode(MemoryCreateRequest.self, from: body)
         else { throw HTTPFailure.badRequest("Invalid memory store payload.") }
         let access = await memoryAccess(using: backend, store: memory)
         // PRE-02: require explicit, permitted collection (never default to allowed.first).
@@ -1102,8 +1194,11 @@ private struct HTTPRequest {
         return try .json(res)
       case "/api/memory/revise":
         try require("POST")
-        guard let memory = backend.memoryStore,
-          let update = try? JSONDecoder().decode(MemoryReviseRequest.self, from: body)
+        let (provider, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
+        if let caps = provider?.capabilities, !caps.write {
+          throw HTTPFailure(403, "Memory provider '\(provider?.id ?? "")' is read-only.")
+        }
+        guard let update = try? JSONDecoder().decode(MemoryReviseRequest.self, from: body)
         else { throw HTTPFailure.badRequest("Invalid memory revision.") }
         let access = await memoryAccess(using: backend, store: memory)
         if let col = update.collection?.trimmingCharacters(in: .whitespacesAndNewlines), !col.isEmpty {
@@ -1119,8 +1214,11 @@ private struct HTTPRequest {
         return try .json(revised)
       case "/api/memory/link":
         try require("POST")
-        guard let memory = backend.memoryStore,
-          let req = try? JSONDecoder().decode(MemoryLinkRequest.self, from: body)
+        let (provider, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
+        if let caps = provider?.capabilities, !caps.write {
+          throw HTTPFailure(403, "Memory provider '\(provider?.id ?? "")' is read-only.")
+        }
+        guard let req = try? JSONDecoder().decode(MemoryLinkRequest.self, from: body)
         else { throw HTTPFailure.badRequest("Invalid memory link payload.") }
         let access = await memoryAccess(using: backend, store: memory)
         if let col = req.collection?.trimmingCharacters(in: .whitespacesAndNewlines), !col.isEmpty {
@@ -1142,8 +1240,11 @@ private struct HTTPRequest {
         return try .json(linked)
       case "/api/memory/retract":
         try require("POST")
-        guard let memory = backend.memoryStore,
-          let req = try? JSONDecoder().decode(MemoryRetractRequest.self, from: body)
+        let (provider, memory) = try requireMemoryProvider(queryItems: queryItems, using: backend)
+        if let caps = provider?.capabilities, !caps.write {
+          throw HTTPFailure(403, "Memory provider '\(provider?.id ?? "")' is read-only.")
+        }
+        guard let req = try? JSONDecoder().decode(MemoryRetractRequest.self, from: body)
         else { throw HTTPFailure.badRequest("Invalid memory retract payload.") }
         let access = await memoryAccess(using: backend, store: memory)
         if let col = req.collection?.trimmingCharacters(in: .whitespacesAndNewlines), !col.isEmpty {
@@ -1892,6 +1993,38 @@ private struct HTTPRequest {
     throw HTTPFailure(404, "Route not found.")
   }
 
+  private func resolveMemoryProvider(
+    queryItems: [URLQueryItem],
+    using backend: any ArisooWebBackend
+  ) -> (any MemoryProvider)? {
+    let rawID = queryItems.first { $0.name == "provider" }?.value?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if let registry = backend.memoryProviderRegistry {
+      return registry.resolve(id: rawID)
+    }
+    return nil
+  }
+
+  private func requireMemoryProvider(
+    queryItems: [URLQueryItem],
+    using backend: any ArisooWebBackend
+  ) throws -> (provider: (any MemoryProvider)?, store: any MemoryStoreProvider) {
+    let rawID = queryItems.first { $0.name == "provider" }?.value?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if let registry = backend.memoryProviderRegistry {
+      if let provider = registry.resolve(id: rawID) {
+        return (provider, provider.store)
+      }
+      if let rawID, !rawID.isEmpty {
+        throw HTTPFailure(404, "Memory provider '\(rawID)' not found.")
+      }
+    }
+    guard let memory = backend.memoryStore else {
+      throw HTTPFailure.badRequest("Memory is unavailable for this control plane.")
+    }
+    return (nil, memory)
+  }
+
   func serveMemoryStream(
     to descriptor: Int32,
     using backend: any ArisooWebBackend,
@@ -1903,7 +2036,8 @@ private struct HTTPRequest {
       HTTPFailure(405, "Method not allowed.", allow: "GET").response.write(to: descriptor)
       return
     }
-    guard let memory = backend.memoryStore else {
+    let resolvedProvider = resolveMemoryProvider(queryItems: queryItems, using: backend)
+    guard let memory = resolvedProvider?.store ?? backend.memoryStore else {
       HTTPFailure.badRequest("Memory is unavailable for this control plane.").response.write(to: descriptor)
       return
     }

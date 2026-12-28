@@ -612,6 +612,138 @@ public struct ArtesianTelemetryV2: Sendable, Codable, Equatable {
   }
 }
 
+/// Parsed snapshot of `artesian upkeep schedule status --json`.
+public struct ArtesianSchedulerStatus: Sendable, Codable, Equatable {
+  public var available: Bool
+  public var backend: String?
+  public var active: Bool
+  public var label: String?
+  public var interval: String?
+  public var nextRun: String?
+  public var lastRun: String?
+  public var lastStatus: String?
+  public var error: String?
+
+  public init(
+    available: Bool = false,
+    backend: String? = nil,
+    active: Bool = false,
+    label: String? = nil,
+    interval: String? = nil,
+    nextRun: String? = nil,
+    lastRun: String? = nil,
+    lastStatus: String? = nil,
+    error: String? = nil
+  ) {
+    self.available = available
+    self.backend = backend
+    self.active = active
+    self.label = label
+    self.interval = interval
+    self.nextRun = nextRun
+    self.lastRun = lastRun
+    self.lastStatus = lastStatus
+    self.error = error
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case available, backend, active, label, interval, error
+    case nextRun = "next_run"
+    case lastRun = "last_run"
+    case lastStatus = "last_status"
+  }
+}
+
+/// Reads native OS scheduler status (`launchd`/`systemd`) from `artesian upkeep schedule status --json`.
+public enum ArtesianSchedulerReader {
+  public static func parseStatus(data: Data) -> ArtesianSchedulerStatus {
+    guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      return ArtesianSchedulerStatus(available: false, error: "Invalid scheduler JSON.")
+    }
+    let backend = (obj["backend"] as? String)
+      ?? (obj["scheduler"] as? String)
+      ?? (obj["platform"] as? String)
+    let active = (obj["active"] as? Bool)
+      ?? (obj["enabled"] as? Bool)
+      ?? (obj["installed"] as? Bool)
+      ?? (obj["loaded"] as? Bool)
+      ?? false
+    let label = (obj["label"] as? String) ?? (obj["unit"] as? String) ?? (obj["name"] as? String)
+    let interval: String? = {
+      if let s = obj["interval"] as? String, !s.isEmpty { return s }
+      if let s = obj["schedule"] as? String, !s.isEmpty { return s }
+      if let secs = (obj["interval_seconds"] as? NSNumber)?.intValue { return "\(secs)s" }
+      return nil
+    }()
+    let nextRun = (obj["next_run"] as? String) ?? (obj["nextRun"] as? String) ?? (obj["next_run_at"] as? String)
+    let lastReceipt = obj["last_receipt"] as? [String: Any]
+    let lastRun = (obj["last_run"] as? String)
+      ?? (obj["lastRun"] as? String)
+      ?? (obj["last_run_at"] as? String)
+      ?? (lastReceipt?["ts"] as? String)
+      ?? (lastReceipt?["last_run"] as? String)
+    let lastStatus = (obj["last_status"] as? String)
+      ?? (obj["lastStatus"] as? String)
+      ?? (obj["status"] as? String)
+      ?? (lastReceipt?["status"] as? String)
+    return ArtesianSchedulerStatus(
+      available: true,
+      backend: backend,
+      active: active,
+      label: label,
+      interval: interval,
+      nextRun: nextRun,
+      lastRun: lastRun,
+      lastStatus: lastStatus,
+      error: (obj["error"] as? String)
+    )
+  }
+
+  public static func readStatus(cliCommand: String? = nil) -> ArtesianSchedulerStatus {
+    let candidates = [
+      cliCommand?.trimmingCharacters(in: .whitespacesAndNewlines),
+      "/opt/homebrew/bin/artesian",
+      "/usr/local/bin/artesian",
+      FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/artesian").path,
+    ].compactMap { $0 }.filter { !$0.isEmpty }
+    guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+      return ArtesianSchedulerStatus(available: false, error: "artesian binary not found.")
+    }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: bin)
+    proc.arguments = ["upkeep", "schedule", "status", "--json"]
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    proc.standardOutput = outPipe
+    proc.standardError = errPipe
+    do {
+      try proc.run()
+    } catch {
+      return ArtesianSchedulerStatus(available: false, error: error.localizedDescription)
+    }
+    let deadline = Date().addingTimeInterval(3)
+    while proc.isRunning && Date() < deadline {
+      Thread.sleep(forTimeInterval: 0.05)
+    }
+    if proc.isRunning {
+      proc.terminate()
+      proc.waitUntilExit()
+      return ArtesianSchedulerStatus(available: false, error: "Scheduler status timed out.")
+    }
+    proc.waitUntilExit()
+    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    guard proc.terminationStatus == 0, !outData.isEmpty else {
+      let msg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+      return ArtesianSchedulerStatus(
+        available: false,
+        error: msg.isEmpty ? "Scheduler subcommand unavailable." : String(msg.prefix(160))
+      )
+    }
+    return parseStatus(data: outData)
+  }
+}
+
 /// Full response envelope for `GET /api/memory/telemetry`.
 public struct MemoryTelemetryResponse: Sendable, Codable, Equatable {
   public var available: Bool
@@ -628,6 +760,7 @@ public struct MemoryTelemetryResponse: Sendable, Codable, Equatable {
   public var qualify: ArtesianQualifySummary
   public var dreams: ArtesianDreamsSummary
   public var telemetryV2: ArtesianTelemetryV2
+  public var scheduler: ArtesianSchedulerStatus?
   public var statsDir: String?
   public var generatedAt: String
 
@@ -646,6 +779,7 @@ public struct MemoryTelemetryResponse: Sendable, Codable, Equatable {
     qualify: ArtesianQualifySummary = ArtesianQualifySummary(),
     dreams: ArtesianDreamsSummary = ArtesianDreamsSummary(),
     telemetryV2: ArtesianTelemetryV2 = ArtesianTelemetryV2(),
+    scheduler: ArtesianSchedulerStatus? = nil,
     statsDir: String? = nil,
     generatedAt: String
   ) {
@@ -663,12 +797,13 @@ public struct MemoryTelemetryResponse: Sendable, Codable, Equatable {
     self.qualify = qualify
     self.dreams = dreams
     self.telemetryV2 = telemetryV2
+    self.scheduler = scheduler
     self.statsDir = statsDir
     self.generatedAt = generatedAt
   }
 
   enum CodingKeys: String, CodingKey {
-    case available, unlocked, collections, facets, summary, qualify, dreams
+    case available, unlocked, collections, facets, summary, qualify, dreams, scheduler
     case lockedCollections = "lockedCollections"
     case collectionCounts = "collection_counts"
     case totalPoints = "total_points"
@@ -751,7 +886,34 @@ public enum ArtesianTelemetryReader {
       let base = URL(fileURLWithPath: (xdg as NSString).expandingTildeInPath, isDirectory: true)
       return base.appendingPathComponent("artesian", isDirectory: true)
     }
-    return URL(fileURLWithPath: ("~/.artesian" as NSString).expandingTildeInPath, isDirectory: true)
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let xdgDefault = home.appendingPathComponent(".local/state/artesian", isDirectory: true)
+    let legacy = home.appendingPathComponent(".artesian", isDirectory: true)
+    let fm = FileManager.default
+    if fm.fileExists(atPath: xdgDefault.appendingPathComponent("telemetry_v2.json").path)
+      || fm.fileExists(atPath: xdgDefault.appendingPathComponent("token_savings.json").path)
+    {
+      return xdgDefault
+    }
+    if fm.fileExists(atPath: legacy.path) {
+      return legacy
+    }
+    return xdgDefault
+  }
+
+  /// Unified receipt directories checked in priority order when using the default directory.
+  public static func unifiedDirectories(
+    primary: URL = defaultDirectory
+  ) -> [URL] {
+    var dirs = [primary]
+    if primary.standardizedFileURL == defaultDirectory.standardizedFileURL {
+      let home = FileManager.default.homeDirectoryForCurrentUser
+      dirs.append(home.appendingPathComponent(".local/state/artesian", isDirectory: true))
+      dirs.append(home.appendingPathComponent(".cache/artesian", isDirectory: true))
+      dirs.append(home.appendingPathComponent(".artesian", isDirectory: true))
+    }
+    var seen = Set<String>()
+    return dirs.filter { seen.insert($0.standardizedFileURL.path).inserted }
   }
 
   public static var defaultDirectory: URL {
@@ -912,12 +1074,7 @@ public enum ArtesianTelemetryReader {
   }
 
   public static func readUpkeepStates(in directory: URL = defaultDirectory) -> [ArtesianUpkeepState] {
-    var directories = [directory]
-    if directory.standardizedFileURL == defaultDirectory.standardizedFileURL {
-      let cacheDir = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".cache/artesian", isDirectory: true)
-      directories.append(cacheDir)
-    }
+    let directories = unifiedDirectories(primary: directory)
     var seen = Set<String>()
     var states: [ArtesianUpkeepState] = []
     for dir in directories {
@@ -979,22 +1136,19 @@ public enum ArtesianTelemetryReader {
         candidates.append(url)
       }
     }
-    add(directory.appendingPathComponent(fileName))
-    if directory.standardizedFileURL == defaultDirectory.standardizedFileURL {
-      let cacheDir = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".cache/artesian", isDirectory: true)
-      add(cacheDir.appendingPathComponent(fileName))
-    }
-    if includeDreamSubdirs {
-      let dreamsRoot = directory.appendingPathComponent("dreams", isDirectory: true)
-      if let subdirs = try? FileManager.default.contentsOfDirectory(
-        at: dreamsRoot,
-        includingPropertiesForKeys: [.isDirectoryKey],
-        options: [.skipsHiddenFiles]
-      ) {
-        let sorted = subdirs.sorted { $0.lastPathComponent > $1.lastPathComponent }
-        for sub in sorted {
-          add(sub.appendingPathComponent(fileName))
+    for dir in unifiedDirectories(primary: directory) {
+      add(dir.appendingPathComponent(fileName))
+      if includeDreamSubdirs {
+        let dreamsRoot = dir.appendingPathComponent("dreams", isDirectory: true)
+        if let subdirs = try? FileManager.default.contentsOfDirectory(
+          at: dreamsRoot,
+          includingPropertiesForKeys: [.isDirectoryKey],
+          options: [.skipsHiddenFiles]
+        ) {
+          let sorted = subdirs.sorted { $0.lastPathComponent > $1.lastPathComponent }
+          for sub in sorted {
+            add(sub.appendingPathComponent(fileName))
+          }
         }
       }
     }

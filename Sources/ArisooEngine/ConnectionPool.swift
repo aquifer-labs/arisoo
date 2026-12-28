@@ -33,8 +33,24 @@ public struct EngineConfig: Sendable {
   }
 }
 
+/// Shared classifier for transient Postgres/DuckLake catalog startup & connection errors.
+public enum CatalogErrorClassifier {
+  public static let transientPatterns: [String] = [
+    "connection refused",
+    "consistent recovery state has not been yet reached",
+    "the database system is starting up",
+    "could not connect to server",
+  ]
+
+  public static func isTransient(_ message: String) -> Bool {
+    let lower = message.lowercased()
+    return transientPatterns.contains { lower.contains($0) }
+  }
+}
+
 /// Runs DuckDB work on a bounded pool of independent sessions.
 public actor ArisooEngine: QueryExecutor {
+  public static let defaultStartupRetryDelays: [TimeInterval] = [1, 2, 4]
   private struct Waiter {
     let id: UUID
     let continuation: CheckedContinuation<DuckDBConnection, any Error>
@@ -49,6 +65,16 @@ public actor ArisooEngine: QueryExecutor {
 
   /// Opens the pool, runs trusted startup statements, and optionally locks down external access.
   public init(config: EngineConfig = .init()) throws {
+    try self.init(config: config, startupRetryDelays: Self.defaultStartupRetryDelays) { delay in
+      Thread.sleep(forTimeInterval: delay)
+    }
+  }
+
+  init(
+    config: EngineConfig,
+    startupRetryDelays: [TimeInterval],
+    sleepHandler: (TimeInterval) -> Void
+  ) throws {
     guard config.poolSize > 0 else {
       throw ArisooError.invalidConfig("DuckDB poolSize must be positive.")
     }
@@ -79,13 +105,22 @@ public actor ArisooEngine: QueryExecutor {
       if sql.isEmpty || sql.hasPrefix("--") && !sql.contains(where: \.isNewline) { continue }
       let targets = Self.isSessionStatement(sql) ? connections[...] : connections.prefix(1)
       for connection in targets {
-        do {
-          try connection.execute(statement, timeoutSeconds: 300, showDiagnostics: true)
-        } catch {
-          let detail = DuckDBErrorSanitizer.sanitize(
-            error.localizedDescription, additionalSecrets: redactedSecrets
-          )
-          throw ArisooError.databaseError("DuckDB startup statement \(index + 1) failed. \(detail)")
+        var attempt = 0
+        while true {
+          do {
+            try connection.execute(statement, timeoutSeconds: 300, showDiagnostics: true)
+            break
+          } catch {
+            let detail = DuckDBErrorSanitizer.sanitize(
+              error.localizedDescription, additionalSecrets: redactedSecrets
+            )
+            if CatalogErrorClassifier.isTransient(detail), attempt < startupRetryDelays.count {
+              sleepHandler(startupRetryDelays[attempt])
+              attempt += 1
+              continue
+            }
+            throw ArisooError.databaseError("DuckDB startup statement \(index + 1) failed. \(detail)")
+          }
         }
       }
     }

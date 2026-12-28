@@ -102,6 +102,7 @@ public struct MemoryEntry: Sendable, Codable {
   public var supersedesID: String?
   public var relations: [MemoryRelation]
   public var okfType: String?
+  public var okfTier: String?
   public var trustTier: String?
   public var staleAfter: String?
   public var expiresAt: String?
@@ -139,6 +140,7 @@ public struct MemoryEntry: Sendable, Codable {
     supersedesID: String? = nil,
     relations: [MemoryRelation] = [],
     okfType: String? = nil,
+    okfTier: String? = nil,
     trustTier: String? = nil,
     staleAfter: String? = nil,
     expiresAt: String? = nil,
@@ -175,6 +177,7 @@ public struct MemoryEntry: Sendable, Codable {
     self.supersedesID = supersedesID
     self.relations = relations
     self.okfType = okfType
+    self.okfTier = okfTier
     self.trustTier = trustTier
     self.staleAfter = staleAfter
     self.expiresAt = expiresAt
@@ -207,6 +210,7 @@ public struct MemoryEntry: Sendable, Codable {
     case supersedesID = "supersedes_id"
     case displayNamespace = "display_namespace"
     case okfType = "okf_type"
+    case okfTier = "okf_tier"
     case trustTier = "trust_tier"
     case staleAfter = "stale_after"
     case expiresAt = "expires_at"
@@ -245,6 +249,7 @@ public struct MemoryEntry: Sendable, Codable {
     try c.encodeIfPresent(supersedesID, forKey: .supersedesID)
     try c.encode(relations, forKey: .relations)
     try c.encodeIfPresent(okfType, forKey: .okfType)
+    try c.encodeIfPresent(okfTier, forKey: .okfTier)
     try c.encodeIfPresent(trustTier, forKey: .trustTier)
     try c.encodeIfPresent(staleAfter, forKey: .staleAfter)
     try c.encodeIfPresent(expiresAt, forKey: .expiresAt)
@@ -284,6 +289,7 @@ public struct MemoryEntry: Sendable, Codable {
     supersedesID = try c.decodeIfPresent(String.self, forKey: .supersedesID)
     relations = try c.decodeIfPresent([MemoryRelation].self, forKey: .relations) ?? []
     okfType = try c.decodeIfPresent(String.self, forKey: .okfType)
+    okfTier = try c.decodeIfPresent(String.self, forKey: .okfTier)
     trustTier = try c.decodeIfPresent(String.self, forKey: .trustTier)
     staleAfter = try c.decodeIfPresent(String.self, forKey: .staleAfter)
     expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt)
@@ -631,6 +637,7 @@ public struct MemoryGraphNode: Sendable, Codable, Equatable {
   public var snippet: String?
   public var tier: String?
   public var okfType: String?
+  public var okfTier: String?
   public var trustTier: String?
   public var staleAfter: String?
   public var expiresAt: String?
@@ -658,6 +665,7 @@ public struct MemoryGraphNode: Sendable, Codable, Equatable {
     snippet: String? = nil,
     tier: String? = nil,
     okfType: String? = nil,
+    okfTier: String? = nil,
     trustTier: String? = nil,
     staleAfter: String? = nil,
     expiresAt: String? = nil,
@@ -684,6 +692,7 @@ public struct MemoryGraphNode: Sendable, Codable, Equatable {
     self.snippet = snippet
     self.tier = tier
     self.okfType = okfType
+    self.okfTier = okfTier
     self.trustTier = trustTier
     self.staleAfter = staleAfter
     self.expiresAt = expiresAt
@@ -702,6 +711,7 @@ public struct MemoryGraphNode: Sendable, Codable, Equatable {
     case updatedAt = "updated_at"
     case supersedesID = "supersedes_id"
     case okfType = "okf_type"
+    case okfTier = "okf_tier"
     case trustTier = "trust_tier"
     case staleAfter = "stale_after"
     case expiresAt = "expires_at"
@@ -1402,32 +1412,54 @@ public actor FileMemoryStore: MemoryStoreProvider {
     return page.items
   }
 
-  public static func matchesTier(_ requested: String?, tier: String?, trustTier: String?, isDream: Bool = false) -> Bool {
+  public static func matchesTier(
+    _ requested: String?,
+    tier: String?,
+    trustTier: String?,
+    okfTier: String? = nil,
+    isDream: Bool = false
+  ) -> Bool {
     guard let raw = requested?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
       return true
     }
     let want = raw.lowercased()
     let t = (tier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let tt = (trustTier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if t == want || tt == want { return true }
+    let ot = (okfTier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if t == want || tt == want || ot == want { return true }
+    let candidates = [t, tt, ot]
+    func anyMatches(_ predicate: (String) -> Bool) -> Bool {
+      candidates.contains { !$0.isEmpty && predicate($0) }
+    }
     switch want {
     case "t0", "l0":
-      return tt.hasPrefix("t0") || t.hasPrefix("t0") || t.hasPrefix("l0")
-        || t == "raw" || t == "ephemeral" || t == "scratch"
+      return anyMatches {
+        $0.hasPrefix("t0") || $0.hasPrefix("l0")
+          || $0 == "raw" || $0 == "ephemeral" || $0 == "scratch"
+      }
     case "t1", "l1":
-      return tt.hasPrefix("t1") || t.hasPrefix("t1") || t.hasPrefix("l1")
-        || t == "working" || t == "short_term" || t == "session"
+      return anyMatches {
+        $0.hasPrefix("t1") || $0.hasPrefix("l1")
+          || $0 == "working" || $0 == "short_term" || $0 == "session"
+      }
     case "t2", "l2":
-      return tt.hasPrefix("t2") || t.hasPrefix("t2") || t.hasPrefix("l2")
-        || t == "long_term" || t == "episodic" || t == "semantic" || isDream
+      return isDream || anyMatches {
+        $0.hasPrefix("t2") || $0.hasPrefix("l2")
+          || $0 == "long_term" || $0 == "episodic" || $0 == "semantic" || $0 == "dream"
+      }
     case "t3", "l3":
-      return tt.hasPrefix("t3") || t.hasPrefix("t3") || t.hasPrefix("l3")
-        || t == "okf" || t == "verified" || t == "procedural" || t == "canonical"
+      return anyMatches {
+        $0.hasPrefix("t3") || $0.hasPrefix("l3")
+          || $0 == "okf" || $0 == "verified" || $0 == "procedural"
+          || $0 == "canonical" || $0.contains("canonical")
+      }
     case "t4", "l4":
-      return tt.hasPrefix("t4") || t.hasPrefix("t4") || t.hasPrefix("l4")
-        || t == "archived" || t == "cold" || t == "evicted"
+      return anyMatches {
+        $0.hasPrefix("t4") || $0.hasPrefix("l4")
+          || $0 == "archived" || $0 == "cold" || $0 == "evicted"
+      }
     default:
-      return t.hasPrefix(want) || tt.hasPrefix(want)
+      return anyMatches { $0.hasPrefix(want) }
     }
   }
 
@@ -1445,7 +1477,10 @@ public actor FileMemoryStore: MemoryStoreProvider {
         || entry.tags.contains(filter.tag ?? "")
       let kindOK = filter.recordKind == nil || filter.recordKind?.isEmpty == true
         || entry.recordKind == filter.recordKind
-      let tierOK = Self.matchesTier(filter.tier, tier: entry.tier, trustTier: entry.trustTier, isDream: entry.isDream)
+      let tierOK = Self.matchesTier(
+        filter.tier, tier: entry.tier, trustTier: entry.trustTier,
+        okfTier: entry.okfTier, isDream: entry.isDream
+      )
       let colOK = filter.collections == nil || filter.collections?.isEmpty == true
         || (entry.collection.map { filter.collections?.contains($0) == true } ?? true)
       let qOK = filter.query.isEmpty

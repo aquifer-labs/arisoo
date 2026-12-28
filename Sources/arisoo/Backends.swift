@@ -394,6 +394,7 @@ struct LiveWebBackend: ArisooWebBackend {
   let scheduler: Scheduler?
 
   let memoryStore: (any MemoryStoreProvider)?
+  let memoryProviderRegistry: MemoryProviderRegistry?
   private let ephemeralMemorySigningKey: Data
   private let translationCache: MemoryTranslationCache?
   private let workItemOverrideStore: WorkItemOverrideStore?
@@ -443,23 +444,22 @@ struct LiveWebBackend: ArisooWebBackend {
     addRoot(label: "icloud_docs", path: config.wiki.icloudDocsRoot)
     self.docResolver = DocumentMediaResolver(roots: docRoots, catalogAlias: config.lake.alias)
 
-    // Attach memoryStore even on non-loopback configs; ArisooWebServer enforces
-    // loopback/cookie unlock gating for privateMemoryCollections.
-    if let mem = config.memory, let url = URL(string: mem.qdrantURL), !mem.collections.isEmpty {
-      memoryStore = QdrantMemoryStore(
-        baseURL: url,
-        collections: mem.collections,
-        apiKeyEnv: mem.apiKeyEnv,
-        apiKeyFile: mem.apiKeyFile,
-        cliCommand: mem.cliCommand,
-        allowedOrigins: mem.allowedOrigins,
-        allowLoopbackHTTP: mem.allowLoopbackHTTP
-      )
-    } else {
-      memoryStore = FileMemoryStore(file: URL(
-        fileURLWithPath: config.resolvedPath(config.lake.stateDirectory)
-      ).appending(path: "memory.json"))
-    }
+    // Attach pluggable MemoryProviderRegistry; preserves 100% backward compatibility
+    // when [[memory.providers]] is omitted.
+    let fallbackStore = FileMemoryStore(file: URL(
+      fileURLWithPath: config.resolvedPath(config.lake.stateDirectory)
+    ).appending(path: "memory.json"))
+    let registry = MemoryProviderRegistry.fromConfig(
+      config,
+      fallbackStore: fallbackStore,
+      telemetryDir: ArtesianTelemetryReader.defaultDirectory
+    )
+    self.memoryProviderRegistry = registry
+    self.memoryStore = registry.defaultProvider()?.store ?? fallbackStore
+  }
+
+  func artesianSchedulerStatus() async -> ArtesianSchedulerStatus? {
+    await memoryProviderRegistry?.defaultProvider()?.schedulerStatus()
   }
 
   var privateMemoryCollections: [String] {
@@ -562,17 +562,32 @@ struct LiveWebBackend: ArisooWebBackend {
   func health() async -> JSONValue {
     let memMB = MemoryHeadroom.availableMemoryMB()
     let models = loadModelsSafe()
-    return .object([
+    let catHealth: CatalogHealthSnapshot
+    if let scheduler {
+      catHealth = await scheduler.catalogHealth()
+    } else {
+      catHealth = CatalogHealthSnapshot(state: "healthy")
+    }
+    var obj: [String: JSONValue] = [
       "status": .string("ok"),
       "version": .string(ArisooVersion.current),
       "project": .string(config.projectName),
       "storage_engine": .string(config.lake.engine.rawValue),
       "catalog_alias": .string(config.lake.alias),
+      "catalog_state": .string(catHealth.state),
+      "deferred_count": .integer(Int64(catHealth.deferredCount)),
       "available_memory_mb": .integer(Int64(memMB)),
       "models_count": .integer(Int64(models.count)),
       "jobs_count": .integer(Int64(config.jobs.count)),
       "tenants_count": .integer(Int64(config.tenants.count)),
-    ])
+    ]
+    if let reason = catHealth.degradedReason {
+      obj["degraded_reason"] = .string(reason)
+    }
+    if let since = catHealth.degradedSince {
+      obj["degraded_since"] = .string(since)
+    }
+    return .object(obj)
   }
 
   func listJobs() async -> [JobSpec] {

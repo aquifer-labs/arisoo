@@ -73,6 +73,8 @@ struct ArisooCLI {
         try await ConnectorsCommand.run(args: rest)
       case "wiki":
         try await WikiCommand.run(args: rest)
+      case "mlx":
+        try await MLXCommand.run(args: rest)
       case "secrets":
         try runSecrets(args: rest)
       case "semantic":
@@ -128,6 +130,7 @@ struct ArisooCLI {
         arisoo semantic sync-metabase --url <url> [--apply] [--config path]
         arisoo connectors <list|status|agents|routines> [--connector id] [--agent id] [--json] [--config path]
         arisoo wiki <build|lint|search> [--tenant id] [--query q] [--limit n] [--json] [--config path]
+        arisoo mlx <status|health|unload|bench> [--url URL] [--model name] [--prompt text] [--max-tokens n] [--json] [--config path]
         arisoo secrets <get <name>|list> [--namespace ns] [--json] [--config path]
         arisoo oura auth --tenant <tenant> [--host 127.0.0.1|localhost] [--port 8765] [--path /oura-callback] [--config path]
         arisoo backup [--dest dir] [--pg-container name | --pg-dsn dsn] [--volume-uuid uuid] [--config path]
@@ -1250,7 +1253,21 @@ struct ArisooCLI {
           await mirrorJobRunToLake(
             record: record, catalogAlias: config.lake.alias, makeEngine: engineFactory)
         }
-      }
+      },
+      catalogProbe: {
+        await Task.detached(priority: .utility) {
+          do {
+            let probeEngine = try makeEngine(
+              config: config, readOnly: true, poolSize: 1, includeFederation: false
+            )
+            defer { Task { await probeEngine.close() } }
+            return nil
+          } catch {
+            return error.localizedDescription
+          }
+        }.value
+      },
+      catalogRecoveryIntervalSeconds: 20
     )
   }
 }

@@ -2,7 +2,7 @@ import Foundation
 
 /// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
 public enum ArisooVersion {
-  public static let current = "0.5.6"
+  public static let current = "0.5.7"
 }
 
 /// Declarative rolling retention policy applied before DuckLake maintenance compaction.
@@ -117,8 +117,8 @@ public struct MemoryTranslationConfig: Sendable, Codable, Equatable {
 
   public static let defaultGeminiModel = "gemini-3.5-flash-lite"
   public static let defaultEndpoints: [String] = [
-    "http://127.0.0.1:1234",
     "http://127.0.0.1:8080",
+    "http://127.0.0.1:1234",
     "http://127.0.0.1:11434",
   ]
 
@@ -146,7 +146,80 @@ public struct WorkItemsSyncConfig: Sendable, Codable, Equatable {
   }
 }
 
-/// Optional Qdrant-backed memory store configuration under `[memory]`.
+/// Optional local `arisoo-mlx` gateway settings under `[mlx]`.
+public struct MLXConfig: Sendable, Codable, Equatable {
+  public var baseURL: String
+  public var model: String?
+  public var timeoutSeconds: Double
+
+  public static let defaultBaseURL = "http://127.0.0.1:8080"
+
+  public init(
+    baseURL: String = MLXConfig.defaultBaseURL,
+    model: String? = nil,
+    timeoutSeconds: Double = 30
+  ) {
+    let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.baseURL = trimmed.isEmpty ? Self.defaultBaseURL : trimmed
+    self.model = model
+    self.timeoutSeconds = max(1, min(timeoutSeconds, 300))
+  }
+}
+
+/// Optional pluggable memory backend entry under `[[memory.providers]]`.
+public struct MemoryProviderConfig: Sendable, Codable, Equatable {
+  public var id: String
+  public var kind: String
+  public var displayName: String?
+  public var enabled: Bool
+  public var isDefault: Bool
+  public var baseURL: String?
+  public var collections: [String]
+  public var privateCollections: [String]
+  public var apiKeyEnv: String?
+  public var apiKeyFile: String?
+  public var cliCommand: String?
+  public var backend: String?
+  public var rootPath: String?
+  public var sqlitePath: String?
+  public var timeoutSeconds: Double
+
+  public init(
+    id: String,
+    kind: String,
+    displayName: String? = nil,
+    enabled: Bool = true,
+    isDefault: Bool = false,
+    baseURL: String? = nil,
+    collections: [String] = [],
+    privateCollections: [String] = [],
+    apiKeyEnv: String? = nil,
+    apiKeyFile: String? = nil,
+    cliCommand: String? = nil,
+    backend: String? = nil,
+    rootPath: String? = nil,
+    sqlitePath: String? = nil,
+    timeoutSeconds: Double = 20
+  ) {
+    self.id = id
+    self.kind = kind.lowercased()
+    self.displayName = displayName
+    self.enabled = enabled
+    self.isDefault = isDefault
+    self.baseURL = baseURL
+    self.collections = collections
+    self.privateCollections = privateCollections
+    self.apiKeyEnv = apiKeyEnv
+    self.apiKeyFile = apiKeyFile
+    self.cliCommand = cliCommand
+    self.backend = backend
+    self.rootPath = rootPath
+    self.sqlitePath = sqlitePath
+    self.timeoutSeconds = max(1, min(timeoutSeconds, 120))
+  }
+}
+
+/// Optional Qdrant-backed and pluggable memory store configuration under `[memory]`.
 public struct MemoryConfig: Sendable, Codable, Equatable {
   public var qdrantURL: String
   public var collections: [String]
@@ -158,6 +231,8 @@ public struct MemoryConfig: Sendable, Codable, Equatable {
   public var allowedOrigins: [String]
   public var allowLoopbackHTTP: Bool
   public var translation: MemoryTranslationConfig
+  public var defaultProviderID: String?
+  public var providers: [MemoryProviderConfig]
 
   public init(
     qdrantURL: String,
@@ -169,7 +244,9 @@ public struct MemoryConfig: Sendable, Codable, Equatable {
     cliCommand: String? = nil,
     allowedOrigins: [String] = [],
     allowLoopbackHTTP: Bool = false,
-    translation: MemoryTranslationConfig = MemoryTranslationConfig()
+    translation: MemoryTranslationConfig = MemoryTranslationConfig(),
+    defaultProviderID: String? = nil,
+    providers: [MemoryProviderConfig] = []
   ) {
     self.qdrantURL = qdrantURL
     self.collections = collections
@@ -181,6 +258,8 @@ public struct MemoryConfig: Sendable, Codable, Equatable {
     self.allowedOrigins = allowedOrigins
     self.allowLoopbackHTTP = allowLoopbackHTTP
     self.translation = translation
+    self.defaultProviderID = defaultProviderID
+    self.providers = providers
   }
 }
 
@@ -301,6 +380,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
   public var wiki: WikiConfig
   public var connectors: [String: ConnectorConfig]
   public var graphify: GraphifyConfig
+  public var mlx: MLXConfig
   public var baseDirectory: String
 
   public init(
@@ -331,6 +411,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     wiki: WikiConfig = WikiConfig(),
     connectors: [String: ConnectorConfig] = [:],
     graphify: GraphifyConfig = GraphifyConfig(),
+    mlx: MLXConfig = MLXConfig(),
     baseDirectory: String = "."
   ) {
     self.projectName = projectName
@@ -360,6 +441,7 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
     self.wiki = wiki
     self.connectors = connectors
     self.graphify = graphify
+    self.mlx = mlx
     self.baseDirectory = baseDirectory
   }
 
@@ -456,9 +538,60 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
 
     config.evidenceProjectionPath = doc.tables["rag"]?["projection_path"]?.stringValue
 
-    if let memory = doc.tables["memory"],
-      let qdrantURL = memory["qdrant_url"]?.stringValue, !qdrantURL.isEmpty
-    {
+    var parsedMemoryProviders: [MemoryProviderConfig] = []
+    for rawProv in doc.arrays["memory.providers"] ?? [] {
+      guard let id = rawProv["id"]?.stringValue, !id.isEmpty,
+        let kind = rawProv["kind"]?.stringValue, !kind.isEmpty
+      else {
+        throw ArisooError.invalidConfig(
+          "Each [[memory.providers]] entry requires id and kind."
+        )
+      }
+      parsedMemoryProviders.append(MemoryProviderConfig(
+        id: id,
+        kind: kind,
+        displayName: rawProv["display_name"]?.stringValue,
+        enabled: rawProv["enabled"]?.boolValue ?? true,
+        isDefault: rawProv["default"]?.boolValue ?? false,
+        baseURL: rawProv["base_url"]?.stringValue ?? rawProv["url"]?.stringValue ?? rawProv["qdrant_url"]?.stringValue,
+        collections: rawProv["collections"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+        privateCollections: rawProv["private_collections"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+        apiKeyEnv: rawProv["api_key_env"]?.stringValue,
+        apiKeyFile: rawProv["api_key_file"]?.stringValue,
+        cliCommand: rawProv["cli_command"]?.stringValue,
+        backend: rawProv["backend"]?.stringValue,
+        rootPath: rawProv["root_path"]?.stringValue ?? rawProv["path"]?.stringValue,
+        sqlitePath: rawProv["sqlite_path"]?.stringValue,
+        timeoutSeconds: rawProv["timeout_seconds"]?.doubleValue ?? 20
+      ))
+    }
+
+    if let memory = doc.tables["memory"] {
+      let qdrantURL = memory["qdrant_url"]?.stringValue ?? ""
+      if !qdrantURL.isEmpty || !parsedMemoryProviders.isEmpty {
+        let transTable = doc.tables["memory.translation"] ?? [:]
+        let transConfig = MemoryTranslationConfig(
+          geminiAPIKeyFile: transTable["gemini_api_key_file"]?.stringValue,
+          geminiModel: transTable["gemini_model"]?.stringValue ?? MemoryTranslationConfig.defaultGeminiModel,
+          endpoints: transTable["endpoints"]?.arrayValue?.compactMap(\.stringValue)
+            ?? MemoryTranslationConfig.defaultEndpoints
+        )
+        config.memory = MemoryConfig(
+          qdrantURL: qdrantURL,
+          collections: memory["collections"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+          privateCollections: memory["private_collections"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+          apiKeyEnv: memory["api_key_env"]?.stringValue,
+          apiKeyFile: memory["api_key_file"]?.stringValue,
+          unlockSecret: memory["unlock_secret"]?.stringValue,
+          cliCommand: memory["cli_command"]?.stringValue,
+          allowedOrigins: memory["allowed_origins"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+          allowLoopbackHTTP: memory["allow_loopback_http"]?.boolValue ?? false,
+          translation: transConfig,
+          defaultProviderID: memory["default_provider"]?.stringValue,
+          providers: parsedMemoryProviders
+        )
+      }
+    } else if !parsedMemoryProviders.isEmpty {
       let transTable = doc.tables["memory.translation"] ?? [:]
       let transConfig = MemoryTranslationConfig(
         geminiAPIKeyFile: transTable["gemini_api_key_file"]?.stringValue,
@@ -467,16 +600,17 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
           ?? MemoryTranslationConfig.defaultEndpoints
       )
       config.memory = MemoryConfig(
-        qdrantURL: qdrantURL,
-        collections: memory["collections"]?.arrayValue?.compactMap(\.stringValue) ?? [],
-        privateCollections: memory["private_collections"]?.arrayValue?.compactMap(\.stringValue) ?? [],
-        apiKeyEnv: memory["api_key_env"]?.stringValue,
-        apiKeyFile: memory["api_key_file"]?.stringValue,
-        unlockSecret: memory["unlock_secret"]?.stringValue,
-        cliCommand: memory["cli_command"]?.stringValue,
-        allowedOrigins: memory["allowed_origins"]?.arrayValue?.compactMap(\.stringValue) ?? [],
-        allowLoopbackHTTP: memory["allow_loopback_http"]?.boolValue ?? false,
-        translation: transConfig
+        qdrantURL: "",
+        translation: transConfig,
+        providers: parsedMemoryProviders
+      )
+    }
+
+    if let mlx = doc.tables["mlx"] {
+      config.mlx = MLXConfig(
+        baseURL: mlx["base_url"]?.stringValue ?? mlx["url"]?.stringValue ?? MLXConfig.defaultBaseURL,
+        model: mlx["model"]?.stringValue,
+        timeoutSeconds: mlx["timeout_seconds"]?.doubleValue ?? 30
       )
     }
 

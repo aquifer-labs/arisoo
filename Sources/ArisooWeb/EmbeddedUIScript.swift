@@ -539,6 +539,9 @@ enum EmbeddedUIScript {
         lvPollId: null,
         lvElapsedId: null,
         memView: 'graph',
+        memProviders: [],
+        memProviderId: '',
+        memActiveCaps: null,
         memState: 'active',
         memCol: '',
         memNs: '',
@@ -1341,6 +1344,22 @@ enum EmbeddedUIScript {
         byId('hs-dur').textContent = durs.length ? fmtDur(durs[Math.floor(durs.length / 2)]) : '-';
         const freeMB = state.health?.available_memory_mb;
         byId('hs-mem').textContent = freeMB != null ? (freeMB >= 1024 ? (freeMB / 1024).toFixed(1) + ' GB' : fmtNum(freeMB) + ' MB') : '-';
+
+        const catBanner = byId('home-catalog-banner');
+        if (catBanner) {
+          if (state.health?.catalog_state === 'degraded') {
+            const defCnt = Number(state.health.deferred_count || 0);
+            const reason = state.health.degraded_reason ? ` (${state.health.degraded_reason})` : '';
+            const suffix = defCnt > 0 ? ` · ${defCnt} job${defCnt === 1 ? '' : 's'} deferred` : '';
+            catBanner.replaceChildren(
+              el('strong', 'Catalog unavailable — waiting for auto-recovery. '),
+              el('span', `Scheduled jobs are safely deferred${suffix}${reason}.`, 'muted')
+            );
+            catBanner.hidden = false;
+          } else {
+            catBanner.hidden = true;
+          }
+        }
 
         const attn = [];
         staleList.slice(0, 4).forEach(f => {
@@ -5927,6 +5946,117 @@ enum EmbeddedUIScript {
         if (isCompact()) openSheet('Event Inspector', insp, { borrow: true, kind: 'mem-reader' });
       }
 
+      function memWithProvider(path) {
+        if (!state.memProviderId) return path;
+        const sep = path.includes('?') ? '&' : '?';
+        return `${path}${sep}provider=${encodeURIComponent(state.memProviderId)}`;
+      }
+
+      function applyMemoryProviderCaps() {
+        const caps = state.memActiveCaps || { graph: true, work_items: true, dreams: true, okf_tiers: true, timeline: true, write: true };
+        const viewCap = {
+          graph: caps.graph !== false,
+          'work-items': caps.work_items !== false,
+          dreams: caps.dreams !== false,
+          okf: caps.okf_tiers !== false,
+          timeline: caps.timeline !== false,
+          telemetry: (caps.dreams !== false) || (caps.timeline !== false),
+        };
+        const modeEl = byId('mem-view-mode');
+        if (modeEl) {
+          modeEl.querySelectorAll('button[data-view]').forEach(btn => {
+            const v = btn.dataset.view;
+            if (Object.prototype.hasOwnProperty.call(viewCap, v)) {
+              btn.hidden = !viewCap[v];
+            }
+          });
+        }
+        const newBtn = byId('mem-new-btn');
+        if (newBtn) newBtn.hidden = caps.write === false;
+        if (Object.prototype.hasOwnProperty.call(viewCap, state.memView) && !viewCap[state.memView]) {
+          state.memView = 'list';
+        }
+      }
+
+      function renderMemoryProviderSwitcher() {
+        const host = byId('mem-provider-switcher');
+        if (!host) return;
+        const list = Array.isArray(state.memProviders) ? state.memProviders : [];
+        if (!list.length) { host.hidden = true; return; }
+        host.hidden = false;
+        host.replaceChildren(...list.map(p => {
+          const isAct = (state.memProviderId || list[0]?.id) === p.id;
+          const btn = el('button', null, 'mem-provider-pill' + (isAct ? ' active' : ''));
+          btn.type = 'button';
+          btn.title = p.detail || p.kind || p.id;
+          btn.setAttribute('aria-pressed', String(isAct));
+          btn.append(el('span', p.display_name || p.id));
+          if (p.recommended) btn.append(el('span', 'Recommended', 'mem-provider-rec'));
+          btn.addEventListener('click', () => {
+            if (state.memProviderId === p.id) return;
+            state.memProviderId = p.id;
+            state.memActiveCaps = p.capabilities || null;
+            state.memCol = '';
+            state.memNs = '';
+            state.memTag = '';
+            state.memOffset = 0;
+            state.memFacetsCache.clear();
+            state.memTelemetry = null;
+            applyMemoryProviderCaps();
+            renderMemoryProviderSwitcher();
+            renderMemory();
+          });
+          return btn;
+        }));
+      }
+
+      async function ensureMemoryProviders() {
+        if (state.memProviders.length) {
+          applyMemoryProviderCaps();
+          renderMemoryProviderSwitcher();
+          return;
+        }
+        try {
+          const res = await api('memory/providers');
+          const list = Array.isArray(res?.providers) ? res.providers : [];
+          state.memProviders = list;
+          if (!state.memProviderId) {
+            state.memProviderId = res?.active || list.find(x => x.is_default)?.id || list[0]?.id || '';
+          }
+          const active = list.find(x => x.id === state.memProviderId) || list[0] || null;
+          state.memActiveCaps = active?.capabilities || null;
+          applyMemoryProviderCaps();
+          renderMemoryProviderSwitcher();
+        } catch (_) {
+          applyMemoryProviderCaps();
+        }
+      }
+
+      function renderSchedulerStatusCard(sched) {
+        if (!sched) return null;
+        const card = el('div', null, 'obs-card sched-status-card');
+        const head = el('div', null, 'pd-strip-head');
+        head.append(el('h3', 'Artesian Native OS Scheduler'));
+        const badgeText = !sched.available
+          ? 'Unavailable'
+          : (sched.active ? `Active (${sched.backend || 'os'})` : `Inactive (${sched.backend || 'os'})`);
+        const badgeCls = sched.available && sched.active ? 'human' : 'stale';
+        head.append(el('span', badgeText, 'obs-status-chip ' + badgeCls));
+        card.append(head);
+        if (!sched.available) {
+          card.append(el('div', sched.error || 'artesian upkeep schedule status --json not reported by current CLI.', 'muted'));
+          return card;
+        }
+        const row = el('div', null, 'sched-meta-row');
+        if (sched.label) row.append(el('span', `Unit: ${sched.label}`, 'mono'));
+        if (sched.interval) row.append(el('span', `Interval: ${sched.interval}`));
+        if (sched.next_run) row.append(el('span', `Next: ${relTime(sched.next_run)} (${sched.next_run})`, 'num'));
+        if (sched.last_run) row.append(el('span', `Last: ${relTime(sched.last_run)} · ${sched.last_status || 'ok'}`, 'num'));
+        if (!row.children.length) row.append(el('span', 'No schedule receipt details reported.', 'muted'));
+        card.append(row);
+        return card;
+      }
+
       function renderMemoryTelemetry(err) {
         const host = byId('mem-telemetry-wrap');
         if (!host) return;
@@ -6251,7 +6381,11 @@ enum EmbeddedUIScript {
           evCard.append(sc);
         }
 
-        host.replaceChildren(banner, flowCard, tv2Card, artCard, grid, evCard);
+        const schedCard = renderSchedulerStatusCard(t.scheduler);
+        const sections = [banner];
+        if (schedCard) sections.push(schedCard);
+        sections.push(flowCard, tv2Card, artCard, grid, evCard);
+        host.replaceChildren(...sections);
       }
 
       // ARI-08 View 3: Dreaming & Consolidation Queue (live dry-run triggers + consolidation cards)
@@ -6308,6 +6442,8 @@ enum EmbeddedUIScript {
           return b;
         };
         const parts = [banner];
+        const schedCard = renderSchedulerStatusCard(t.scheduler);
+        if (schedCard) parts.push(schedCard);
         // Live consolidation summary cards
         const consRuns = Array.isArray(t.consolidation_runs) ? t.consolidation_runs : (Array.isArray(t.upkeep_states) ? t.upkeep_states : []);
         if (consRuns.length) {
@@ -6459,9 +6595,9 @@ enum EmbeddedUIScript {
           if (state.memCol) qs.set('collection', state.memCol);
           let res;
           try {
-            res = await api('memory/nodes?' + qs);
+            res = await api(memWithProvider('memory/nodes?' + qs));
           } catch (_) {
-            res = await api('memory?' + qs);
+            res = await api(memWithProvider('memory?' + qs));
           }
           const rows = Array.isArray(res) ? res : (res?.nodes || res?.items || []);
           state.okfTierNodes = rows;
@@ -6486,12 +6622,13 @@ enum EmbeddedUIScript {
         const tierCounts = { t0: 0, t1: 0, t2: 0, t3: 0, t4: 0 };
         items.forEach(m => {
           const tt = String(m.trust_tier || '').toLowerCase();
+          const ot = String(m.okf_tier || '').toLowerCase();
           const tier = String(m.tier || '').toLowerCase();
-          if (tier === 't0' || tier === 'working') tierCounts.t0++;
-          else if (tier === 't1' || tier === 'l1-atom' || tier === 'short_term') tierCounts.t1++;
-          else if (tier === 't2' || tier === 'l2-scenario' || tier === 'long_term') tierCounts.t2++;
-          else if (tier === 't3' || tier === 'l3-project' || tier === 'okf') tierCounts.t3++;
-          else if (tier === 't4' || m.archived) tierCounts.t4++;
+          if (ot.startsWith('t0') || tier === 't0' || tier === 'working') tierCounts.t0++;
+          else if (ot.startsWith('t1') || tier === 't1' || tier === 'l1-atom' || tier === 'short_term') tierCounts.t1++;
+          else if (ot.startsWith('t2') || tier === 't2' || tier === 'l2-scenario' || tier === 'long_term') tierCounts.t2++;
+          else if (ot.startsWith('t3') || tier === 't3' || tier === 'l3-project' || tier === 'okf' || ot.includes('canonical')) tierCounts.t3++;
+          else if (ot.startsWith('t4') || tier === 't4' || m.archived) tierCounts.t4++;
           const hasHuman = tt.includes('human') || (m.verified || []).some(v => String(v).startsWith('human:'));
           if (hasHuman) human++;
           else if (tt.includes('machine') || (m.verified || []).length) machine++;
@@ -8472,6 +8609,8 @@ enum EmbeddedUIScript {
       async function renderMemory(opts = {}) {
         const seq = ++state.memoryRenderSeq;
         const soft = Boolean(opts.softRefresh);
+        await ensureMemoryProviders();
+        if (seq !== state.memoryRenderSeq) return;
         mountListbox(byId('mem-sort-lb'), [
           { value: 'recent', label: 'Recent' },
           { value: 'used', label: 'Most Used' },
@@ -8608,7 +8747,7 @@ enum EmbeddedUIScript {
             state.memFacets = cachedFacet.data;
             renderMemoryFacets();
           } else {
-            api('memory/facets?' + fQs).then(d => {
+            api(memWithProvider('memory/facets?' + fQs)).then(d => {
               state.memFacetsCache.set(facetKey, { ts: Date.now(), data: d });
               if (seq === state.memoryRenderSeq) {
                 state.memFacets = d;
@@ -8617,10 +8756,10 @@ enum EmbeddedUIScript {
             }).catch(() => {});
           }
 
-          const calls = [api('memory?' + qQs), api('memory/status')];
+          const calls = [api(memWithProvider('memory?' + qQs)), api(memWithProvider('memory/status'))];
           const needTelemetry = state.memView === 'telemetry' || state.memView === 'timeline' || state.memView === 'dreams';
           const telIdx = needTelemetry ? calls.length : -1;
-          if (needTelemetry) calls.push(api('memory/telemetry'));
+          if (needTelemetry) calls.push(api(memWithProvider('memory/telemetry')));
 
           const needGraph = state.memView === 'graph';
           let graphIdx = -1;
@@ -8638,7 +8777,7 @@ enum EmbeddedUIScript {
               gQs.set('ego_hops', String(state.memEgoHops || 1));
             }
             graphIdx = calls.length;
-            calls.push(api('memory/graph?' + gQs));
+            calls.push(api(memWithProvider('memory/graph?' + gQs)));
           }
 
           const results = await Promise.allSettled(calls);

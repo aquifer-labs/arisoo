@@ -1,7 +1,39 @@
 import ArisooCore
+import ArisooEngine
 import ArisooPolyglot
 import Darwin
 import Foundation
+
+/// Live catalog circuit-breaker state exposed on `/api/health`.
+public struct CatalogHealthSnapshot: Sendable, Codable, Equatable {
+  public var state: String
+  public var degradedReason: String?
+  public var degradedSince: String?
+  public var deferredCount: Int
+  public var deferredJobIDs: [String]
+
+  public init(
+    state: String,
+    degradedReason: String? = nil,
+    degradedSince: String? = nil,
+    deferredCount: Int = 0,
+    deferredJobIDs: [String] = []
+  ) {
+    self.state = state
+    self.degradedReason = degradedReason
+    self.degradedSince = degradedSince
+    self.deferredCount = deferredCount
+    self.deferredJobIDs = deferredJobIDs
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case state
+    case degradedReason = "degraded_reason"
+    case degradedSince = "degraded_since"
+    case deferredCount = "deferred_count"
+    case deferredJobIDs = "deferred_job_ids"
+  }
+}
 
 /// Runs registered jobs with a separate concurrency budget for each pool.
 public actor Scheduler {
@@ -35,6 +67,8 @@ public actor Scheduler {
   private let runner: PolyglotRunner
   private let caps: [PoolName: Int]
   private let onRunFinished: (@Sendable (JobRunRecord, JobSpec) async -> Void)?
+  private let catalogProbe: (@Sendable () async -> String?)?
+  private let catalogRecoveryIntervalSeconds: TimeInterval
   private var jobs: [String: Job] = [:]
   private var dagMetadata: [String: DAGMetadata] = [:]
   private var taskToDAG: [String: String] = [:]
@@ -44,6 +78,10 @@ public actor Scheduler {
   private var waiting: [PoolName: [CheckedContinuation<Void, any Error>]] = [:]
   private var nextTicks: [String: Date] = [:]
   private var catchUp: Set<String> = []
+  private var catalogDegradedReason: String?
+  private var catalogDegradedSince: Date?
+  private var deferredDuringOutage: Set<String> = []
+  private var recoveryProbeTask: Task<Void, Never>?
   private var timer: Task<Void, Never>?
   private var started = false
   private var stopping = false
@@ -61,7 +99,9 @@ public actor Scheduler {
     poolConcurrency: [PoolName: Int] = [:],
     runner: PolyglotRunner = PolyglotRunner(),
     liveLogs: LiveRunLogBuffer = LiveRunLogBuffer(),
-    onRunFinished: (@Sendable (JobRunRecord, JobSpec) async -> Void)? = nil
+    onRunFinished: (@Sendable (JobRunRecord, JobSpec) async -> Void)? = nil,
+    catalogProbe: (@Sendable () async -> String?)? = nil,
+    catalogRecoveryIntervalSeconds: TimeInterval = 20
   ) throws {
     guard poolConcurrency.values.allSatisfy({ $0 > 0 }) else {
       throw ArisooError.invalidConfig("Pool concurrency must be positive")
@@ -98,6 +138,8 @@ public actor Scheduler {
     self.runner = runner
     caps = poolConcurrency
     self.onRunFinished = onRunFinished
+    self.catalogProbe = catalogProbe
+    self.catalogRecoveryIntervalSeconds = max(0.05, catalogRecoveryIntervalSeconds)
   }
 
   /// Registers a new job and optionally associates an in-process handler with it.
@@ -134,8 +176,11 @@ public actor Scheduler {
     let oldTimer = timer
     timer = nil
     oldTimer?.cancel()
+    recoveryProbeTask?.cancel()
+    recoveryProbeTask = nil
     nextTicks.removeAll()
     catchUp.removeAll()
+    deferredDuringOutage.removeAll()
     let active = Array(runs.values)
     for run in active { run.cancel() }
     let queued = waiting.values.flatMap { $0 }
@@ -400,6 +445,112 @@ public actor Scheduler {
     try await ledger.recentRuns(jobID: jobID, status: status, limit: limit, tenant: tenant)
   }
 
+  /// Returns the current catalog circuit-breaker state and deferred job count.
+  public func catalogHealth() -> CatalogHealthSnapshot {
+    guard let reason = catalogDegradedReason else {
+      return CatalogHealthSnapshot(
+        state: "healthy",
+        deferredCount: deferredDuringOutage.count,
+        deferredJobIDs: deferredDuringOutage.sorted()
+      )
+    }
+    return CatalogHealthSnapshot(
+      state: "degraded",
+      degradedReason: reason,
+      degradedSince: catalogDegradedSince?.ISO8601Format(),
+      deferredCount: deferredDuringOutage.count,
+      deferredJobIDs: deferredDuringOutage.sorted()
+    )
+  }
+
+  /// Opens the catalog circuit breaker and begins bounded recovery probing.
+  public func markCatalogDegraded(_ reason: String) {
+    if catalogDegradedReason == nil {
+      catalogDegradedSince = .now
+    }
+    catalogDegradedReason = reason
+    ensureRecoveryProbeLoop()
+  }
+
+  /// Runs a single catalog health probe and dispatches a catch-up wave on `degraded -> healthy`.
+  @discardableResult
+  public func probeCatalogNow() async -> CatalogHealthSnapshot {
+    guard let catalogProbe else { return catalogHealth() }
+    if let errReason = await catalogProbe() {
+      markCatalogDegraded(errReason)
+      return catalogHealth()
+    }
+    if catalogDegradedReason != nil {
+      catalogDegradedReason = nil
+      catalogDegradedSince = nil
+      recoveryProbeTask?.cancel()
+      recoveryProbeTask = nil
+      dispatchDeferredCatchUpWave()
+    }
+    return catalogHealth()
+  }
+
+  private func ensureRecoveryProbeLoop() {
+    guard catalogProbe != nil, recoveryProbeTask == nil, !stopping else { return }
+    let interval = catalogRecoveryIntervalSeconds
+    recoveryProbeTask = Task(priority: .utility) { [weak self] in
+      while !Task.isCancelled {
+        do {
+          try await Task.sleep(for: .seconds(interval))
+        } catch {
+          return
+        }
+        guard let self else { return }
+        let snap = await self.probeCatalogNow()
+        if snap.state == "healthy" { return }
+      }
+    }
+  }
+
+  private func dispatchDeferredCatchUpWave() {
+    guard !stopping, !deferredDuringOutage.isEmpty else { return }
+    let deferredIDs = deferredDuringOutage
+    deferredDuringOutage.removeAll()
+    // Order deferred jobs so prerequisites run before dependents; deduplicate by job ID.
+    var remaining = deferredIDs.compactMap { jobs[$0] }
+    var ordered: [Job] = []
+    var seen = Set<String>()
+    while !remaining.isEmpty {
+      let remainingIDs = Set(remaining.map(\.spec.id))
+      let ready = remaining
+        .filter { job in job.spec.dependsOn.allSatisfy { !remainingIDs.contains($0) } }
+        .sorted { $0.spec.id < $1.spec.id }
+      let batch = ready.isEmpty ? remaining.sorted { $0.spec.id < $1.spec.id } : ready
+      for job in batch where seen.insert(job.spec.id).inserted {
+        ordered.append(job)
+      }
+      let batchIDs = Set(batch.map(\.spec.id))
+      remaining.removeAll { batchIDs.contains($0.spec.id) }
+    }
+    for (idx, job) in ordered.enumerated() where job.spec.enabled && runs[job.spec.id] == nil {
+      if idx == 0 {
+        _ = enqueue(job, trigger: "schedule")
+      } else {
+        let staggerMs = min(idx * 50, 2_000)
+        Task(priority: .utility) { [weak self] in
+          try? await Task.sleep(for: .milliseconds(staggerMs))
+          await self?.enqueueDeferredIfHealthy(jobID: job.spec.id)
+        }
+      }
+    }
+  }
+
+  private func enqueueDeferredIfHealthy(jobID: String) {
+    guard !stopping, catalogDegradedReason == nil, let job = jobs[jobID],
+      job.spec.enabled, runs[jobID] == nil
+    else { return }
+    _ = enqueue(job, trigger: "schedule")
+  }
+
+  private func isCatalogBacked(_ job: Job) -> Bool {
+    job.spec.kind == .sql || job.spec.kind == .swift
+  }
+
   /// Reports whether a run is queued, executing, or waiting to retry.
   public func isRunning(_ jobID: String) -> Bool { runs[jobID] != nil }
 
@@ -476,6 +627,10 @@ public actor Scheduler {
     for (id, _) in due {
       guard let job = jobs[id] else { continue }
       nextTicks[id] = job.schedule?.nextFire(after: now)
+      if catalogDegradedReason != nil, isCatalogBacked(job) {
+        deferredDuringOutage.insert(id)
+        continue
+      }
       if runs[id] != nil {
         catchUp.insert(id)
       } else {
@@ -675,6 +830,13 @@ public actor Scheduler {
       try await ledger.recordFinish(record)
       if let onRunFinished {
         await onRunFinished(record, spec)
+      }
+      if trigger == "schedule", status == .failed, isCatalogBacked(job),
+        let detail, CatalogErrorClassifier.isTransient(detail)
+      {
+        markCatalogDegraded(detail)
+        deferredDuringOutage.insert(spec.id)
+        return record
       }
       if status == .succeeded || attempt > spec.maxRetries || attempt == Int.max
         || Task.isCancelled

@@ -21,6 +21,7 @@ public enum ArisooConstants {
 /// Canonical REST API route paths served by `ArisooWebServer`.
 public enum WebRoute {
   public static let memory = "/api/memory"
+  public static let memoryProviders = "/api/memory/providers"
   public static let memoryStatus = "/api/memory/status"
   public static let memoryFacets = "/api/memory/facets"
   public static let memoryGraph = "/api/memory/graph"
@@ -47,6 +48,7 @@ public enum QdrantField {
   public static let metadataKind = "metadata.kind"
   public static let extV2 = "artesian.v2.ext"
   public static let okfType = "okf_type"
+  public static let okfTier = "okf_tier"
   public static let namespacePath = "namespace_path"
   public static let project = "project"
   public static let state = "state"

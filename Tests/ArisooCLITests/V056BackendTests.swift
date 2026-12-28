@@ -52,10 +52,10 @@ private func makeMockSession() -> URLSession {
 
 @Suite("Arisoo v0.5.6 Backend Tests", .serialized)
 struct V056BackendTests {
-  @Test("Version is 0.5.6 and PWA service worker cache is arisoo-shell-v11")
+  @Test("Version is 0.5.7 and PWA service worker cache is arisoo-shell-v12")
   func versionAndPWACache() {
-    #expect(ArisooVersion.current == "0.5.6")
-    #expect(PWAAssets.serviceWorkerJS.contains("arisoo-shell-v11"))
+    #expect(ArisooVersion.current == "0.5.7")
+    #expect(PWAAssets.serviceWorkerJS.contains("arisoo-shell-v12"))
   }
 
   @Test("Language detection handles ru, en, mixed, and native short-circuit")
