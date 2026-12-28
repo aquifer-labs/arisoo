@@ -929,13 +929,136 @@ public struct ConnectorMCPServerSummary: Sendable, Codable, Equatable {
   }
 }
 
+public struct ConnectorMCPCapabilities: Sendable, Codable, Equatable {
+  public var canEditACL: Bool
+  public var canTestServer: Bool
+  public var canToggleServer: Bool
+  public var note: String?
+
+  public init(
+    canEditACL: Bool = false,
+    canTestServer: Bool = false,
+    canToggleServer: Bool = false,
+    note: String? = nil
+  ) {
+    self.canEditACL = canEditACL
+    self.canTestServer = canTestServer
+    self.canToggleServer = canToggleServer
+    self.note = note
+  }
+}
+
 public struct ConnectorMCPReport: Sendable, Codable, Equatable {
   public var revision: Int?
   public var servers: [ConnectorMCPServerSummary]
+  public var capabilities: ConnectorMCPCapabilities
 
-  public init(revision: Int? = nil, servers: [ConnectorMCPServerSummary] = []) {
+  public init(
+    revision: Int? = nil,
+    servers: [ConnectorMCPServerSummary] = [],
+    capabilities: ConnectorMCPCapabilities = ConnectorMCPCapabilities()
+  ) {
     self.revision = revision
     self.servers = servers
+    self.capabilities = capabilities
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case revision, servers, capabilities
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.revision = try c.decodeIfPresent(Int.self, forKey: .revision)
+    self.servers = try c.decodeIfPresent([ConnectorMCPServerSummary].self, forKey: .servers) ?? []
+    self.capabilities = try c.decodeIfPresent(ConnectorMCPCapabilities.self, forKey: .capabilities)
+      ?? ConnectorMCPCapabilities()
+  }
+}
+
+/// Safe model catalog entry (never contains API keys, auth headers, or endpoint secrets).
+public struct ConnectorCatalogModel: Sendable, Codable, Equatable {
+  public var id: String
+  public var label: String
+  public var visible: Bool
+
+  public init(id: String, label: String, visible: Bool = true) {
+    self.id = id
+    self.label = label
+    self.visible = visible
+  }
+}
+
+/// Grouped provider entry for cascading Agent Settings dropdowns.
+public struct ConnectorCatalogProvider: Sendable, Codable, Equatable {
+  public var id: String
+  public var label: String
+  public var enabled: Bool
+  public var models: [ConnectorCatalogModel]
+
+  public init(id: String, label: String, enabled: Bool = true, models: [ConnectorCatalogModel] = []) {
+    self.id = id
+    self.label = label
+    self.enabled = enabled
+    self.models = models
+  }
+}
+
+/// Live provider/model/effort catalog assembled from OpenBot state and local model manifests.
+public struct ConnectorModelCatalog: Sendable, Codable, Equatable {
+  public var providers: [ConnectorCatalogProvider]
+  public var efforts: [String]
+  public var defaultProvider: String?
+  public var defaultModel: String?
+  public var sources: [String]
+
+  public init(
+    providers: [ConnectorCatalogProvider] = [],
+    efforts: [String] = ["low", "medium", "high", "xhigh"],
+    defaultProvider: String? = nil,
+    defaultModel: String? = nil,
+    sources: [String] = []
+  ) {
+    self.providers = providers
+    self.efforts = efforts
+    self.defaultProvider = defaultProvider
+    self.defaultModel = defaultModel
+    self.sources = sources
+  }
+}
+
+/// Result of a safe MCP server JSON-RPC `initialize` probe (never contains env or header values).
+public struct ConnectorMCPTestResult: Sendable, Codable, Equatable {
+  public var ok: Bool
+  public var serverID: String
+  public var transport: String
+  public var latencyMs: Int
+  public var serverName: String?
+  public var serverVersion: String?
+  public var protocolVersion: String?
+  public var toolCount: Int?
+  public var error: String?
+
+  public init(
+    ok: Bool,
+    serverID: String,
+    transport: String,
+    latencyMs: Int,
+    serverName: String? = nil,
+    serverVersion: String? = nil,
+    protocolVersion: String? = nil,
+    toolCount: Int? = nil,
+    error: String? = nil
+  ) {
+    self.ok = ok
+    self.serverID = serverID
+    self.transport = transport
+    self.latencyMs = latencyMs
+    self.serverName = serverName
+    self.serverVersion = serverVersion
+    self.protocolVersion = protocolVersion
+    self.toolCount = toolCount
+    self.error = error
   }
 }
 
@@ -1246,6 +1369,16 @@ public protocol AgentRuntimeConnector: Sendable {
     create: ConnectorAgentCreate,
     callerRole: MCPAccessMode
   ) async throws -> JSONValue
+
+  // v0.5.5 catalog, interactive ACL management, and safe MCP test probe
+  func modelCatalog() async throws -> ConnectorModelCatalog
+  func updateMCPAccess(
+    serverID: String,
+    everyone: String,
+    agents: [String],
+    callerRole: MCPAccessMode
+  ) async throws -> ConnectorMCPAccessReport
+  func testMCPServer(serverID: String) async throws -> ConnectorMCPTestResult
 }
 
 public extension AgentRuntimeConnector {
@@ -1295,6 +1428,32 @@ public extension AgentRuntimeConnector {
     throw ConnectorConflictError(
       code: "unsupported",
       message: "Connector '\(id)' does not support creating teammate agents."
+    )
+  }
+
+  func modelCatalog() async throws -> ConnectorModelCatalog {
+    ConnectorModelCatalog()
+  }
+
+  func updateMCPAccess(
+    serverID: String,
+    everyone: String,
+    agents: [String],
+    callerRole: MCPAccessMode
+  ) async throws -> ConnectorMCPAccessReport {
+    throw ConnectorConflictError(
+      code: "unsupported",
+      message: "Connector '\(id)' does not support updating MCP access rules."
+    )
+  }
+
+  func testMCPServer(serverID: String) async throws -> ConnectorMCPTestResult {
+    ConnectorMCPTestResult(
+      ok: false,
+      serverID: serverID,
+      transport: "unknown",
+      latencyMs: 0,
+      error: "Connector '\(id)' does not support MCP server probes."
     )
   }
 

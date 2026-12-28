@@ -142,7 +142,15 @@ public protocol ArisooWebBackend: Sendable {
   func connectorWebhooks(id: String, limit: Int) async throws -> JSONValue
   func connectorTriggerRoutine(id: String, routineID: String, body: JSONValue) async throws -> JSONValue
   func connectorCreateAgent(id: String, parentAgentID: String, body: JSONValue) async throws -> JSONValue
+  func connectorCatalog(id: String) async throws -> JSONValue
+  func connectorUpdateMCPAccess(id: String, serverID: String, body: JSONValue) async throws -> JSONValue
+  func connectorTestMCPServer(id: String, serverID: String, body: JSONValue) async throws -> JSONValue
   func graphifySummary() async throws -> JSONValue
+
+  // v0.5.5 Multimodal Docs Resolver & Zero-Bloat Translation Cache
+  func resolveDoc(ref: String) async throws -> DocResolveResult
+  func openDoc(ref: String, thumb: Bool) async throws -> DocOpenPayload
+  func translateMemory(nodeId: String, lang: String, title: String, content: String) async throws -> MemoryTranslationResponse
 
   // v0.5.1 Official Arisoo Plugin System
   func listPlugins(unlocked: Bool) async -> JSONValue
@@ -651,6 +659,40 @@ public extension ArisooWebBackend {
 
   func connectorCreateAgent(id: String, parentAgentID: String, body: JSONValue) async throws -> JSONValue {
     throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorCatalog(id: String) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorUpdateMCPAccess(id: String, serverID: String, body: JSONValue) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func connectorTestMCPServer(id: String, serverID: String, body: JSONValue) async throws -> JSONValue {
+    throw ArisooError.notFound("Connector '\(id)' not found.")
+  }
+
+  func resolveDoc(ref: String) async throws -> DocResolveResult {
+    _ = try DocumentMediaResolver.validateRef(ref)
+    return DocResolveResult(found: false, ref: ref, source: nil, reason: "not_configured")
+  }
+
+  func openDoc(ref: String, thumb: Bool) async throws -> DocOpenPayload {
+    _ = try DocumentMediaResolver.validateRef(ref)
+    throw ArisooError.notFound("Document '\(ref)' not found.")
+  }
+
+  func translateMemory(nodeId: String, lang: String, title: String, content: String) async throws -> MemoryTranslationResponse {
+    MemoryTranslationResponse(
+      available: false,
+      cached: false,
+      nodeId: nodeId,
+      lang: lang,
+      title: title,
+      content: content,
+      reason: "local_translator_offline"
+    )
   }
 
   func graphifySummary() async throws -> JSONValue {

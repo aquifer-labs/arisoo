@@ -1,5 +1,6 @@
 import ArisooCore
 import ArisooEngine
+import ArisooOrchestrator
 import ArisooPolyglot
 import ArisooSQL
 import Foundation
@@ -271,6 +272,23 @@ struct DataFreshnessJob: ArisooJob {
   let alias: String
   let sources: [FreshnessSourceSpec]
   let expectationsTable: String?
+  var ledgerPath: String? = nil
+
+  private func resolveLedgerPath(configDir: String) -> String? {
+    if let explicit = ledgerPath, !explicit.isEmpty { return explicit }
+    let tomlURL = URL(fileURLWithPath: configDir).appendingPathComponent("arisoo.toml")
+    if let data = try? Data(contentsOf: tomlURL),
+      let text = String(data: data, encoding: .utf8),
+      let cfg = try? ArisooConfig.parse(toml: text, baseDirectory: configDir)
+    {
+      let candidate = URL(fileURLWithPath: cfg.resolvedPath(cfg.lake.stateDirectory))
+        .appendingPathComponent("runs.sqlite3").path
+      if FileManager.default.fileExists(atPath: candidate) { return candidate }
+    }
+    let fallback = URL(fileURLWithPath: configDir)
+      .appendingPathComponent("state/runs.sqlite3").path
+    return FileManager.default.fileExists(atPath: fallback) ? fallback : nil
+  }
 
   func run(context: JobContext, secrets: any SecretProvider) async throws -> JobExecutionResult {
     guard !sources.isEmpty else {
@@ -391,6 +409,28 @@ struct DataFreshnessJob: ArisooJob {
         guard isView else { throw error }
         try await engine.execute("DROP VIEW IF EXISTS \(target)", timeoutSeconds: 30)
         try await engine.execute(createSQL, timeoutSeconds: 180)
+      }
+      // Authoritative durable SLA overrides from SQLite ledger survive CSV/seed reloads.
+      if let sqlitePath = resolveLedgerPath(configDir: context.configDir),
+        let ledger = try? RunLedger(path: sqlitePath),
+        let overrides = try? await ledger.listFreshnessSLAs(),
+        !overrides.isEmpty
+      {
+        for ov in overrides {
+          let disabled = ov.slaDisabled || ov.maxAgeMinutes <= 0
+          let maxAgeSQL = disabled ? "NULL" : String(ov.maxAgeMinutes)
+          let staleExpr = disabled
+            ? "FALSE"
+            : "coalesce(age_minutes > \(ov.maxAgeMinutes), TRUE)"
+          var sets = ["max_age_minutes = \(maxAgeSQL)", "is_stale = \(staleExpr)"]
+          if let job = ov.job?.trimmingCharacters(in: .whitespacesAndNewlines), !job.isEmpty {
+            sets.append("job = \(q(job))")
+          }
+          try? await engine.execute(
+            "UPDATE \(target) SET \(sets.joined(separator: ", ")) WHERE lower(source) = lower(\(q(ov.source)))",
+            timeoutSeconds: 15
+          )
+        }
       }
       let summaryTable = try await engine.query(
         "SELECT count(*)::BIGINT, coalesce(sum(CASE WHEN is_stale THEN 1 ELSE 0 END), 0)::BIGINT FROM \(target)",

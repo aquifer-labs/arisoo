@@ -85,6 +85,18 @@ private struct MockSSEBackend: ArisooWebBackend {
   func connectorCreateAgent(id: String, parentAgentID: String, body: JSONValue) async throws -> JSONValue {
     .object(["connector_id": .string(id), "parentAgentID": .string(parentAgentID)])
   }
+  func connectorCatalog(id: String) async throws -> JSONValue {
+    .object(["connector_id": .string(id), "providers": .array([]), "efforts": .array([.string("low"), .string("medium"), .string("high")])])
+  }
+  func connectorUpdateMCPAccess(id: String, serverID: String, body: JSONValue) async throws -> JSONValue {
+    .object(["connector_id": .string(id), "serverID": .string(serverID), "ok": .bool(true)])
+  }
+  func connectorTestMCPServer(id: String, serverID: String, body: JSONValue) async throws -> JSONValue {
+    .object(["connector_id": .string(id), "serverID": .string(serverID), "ok": .bool(true), "latencyMs": .integer(12)])
+  }
+  func triggerJobAsync(id: String, params: [String: String]) async throws -> JobRunRecord {
+    JobRunRecord(runID: "run-async-1", jobID: id, pool: .fast, trigger: "web", status: .running, startedAt: Date(timeIntervalSince1970: 1_700_000_000))
+  }
 }
 
 @Suite("Arisoo Web Server SSE & Connector Conflicts v0.5.3")
@@ -160,5 +172,65 @@ struct ArisooWebServerTests {
     let (cd, cr) = try await URLSession.shared.data(for: createReq)
     #expect((cr as? HTTPURLResponse)?.statusCode == 200)
     #expect((try JSONValue.parse(data: cd).objectValue)?["parentAgentID"]?.stringValue == "agent-1")
+
+    // 4. Verify v0.5.5 binary favicons (ICO header 00 00 01 00 02 00 + PNG magic).
+    let (icoData, icoResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/favicon.ico")!)
+    let icoHTTP = try #require(icoResp as? HTTPURLResponse)
+    #expect(icoHTTP.statusCode == 200)
+    #expect(icoHTTP.value(forHTTPHeaderField: "Content-Type") == "image/x-icon")
+    #expect(icoData.prefix(6) == Data([0x00, 0x00, 0x01, 0x00, 0x02, 0x00]))
+
+    let (pngData, pngResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/favicon-32.png")!)
+    let pngHTTP = try #require(pngResp as? HTTPURLResponse)
+    #expect(pngHTTP.statusCode == 200)
+    #expect(pngHTTP.value(forHTTPHeaderField: "Content-Type") == "image/png")
+    #expect(pngData.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]))
+
+    // 5. Verify v0.5.5 path traversal rejection on /api/docs/open & /api/docs/resolve.
+    let (_, travResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/api/docs/open?ref=../../etc/passwd")!)
+    let travStatus = (travResp as? HTTPURLResponse)?.statusCode ?? 0
+    #expect(travStatus == 400 || travStatus == 403)
+
+    // 6. Verify v0.5.5 /api/memory/translate offline fallback.
+    var trReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/memory/translate")!)
+    trReq.httpMethod = "POST"
+    trReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    trReq.httpBody = Data(#"{"nodeId":"n1","lang":"ru","title":"Hi","content":"Body"}"#.utf8)
+    let (trd, trr) = try await URLSession.shared.data(for: trReq)
+    #expect((trr as? HTTPURLResponse)?.statusCode == 200)
+    let trObj = try JSONValue.parse(data: trd).objectValue
+    #expect(trObj?["available"]?.boolValue == false)
+    #expect(trObj?["reason"]?.stringValue == "local_translator_offline")
+
+    // 7. Verify v0.5.5 OpenBot catalog & MCP ACL/test routes.
+    let (catD, catR) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/api/connectors/openbot/catalog")!)
+    #expect((catR as? HTTPURLResponse)?.statusCode == 200)
+    #expect((try JSONValue.parse(data: catD).objectValue)?["connector_id"]?.stringValue == "openbot")
+
+    var aclReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/connectors/openbot/mcp-servers/srv-1/access")!)
+    aclReq.httpMethod = "POST"
+    aclReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    aclReq.httpBody = Data(#"{"everyone":"use","agents":["a1"]}"#.utf8)
+    let (aclD, aclR) = try await URLSession.shared.data(for: aclReq)
+    #expect((aclR as? HTTPURLResponse)?.statusCode == 200)
+    #expect((try JSONValue.parse(data: aclD).objectValue)?["serverID"]?.stringValue == "srv-1")
+
+    var mcpTestReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/connectors/openbot/mcp-servers/srv-1/test")!)
+    mcpTestReq.httpMethod = "POST"
+    mcpTestReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    let (mtD, mtR) = try await URLSession.shared.data(for: mcpTestReq)
+    #expect((mtR as? HTTPURLResponse)?.statusCode == 200)
+    #expect((try JSONValue.parse(data: mtD).objectValue)?["ok"]?.boolValue == true)
+
+    // 8. Verify unescaped /api/jobs/riot/sync/trigger works and returns running status + nested run.
+    var jobReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/jobs/riot/sync/trigger")!)
+    jobReq.httpMethod = "POST"
+    jobReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    let (jd, jr) = try await URLSession.shared.data(for: jobReq)
+    #expect((jr as? HTTPURLResponse)?.statusCode == 200)
+    let jObj = try JSONValue.parse(data: jd).objectValue
+    #expect(jObj?["jobID"]?.stringValue == "riot/sync")
+    #expect(jObj?["status"]?.stringValue == "running")
+    #expect(jObj?["run"]?.objectValue?["status"]?.stringValue == "running")
   }
 }

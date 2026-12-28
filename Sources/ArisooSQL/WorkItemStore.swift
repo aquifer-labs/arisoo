@@ -449,6 +449,19 @@ public enum WorkItemURLValidator {
   }
 }
 
+/// Per-project breakdown for unified cross-project work items.
+public struct WorkItemProjectCount: Sendable, Codable, Equatable {
+  public var project: String
+  public var assocCount: Int
+  public var partOfCount: Int
+
+  public init(project: String, assocCount: Int = 0, partOfCount: Int = 0) {
+    self.project = project
+    self.assocCount = assocCount
+    self.partOfCount = partOfCount
+  }
+}
+
 /// Summary row for `GET /api/memory/work-items`.
 public struct WorkItemSummary: Sendable, Codable, Equatable {
   public var key: WorkItemKey
@@ -467,6 +480,7 @@ public struct WorkItemSummary: Sendable, Codable, Equatable {
   public var lastActivityAt: String?
   public var isLegacy: Bool
   public var hasWorkItemRecord: Bool
+  public var projects: [WorkItemProjectCount]
 
   public init(
     key: WorkItemKey,
@@ -484,7 +498,8 @@ public struct WorkItemSummary: Sendable, Codable, Equatable {
     hasContradictions: Bool = false,
     lastActivityAt: String? = nil,
     isLegacy: Bool = false,
-    hasWorkItemRecord: Bool = false
+    hasWorkItemRecord: Bool = false,
+    projects: [WorkItemProjectCount] = []
   ) {
     self.key = key
     self.provider = provider
@@ -502,10 +517,11 @@ public struct WorkItemSummary: Sendable, Codable, Equatable {
     self.lastActivityAt = lastActivityAt
     self.isLegacy = isLegacy
     self.hasWorkItemRecord = hasWorkItemRecord
+    self.projects = projects
   }
 
   enum CodingKeys: String, CodingKey {
-    case key, provider, status, title
+    case key, provider, status, title, projects
     case externalURL = "external_url"
     case externalURLValid = "external_url_valid"
     case sourceLocator = "source_locator"
@@ -1122,11 +1138,27 @@ struct WorkItemRecordProjection: Sendable {
       ?? metaObj?["title"]?.stringValue
       ?? deriveTitle(from: content, fallback: collection)
     let taskID = payload["task_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let primaryRef = (wiObj?["primary_ref"]?.stringValue ?? taskID)
-      .flatMap { $0.isEmpty ? nil : $0 }
-    let secondaryRefs = (wiObj?["secondary_refs"]?.arrayValue ?? [])
+    let normalizedTaskRefs: [String] = (
+      payload["task_refs"]?.arrayValue ?? metaObj?["task_refs"]?.arrayValue ?? []
+    )
       .compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
+    let canonicalFromTaskRefs = normalizedTaskRefs.first { TaskRefHelper.parseCanonical($0) != nil }
+    let explicitPrimary = wiObj?["primary_ref"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let primaryRef: String? = {
+      if let explicitPrimary, !explicitPrimary.isEmpty { return explicitPrimary }
+      if let canonicalFromTaskRefs { return canonicalFromTaskRefs }
+      if let taskID, !taskID.isEmpty { return taskID }
+      return normalizedTaskRefs.first
+    }()
+    var secondarySet = Set<String>()
+    var secondaryRefs: [String] = []
+    for raw in (wiObj?["secondary_refs"]?.arrayValue ?? []).compactMap({
+      $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }) + normalizedTaskRefs {
+      guard !raw.isEmpty, raw != primaryRef, secondarySet.insert(raw).inserted else { continue }
+      secondaryRefs.append(raw)
+    }
     let parentRef = (wiObj?["parent_ref"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines))
       .flatMap { $0.isEmpty ? nil : $0 }
     let provider = (wiObj?["provider"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1305,12 +1337,87 @@ enum WorkItemAggregator {
       }
     }
 
+    // Deduplicate globally unique cross-project work items (e.g. jira:OKDWH-17642, gh:org/repo#12)
+    // within the SAME collection while keeping project-scoped `local:*` refs and distinct collections
+    // strictly isolated.
+    struct UnifiedGroupKey: Hashable {
+      let collection: String
+      let canonicalRef: String
+      let scopeIsolation: String
+    }
+    var unifiedGroups: [UnifiedGroupKey: [WorkItemSummary]] = [:]
+    for summary in canonicalBuckets.values.map({ $0.freeze() }) {
+      let scopeIso = summary.provider.lowercased() == "local" ? summary.key.resolvedScope : ""
+      let gk = UnifiedGroupKey(
+        collection: summary.key.collection,
+        canonicalRef: summary.key.canonicalTaskRef,
+        scopeIsolation: scopeIso
+      )
+      unifiedGroups[gk, default: []].append(summary)
+    }
+    let mergedCanonical: [WorkItemSummary] = unifiedGroups.values.map { group in
+      let sorted = group.sorted { a, b in
+        let ta = a.associatedCount + a.partOfCount
+        let tb = b.associatedCount + b.partOfCount
+        if ta != tb { return ta > tb }
+        if a.hasWorkItemRecord != b.hasWorkItemRecord { return a.hasWorkItemRecord }
+        return (a.lastActivityAt ?? "") > (b.lastActivityAt ?? "")
+      }
+      var primary = sorted[0]
+      let projectCounts = sorted.map {
+        WorkItemProjectCount(
+          project: $0.key.resolvedScope,
+          assocCount: $0.associatedCount,
+          partOfCount: $0.partOfCount
+        )
+      }
+      if sorted.count == 1 {
+        primary.projects = projectCounts
+        return primary
+      }
+      var sec = Set(primary.secondaryRefs)
+      var totalPartOf = 0
+      var totalAssoc = 0
+      var totalEdges = 0
+      var anyContra = false
+      var anyWI = false
+      var latest = primary.lastActivityAt
+      for item in sorted {
+        totalPartOf += item.partOfCount
+        totalAssoc += item.associatedCount
+        totalEdges += item.edgeCount
+        if item.hasContradictions { anyContra = true }
+        if item.hasWorkItemRecord { anyWI = true }
+        for s in item.secondaryRefs { sec.insert(s) }
+        if primary.externalURL == nil, let url = item.externalURL, item.externalURLValid {
+          primary.externalURL = url
+          primary.externalURLValid = true
+        }
+        if primary.title == primary.key.canonicalTaskRef, item.title != item.key.canonicalTaskRef {
+          primary.title = item.title
+        }
+        if let ts = item.lastActivityAt, !ts.isEmpty, (latest == nil || ts > latest!) {
+          latest = ts
+        }
+      }
+      primary.partOfCount = totalPartOf
+      primary.associatedCount = totalAssoc
+      primary.edgeCount = totalEdges
+      primary.hasContradictions = anyContra
+      primary.hasWorkItemRecord = anyWI
+      primary.secondaryRefs = Array(sec).sorted()
+      primary.lastActivityAt = latest
+      primary.projects = projectCounts
+      return primary
+    }
+
     let needle = query.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     func matches(_ s: WorkItemSummary) -> Bool {
       if let p = query.provider?.lowercased(), !p.isEmpty, s.provider.lowercased() != p { return false }
       if let st = query.status?.lowercased(), !st.isEmpty, s.status.lowercased() != st { return false }
       if !needle.isEmpty {
-        let hay = [s.key.canonicalTaskRef, s.title, s.key.resolvedScope, s.provider] + s.secondaryRefs
+        let projectNames = s.projects.map(\.project)
+        let hay = [s.key.canonicalTaskRef, s.title, s.key.resolvedScope, s.provider] + s.secondaryRefs + projectNames
         if !hay.contains(where: { $0.lowercased().contains(needle) }) { return false }
       }
       return true
@@ -1326,7 +1433,7 @@ enum WorkItemAggregator {
       return a.key.compositeID < b.key.compositeID
     }
 
-    let sortedCanonical = canonicalBuckets.values.map { $0.freeze() }
+    let sortedCanonical = mergedCanonical
       .filter(matches)
       .sorted(by: isOrderedBefore)
     let legacy = legacyBuckets.values.map { $0.freeze() }
@@ -1850,7 +1957,8 @@ enum WorkItemAggregator {
         hasContradictions: hasContradictions,
         lastActivityAt: lastActivityAt,
         isLegacy: isLegacy,
-        hasWorkItemRecord: hasWorkItemRecord
+        hasWorkItemRecord: hasWorkItemRecord,
+        projects: [WorkItemProjectCount(project: key.resolvedScope, assocCount: associatedCount, partOfCount: partOfCount)]
       )
     }
   }

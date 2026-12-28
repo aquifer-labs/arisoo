@@ -26,23 +26,32 @@ public struct OpenBotConnector: AgentRuntimeConnector {
   private let baseDirectory: String
   private let secretProvider: (any SecretProvider)?
   private let injectedSession: URLSession?
+  private let piModelsPath: String?
 
   public static let defaultSupportDirectory =
     FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent("Library/Application Support/OpenBot", isDirectory: true).path
+  public static let defaultPiModelsPath =
+    FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent(".pi/profiles/personal/models.json").path
 
   private static let maxResponseBytes = 4 * 1024 * 1024
+  private static let validMCPEveryoneLevels: Set<String> = ["none", "use", "manage"]
+  private static let supportedEfforts = ["low", "medium", "high", "xhigh"]
   private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
   private static let localScriptsHintUnavailable =
     "Enable Local scripts on an agent in OpenBot Settings to unlock live controls (currently in read-only SQLite fallback)."
   private static let localScriptsHintDisabled =
     "Connector mutations are disabled in arisoo.toml (set allow_mutations = true and list allowed_agent_ids)."
+  private static let mcpCapabilitiesNote =
+    "OpenBot Local Scripts HTTP API does not expose /v1/mcp-servers/toggle; ACL edits update openbot-mcp-access-v1.json atomically."
 
   public init(
     config: ConnectorConfig,
     baseDirectory: String = ".",
     secretProvider: (any SecretProvider)? = nil,
-    session: URLSession? = nil
+    session: URLSession? = nil,
+    piModelsPath: String? = nil
   ) {
     self.id = config.id
     self.displayName = config.displayName ?? ConnectorKind.openbot.defaultDisplayName
@@ -50,6 +59,7 @@ public struct OpenBotConnector: AgentRuntimeConnector {
     self.baseDirectory = baseDirectory
     self.secretProvider = secretProvider
     self.injectedSession = session
+    self.piModelsPath = piModelsPath
   }
 
   public func status() async -> ConnectorStatus {
@@ -515,6 +525,12 @@ public struct OpenBotConnector: AgentRuntimeConnector {
   }
 
   public func listMCPServers() async throws -> ConnectorMCPReport {
+    let caps = ConnectorMCPCapabilities(
+      canEditACL: true,
+      canTestServer: true,
+      canToggleServer: false,
+      note: Self.mcpCapabilitiesNote
+    )
     let access = try? await inspectMCPAccess()
     var accessByServer: [String: ConnectorMCPAccessEntry] = [:]
     for entry in access?.servers ?? [] {
@@ -523,12 +539,12 @@ public struct OpenBotConnector: AgentRuntimeConnector {
     guard config.allowSQLiteFallback, let dbPath = resolvedDBPath(),
       FileManager.default.fileExists(atPath: dbPath)
     else {
-      return ConnectorMCPReport(revision: access?.revision, servers: [])
+      return ConnectorMCPReport(revision: access?.revision, servers: [], capabilities: caps)
     }
     return try withReadOnlySQLite(path: dbPath) { db in
       let cols = Self.tableColumns(db: db, table: "projection_mcp_servers")
       guard cols.contains("mcp_server_id") else {
-        return ConnectorMCPReport(revision: access?.revision, servers: [])
+        return ConnectorMCPReport(revision: access?.revision, servers: [], capabilities: caps)
       }
       // NOTE: env_json and headers_json are decoded strictly to extract KEY names ONLY;
       // values are discarded immediately and never returned or logged.
@@ -573,7 +589,7 @@ public struct OpenBotConnector: AgentRuntimeConnector {
           staleBinaryWarning: Self.staleBinaryWarning(transport: transport, command: command, args: args)
         )
       }
-      return ConnectorMCPReport(revision: access?.revision, servers: servers)
+      return ConnectorMCPReport(revision: access?.revision, servers: servers, capabilities: caps)
     }
   }
 
@@ -1404,6 +1420,815 @@ public struct OpenBotConnector: AgentRuntimeConnector {
     }
     return URL(fileURLWithPath: Self.defaultSupportDirectory)
       .appendingPathComponent("openbot-mcp-access-v1.json").path
+  }
+
+  private func resolvedSupportDirectory() -> String {
+    if let accessPath = config.mcpAccessPath, !accessPath.isEmpty {
+      return URL(fileURLWithPath: resolvePath(accessPath)).deletingLastPathComponent().path
+    }
+    if let dbPath = config.dbPath, !dbPath.isEmpty {
+      return URL(fileURLWithPath: resolvePath(dbPath)).deletingLastPathComponent().path
+    }
+    return Self.defaultSupportDirectory
+  }
+
+  private func resolvedPiModelsPath() -> String? {
+    if let override = piModelsPath {
+      return override.isEmpty ? nil : resolvePath(override)
+    }
+    let tmpPrefix = FileManager.default.temporaryDirectory.standardizedFileURL.path
+    if let dbPath = config.dbPath, !dbPath.isEmpty {
+      let stdDB = URL(fileURLWithPath: resolvePath(dbPath)).standardizedFileURL.path
+      if stdDB.hasPrefix(tmpPrefix) || stdDB.hasPrefix("/tmp/") || stdDB.hasPrefix("/private/tmp/") {
+        return nil
+      }
+    }
+    return Self.defaultPiModelsPath
+  }
+
+  // MARK: - Model / Provider / Effort Catalog (strictly zero secrets)
+
+  public func modelCatalog() async throws -> ConnectorModelCatalog {
+    let supportDir = URL(fileURLWithPath: resolvedSupportDirectory())
+    var sources: [String] = []
+    var disabledProviders = Set<String>()
+    var hiddenByProvider: [String: Set<String>] = [:]
+    var defaultProvider: String?
+    var defaultModel: String?
+
+    // providerID -> (modelID -> label)
+    var modelsByProvider: [String: [String: String]] = [:]
+    var providerLabels: [String: String] = [:]
+    var dbUsageCounts: [String: Int] = [:]
+
+    func addModel(provider rawProvider: String, model rawModel: String, label rawLabel: String? = nil) {
+      let pid = rawProvider.trimmingCharacters(in: .whitespacesAndNewlines)
+      let mid = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !pid.isEmpty, !mid.isEmpty else { return }
+      if providerLabels[pid] == nil {
+        providerLabels[pid] = Self.humanProviderLabel(pid)
+      }
+      var bucket = modelsByProvider[pid] ?? [:]
+      let cleanLabel = rawLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+      if let cleanLabel, !cleanLabel.isEmpty {
+        bucket[mid] = cleanLabel
+      } else if bucket[mid] == nil {
+        bucket[mid] = mid
+      }
+      modelsByProvider[pid] = bucket
+    }
+
+    // 1. openbot-provider-use-v1.json
+    let providerUseURL = supportDir.appendingPathComponent("openbot-provider-use-v1.json")
+    if let json = Self.readSafeJSON(at: providerUseURL)?.objectValue {
+      sources.append("openbot-provider-use-v1.json")
+      for off in json["off"]?.arrayValue?.compactMap(\.stringValue) ?? [] {
+        let trimmed = off.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { disabledProviders.insert(trimmed) }
+      }
+    }
+
+    // 2. openbot-model-visibility-v1.json
+    let visibilityURL = supportDir.appendingPathComponent("openbot-model-visibility-v1.json")
+    if let json = Self.readSafeJSON(at: visibilityURL)?.objectValue {
+      sources.append("openbot-model-visibility-v1.json")
+      if let rawProviders = json["providers"]?.objectValue {
+        for (pid, pVal) in rawProviders {
+          let hidden = Set(pVal.objectValue?["hidden"]?.arrayValue?.compactMap(\.stringValue) ?? [])
+          if !hidden.isEmpty {
+            hiddenByProvider[pid, default: []].formUnion(hidden)
+          }
+        }
+      }
+    }
+
+    // 3. openbot-agent-defaults-v1.json
+    let defaultsURL = supportDir.appendingPathComponent("openbot-agent-defaults-v1.json")
+    if let json = Self.readSafeJSON(at: defaultsURL)?.objectValue {
+      sources.append("openbot-agent-defaults-v1.json")
+      defaultProvider = json["defaultProvider"]?.stringValue ?? json["provider"]?.stringValue
+      defaultModel = json["defaultModel"]?.stringValue ?? json["model"]?.stringValue
+    }
+
+    // 4. Local models.json manifests (instance-local + ~/.pi/profiles/personal/models.json)
+    // Intentionally extracts ONLY provider id, model id/name, and modelOverrides id/name.
+    var manifestCandidates: [(String, URL)] = [
+      ("models.json", supportDir.appendingPathComponent("models.json")),
+    ]
+    if let piPath = resolvedPiModelsPath() {
+      manifestCandidates.append(("pi-models.json", URL(fileURLWithPath: piPath)))
+    }
+    for (label, url) in manifestCandidates {
+      guard let root = Self.readSafeJSON(at: url)?.objectValue,
+        let rawProviders = root["providers"]?.objectValue
+      else { continue }
+      sources.append(label)
+      for (pid, pVal) in rawProviders {
+        guard let pObj = pVal.objectValue else { continue }
+        if let pName = pObj["name"]?.stringValue, !pName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          providerLabels[pid] = pName.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        for mItem in pObj["models"]?.arrayValue ?? [] {
+          guard let mo = mItem.objectValue, let mid = mo["id"]?.stringValue else { continue }
+          addModel(provider: pid, model: mid, label: mo["name"]?.stringValue)
+        }
+        if let overrides = pObj["modelOverrides"]?.objectValue {
+          for (mid, oVal) in overrides {
+            addModel(provider: pid, model: mid, label: oVal.objectValue?["name"]?.stringValue)
+          }
+        }
+      }
+    }
+
+    // 5. Read-only openbot.db distinct provider/model pairs
+    if config.allowSQLiteFallback, let dbPath = resolvedDBPath(),
+      FileManager.default.fileExists(atPath: dbPath)
+    {
+      try? withReadOnlySQLite(path: dbPath) { db in
+        sources.append("openbot.db")
+        let agentCols = Self.tableColumns(db: db, table: "projection_agents")
+        if agentCols.contains("agent_json") {
+          for (colModel, rawJSON) in Self.queryRows(
+            db: db,
+            sql: "SELECT \(Self.colOrNull(agentCols, "model")), agent_json FROM projection_agents",
+            map: { (Self.columnText($0, 0), Self.columnText($0, 1)) }
+          ) {
+            let obj = rawJSON.flatMap { (try? JSONValue.parse(data: Data($0.utf8)))?.objectValue }
+            let prov = obj?["provider"]?.stringValue
+            let mod = obj?["model"]?.stringValue ?? colModel
+            if let prov, let mod {
+              addModel(provider: prov, model: mod)
+              dbUsageCounts["\(prov)\u{1F}\(mod)", default: 0] += 1
+            } else if let mod {
+              let parts = mod.split(separator: "/", maxSplits: 1).map(String.init)
+              if parts.count == 2 {
+                addModel(provider: parts[0], model: mod)
+              } else {
+                addModel(provider: "default", model: mod)
+              }
+            }
+            let backupArr = obj?["backupModels"]?.objectValue?["order"]?.arrayValue
+              ?? obj?["backupModels"]?.arrayValue
+              ?? []
+            for bItem in backupArr {
+              guard let bo = bItem.objectValue,
+                let bp = bo["provider"]?.stringValue,
+                let bm = bo["model"]?.stringValue
+              else { continue }
+              addModel(provider: bp, model: bm)
+            }
+          }
+        }
+        for table in ["agent_routine_models", "agent_thread_models"] {
+          let cols = Self.tableColumns(db: db, table: table)
+          guard cols.contains("provider"), cols.contains("model") else { continue }
+          for (prov, mod) in Self.queryRows(
+            db: db,
+            sql: "SELECT DISTINCT provider, model FROM \(table) WHERE provider IS NOT NULL AND model IS NOT NULL",
+            map: { stmt -> (String, String)? in
+              guard let p = Self.columnText(stmt, 0), let m = Self.columnText(stmt, 1) else { return nil }
+              return (p, m)
+            }
+          ) {
+            addModel(provider: prov, model: mod)
+          }
+        }
+      }
+    }
+
+    // Ensure disabled providers appear even if they have no live models yet
+    for off in disabledProviders where providerLabels[off] == nil {
+      providerLabels[off] = Self.humanProviderLabel(off)
+      modelsByProvider[off] = [:]
+    }
+
+    func isVisible(provider pid: String, model mid: String) -> Bool {
+      let hidden = hiddenByProvider[pid] ?? []
+      if hidden.contains(mid) || hidden.contains("\(pid)/\(mid)") {
+        return false
+      }
+      // Also check suffix match when model id is provider-prefixed (e.g. "opencode/big-pickle")
+      let parts = mid.split(separator: "/", maxSplits: 1).map(String.init)
+      if parts.count == 2, let nestedHidden = hiddenByProvider[parts[0]],
+        nestedHidden.contains(mid) || nestedHidden.contains(parts[1])
+      {
+        return false
+      }
+      return true
+    }
+
+    let providers: [ConnectorCatalogProvider] = modelsByProvider.keys.map { pid in
+      let enabled = !disabledProviders.contains(pid)
+      let rawModels = modelsByProvider[pid] ?? [:]
+      let models = rawModels.keys.map { mid in
+        ConnectorCatalogModel(
+          id: mid,
+          label: rawModels[mid] ?? mid,
+          visible: isVisible(provider: pid, model: mid)
+        )
+      }.sorted { lhs, rhs in
+        if lhs.visible != rhs.visible { return lhs.visible }
+        let cmp = lhs.label.localizedCaseInsensitiveCompare(rhs.label)
+        return cmp == .orderedSame ? lhs.id < rhs.id : cmp == .orderedAscending
+      }
+      return ConnectorCatalogProvider(
+        id: pid,
+        label: providerLabels[pid] ?? Self.humanProviderLabel(pid),
+        enabled: enabled,
+        models: models
+      )
+    }.sorted { lhs, rhs in
+      if lhs.enabled != rhs.enabled { return lhs.enabled }
+      let cmp = lhs.label.localizedCaseInsensitiveCompare(rhs.label)
+      return cmp == .orderedSame ? lhs.id < rhs.id : cmp == .orderedAscending
+    }
+
+    if (defaultProvider?.isEmpty != false || defaultModel?.isEmpty != false),
+      let top = dbUsageCounts.max(by: { lhs, rhs in
+        lhs.value == rhs.value ? lhs.key > rhs.key : lhs.value < rhs.value
+      })?.key
+    {
+      let parts = top.split(separator: "\u{1F}", maxSplits: 1).map(String.init)
+      if parts.count == 2 {
+        if defaultProvider?.isEmpty != false { defaultProvider = parts[0] }
+        if defaultModel?.isEmpty != false { defaultModel = parts[1] }
+      }
+    }
+    if defaultProvider?.isEmpty != false, let firstEnabled = providers.first(where: { $0.enabled && !$0.models.isEmpty }) ?? providers.first {
+      defaultProvider = firstEnabled.id
+      if defaultModel?.isEmpty != false {
+        defaultModel = firstEnabled.models.first(where: \.visible)?.id ?? firstEnabled.models.first?.id
+      }
+    }
+
+    return ConnectorModelCatalog(
+      providers: providers,
+      efforts: Self.supportedEfforts,
+      defaultProvider: defaultProvider,
+      defaultModel: defaultModel,
+      sources: sources
+    )
+  }
+
+  private static func readSafeJSON(at url: URL) -> JSONValue? {
+    guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+      ((attrs[.size] as? NSNumber)?.intValue ?? 0) <= maxResponseBytes,
+      let data = try? Data(contentsOf: url)
+    else { return nil }
+    return try? JSONValue.parse(data: data)
+  }
+
+  private static func humanProviderLabel(_ id: String) -> String {
+    switch id.lowercased() {
+    case "pi": return "Pi"
+    case "codex": return "Codex"
+    case "openai-codex": return "OpenAI Codex"
+    case "google": return "Google"
+    case "google-ai-ultra": return "Google AI Ultra"
+    case "antigravity": return "Antigravity"
+    case "anthropic", "claude": return "Claude"
+    case "lmstudio": return "LM Studio"
+    case "opencode": return "OpenCode"
+    case "grok": return "Grok"
+    default: return id
+    }
+  }
+
+  // MARK: - Interactive Atomic MCP ACL Update (`openbot-mcp-access-v1.json`)
+
+  public func updateMCPAccess(
+    serverID: String,
+    everyone: String,
+    agents: [String],
+    callerRole: MCPAccessMode
+  ) async throws -> ConnectorMCPAccessReport {
+    guard callerRole == .admin else {
+      throw ArisooError.securityViolation(
+        "MCP ACL mutation on connector '\(id)' requires caller role 'admin' (got '\(callerRole.rawValue)')."
+      )
+    }
+    guard config.allowMutations else {
+      throw ConnectorConflictError(
+        code: "mutations_disabled",
+        message: Self.localScriptsHintDisabled
+      )
+    }
+    try Self.validateIdentifierSegment(serverID, label: "serverID")
+    let level = everyone.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard Self.validMCPEveryoneLevels.contains(level) else {
+      throw ArisooError.invalidData("Invalid 'everyone' ACL level '\(everyone)'. Expected 'none', 'use', or 'manage'.")
+    }
+    let cleanedAgents = Array(Set(agents.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+    for aid in cleanedAgents {
+      try Self.validateIdentifierSegment(aid, label: "agentID")
+    }
+
+    guard let dbPath = resolvedDBPath(), FileManager.default.fileExists(atPath: dbPath) else {
+      throw ArisooError.notFound("OpenBot SQLite database unavailable to validate MCP server and agents.")
+    }
+    try withReadOnlySQLite(path: dbPath) { db in
+      guard Self.tableColumns(db: db, table: "projection_mcp_servers").contains("mcp_server_id") else {
+        throw ArisooError.notFound("projection_mcp_servers table unavailable in openbot.db.")
+      }
+      let serverExists = Self.queryRows(
+        db: db,
+        sql: "SELECT 1 FROM projection_mcp_servers WHERE mcp_server_id = ?1 LIMIT 1",
+        bind: { sqlite3_bind_text($0, 1, serverID, -1, Self.sqliteTransient) },
+        map: { _ in true }
+      ).first ?? false
+      guard serverExists else {
+        throw ArisooError.notFound("MCP server '\(serverID)' does not exist in OpenBot.")
+      }
+
+      if !cleanedAgents.isEmpty {
+        guard Self.tableColumns(db: db, table: "projection_agents").contains("agent_id") else {
+          throw ArisooError.notFound("projection_agents table unavailable in openbot.db.")
+        }
+        let knownAgents = Set(Self.queryRows(
+          db: db,
+          sql: "SELECT agent_id FROM projection_agents",
+          map: { Self.columnText($0, 0) }
+        ))
+        for aid in cleanedAgents where !knownAgents.contains(aid) {
+          throw ArisooError.invalidData("Unknown agentID '\(aid)' in MCP ACL update.")
+        }
+      }
+    }
+
+    guard let accessPath = resolvedMCPAccessPath(),
+      FileManager.default.fileExists(atPath: accessPath)
+    else {
+      throw ArisooError.notFound("OpenBot MCP access file not found for connector '\(id)'.")
+    }
+    let attrs = try FileManager.default.attributesOfItem(atPath: accessPath)
+    let fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+    guard fileSize <= Self.maxResponseBytes else {
+      throw ArisooError.invalidData("OpenBot MCP access file exceeds size limit.")
+    }
+    let rawData = try Data(contentsOf: URL(fileURLWithPath: accessPath))
+    guard var root = (try JSONSerialization.jsonObject(with: rawData, options: [])) as? [String: Any] else {
+      throw ArisooError.invalidData("Invalid openbot-mcp-access-v1.json structure.")
+    }
+
+    // Write one-time atomic backup (0600) before first modification.
+    let backupPath = accessPath + ".bak"
+    if !FileManager.default.fileExists(atPath: backupPath) {
+      try Self.atomicWriteFile0600(data: rawData, toPath: backupPath)
+    }
+
+    let currentRevision = (root["revision"] as? Int) ?? ((root["revision"] as? NSNumber)?.intValue ?? 0)
+    root["revision"] = currentRevision + 1
+
+    var servers = (root["servers"] as? [String: Any]) ?? [:]
+    var entry = (servers[serverID] as? [String: Any]) ?? [:]
+    entry["everyone"] = level
+    entry["agents"] = cleanedAgents
+    if entry["roles"] == nil {
+      entry["roles"] = [String: String]()
+    }
+    servers[serverID] = entry
+    root["servers"] = servers
+
+    let outData = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .prettyPrinted])
+    try Self.atomicWriteFile0600(data: outData, toPath: accessPath)
+    return try await inspectMCPAccess()
+  }
+
+  private static func atomicWriteFile0600(data: Data, toPath targetPath: String) throws {
+    let targetURL = URL(fileURLWithPath: targetPath)
+    let dirURL = targetURL.deletingLastPathComponent()
+    let tmpURL = dirURL.appendingPathComponent(".\(targetURL.lastPathComponent).tmp.\(UUID().uuidString)")
+    let tmpPath = tmpURL.path
+
+    let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+    guard fd >= 0 else {
+      let err = String(cString: strerror(errno))
+      throw ArisooError.executionFailed("Could not create temp file for MCP ACL update: \(err)")
+    }
+    var closed = false
+    defer {
+      if !closed { _ = close(fd) }
+    }
+    do {
+      try data.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return }
+        var written = 0
+        while written < rawBuf.count {
+          let n = write(fd, base.advanced(by: written), rawBuf.count - written)
+          if n < 0 {
+            if errno == EINTR { continue }
+            throw ArisooError.executionFailed("Failed writing temp MCP ACL file: \(String(cString: strerror(errno)))")
+          }
+          written += n
+        }
+      }
+      _ = fchmod(fd, S_IRUSR | S_IWUSR)
+      _ = fsync(fd)
+      _ = close(fd)
+      closed = true
+      guard rename(tmpPath, targetPath) == 0 else {
+        let err = String(cString: strerror(errno))
+        throw ArisooError.executionFailed("Atomic rename failed for MCP ACL file: \(err)")
+      }
+    } catch {
+      try? FileManager.default.removeItem(atPath: tmpPath)
+      throw error
+    }
+  }
+
+  // MARK: - Safe MCP Server JSON-RPC Probe (never logs or returns env/header values)
+
+  public func testMCPServer(serverID: String) async throws -> ConnectorMCPTestResult {
+    try Self.validateIdentifierSegment(serverID, label: "serverID")
+    guard let dbPath = resolvedDBPath(), FileManager.default.fileExists(atPath: dbPath) else {
+      throw ArisooError.notFound("OpenBot SQLite database unavailable for MCP server '\(serverID)'.")
+    }
+    struct ProbeSpec: Sendable {
+      let transport: String
+      let command: String
+      let args: [String]
+      let url: String
+      let env: [String: String]
+      let headers: [String: String]
+    }
+    let spec: ProbeSpec = try withReadOnlySQLite(path: dbPath) { db in
+      let cols = Self.tableColumns(db: db, table: "projection_mcp_servers")
+      guard cols.contains("mcp_server_id") else {
+        throw ArisooError.notFound("projection_mcp_servers table unavailable.")
+      }
+      let sql = """
+        SELECT \(Self.colOrNull(cols, "transport")),
+               \(Self.colOrNull(cols, "command")),
+               \(Self.colOrNull(cols, "args_json")),
+               \(Self.colOrNull(cols, "url")),
+               \(Self.colOrNull(cols, "env_json")),
+               \(Self.colOrNull(cols, "headers_json"))
+        FROM projection_mcp_servers
+        WHERE mcp_server_id = ?1
+        LIMIT 1
+        """
+      guard let found = Self.queryRows(
+        db: db,
+        sql: sql,
+        bind: { sqlite3_bind_text($0, 1, serverID, -1, Self.sqliteTransient) },
+        map: { stmt -> ProbeSpec? in
+          let transport = (Self.columnText(stmt, 0) ?? "stdio").lowercased()
+          let command = Self.columnText(stmt, 1) ?? ""
+          let args = Self.columnText(stmt, 2).flatMap {
+            (try? JSONValue.parse(data: Data($0.utf8)))?.arrayValue?.compactMap(\.stringValue)
+          } ?? []
+          let url = Self.columnText(stmt, 3) ?? ""
+          // Strictly in-memory only; never logged or returned.
+          let env = Self.parseSecretPairs(from: Self.columnText(stmt, 4))
+          let headers = Self.parseSecretPairs(from: Self.columnText(stmt, 5))
+          return ProbeSpec(transport: transport, command: command, args: args, url: url, env: env, headers: headers)
+        }
+      ).first else {
+        throw ArisooError.notFound("MCP server '\(serverID)' not found.")
+      }
+      return found
+    }
+
+    let start = ContinuousClock.now
+    func elapsedMs() -> Int {
+      let d = start.duration(to: .now)
+      let secs = Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+      return max(0, Int((secs * 1000.0).rounded()))
+    }
+
+    switch spec.transport {
+    case "stdio":
+      return await Self.probeStdioMCP(
+        serverID: serverID,
+        command: spec.command,
+        args: spec.args,
+        extraEnv: spec.env,
+        timeoutSeconds: 5.0,
+        elapsedMs: elapsedMs
+      )
+    case "http", "sse", "streamable_http", "streamable-http":
+      return await probeHTTPMCPServer(
+        serverID: serverID,
+        transport: spec.transport,
+        rawURL: spec.url,
+        headers: spec.headers,
+        timeoutSeconds: 5.0,
+        elapsedMs: elapsedMs
+      )
+    default:
+      return ConnectorMCPTestResult(
+        ok: false,
+        serverID: serverID,
+        transport: spec.transport,
+        latencyMs: elapsedMs(),
+        error: "Unsupported MCP transport '\(spec.transport)'."
+      )
+    }
+  }
+
+  /// Parses JSON object (`{"K":"V"}`) or array (`[{"name":"K","value":"V"}]`) strictly in-memory for probes.
+  private static func parseSecretPairs(from raw: String?) -> [String: String] {
+    guard let raw, !raw.isEmpty,
+      let parsed = try? JSONValue.parse(data: Data(raw.utf8))
+    else { return [:] }
+    var out: [String: String] = [:]
+    if let dict = parsed.objectValue {
+      for (k, v) in dict {
+        if let s = v.stringValue { out[k] = s }
+      }
+    } else if let arr = parsed.arrayValue {
+      for item in arr {
+        guard let obj = item.objectValue,
+          let k = obj["name"]?.stringValue ?? obj["key"]?.stringValue,
+          let v = obj["value"]?.stringValue
+        else { continue }
+        out[k] = v
+      }
+    }
+    return out
+  }
+
+  private static func probeStdioMCP(
+    serverID: String,
+    command: String,
+    args: [String],
+    extraEnv: [String: String],
+    timeoutSeconds: TimeInterval,
+    elapsedMs: () -> Int
+  ) async -> ConnectorMCPTestResult {
+    let trimmedCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedCmd.isEmpty else {
+      return ConnectorMCPTestResult(
+        ok: false, serverID: serverID, transport: "stdio", latencyMs: elapsedMs(),
+        error: "MCP stdio server has no command configured."
+      )
+    }
+    if trimmedCmd.hasPrefix("/") && !FileManager.default.isExecutableFile(atPath: trimmedCmd) {
+      return ConnectorMCPTestResult(
+        ok: false, serverID: serverID, transport: "stdio", latencyMs: elapsedMs(),
+        error: "Executable not found or not executable: \(trimmedCmd)"
+      )
+    }
+
+    let result: ConnectorMCPTestResult = await withCheckedContinuation { continuation in
+      DispatchQueue.global(qos: .userInitiated).async {
+        let proc = Process()
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+        if trimmedCmd.hasPrefix("/") {
+          proc.executableURL = URL(fileURLWithPath: trimmedCmd)
+          proc.arguments = args
+        } else {
+          proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+          proc.arguments = [trimmedCmd] + args
+        }
+        var env = ProcessInfo.processInfo.environment
+        for (k, v) in extraEnv { env[k] = v }
+        proc.environment = env
+
+        let start = Date()
+        func ms() -> Int { max(0, Int(Date().timeIntervalSince(start) * 1000.0)) }
+        let timedOutFlag = NSLock()
+        var didTimeout = false
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + timeoutSeconds)
+        timer.setEventHandler {
+          timedOutFlag.lock()
+          didTimeout = true
+          timedOutFlag.unlock()
+          if proc.isRunning {
+            proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
+              if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+            }
+          }
+          try? stdinPipe.fileHandleForWriting.close()
+        }
+        defer {
+          timer.cancel()
+          if proc.isRunning {
+            proc.terminate()
+            usleep(100_000)
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+          }
+          try? stdinPipe.fileHandleForWriting.close()
+          try? stdoutPipe.fileHandleForReading.close()
+          try? stderrPipe.fileHandleForReading.close()
+          proc.waitUntilExit()
+        }
+
+        do {
+          try proc.run()
+        } catch {
+          continuation.resume(returning: ConnectorMCPTestResult(
+            ok: false, serverID: serverID, transport: "stdio", latencyMs: ms(),
+            error: redactSecrets(String(error.localizedDescription.prefix(240)))
+          ))
+          return
+        }
+        timer.resume()
+
+        let initReq = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"arisoo-probe","version":"0.5.5"}}}"# + "\n"
+        do {
+          try stdinPipe.fileHandleForWriting.write(contentsOf: Data(initReq.utf8))
+        } catch {
+          continuation.resume(returning: ConnectorMCPTestResult(
+            ok: false, serverID: serverID, transport: "stdio", latencyMs: ms(),
+            error: "Failed sending initialize request."
+          ))
+          return
+        }
+
+        var buffer = Data()
+        var initResult: [String: JSONValue]?
+        var toolCount: Int?
+        var rpcError: String?
+        var finishedList = false
+        let outHandle = stdoutPipe.fileHandleForReading
+
+        while true {
+          let chunk = outHandle.availableData
+          if chunk.isEmpty { break }
+          buffer.append(chunk)
+          if buffer.count > 2 * 1024 * 1024 {
+            rpcError = "MCP server stdout exceeded probe buffer limit."
+            break
+          }
+          while let nl = buffer.firstIndex(of: 0x0A) {
+            let lineData = buffer.subdata(in: buffer.startIndex..<nl)
+            buffer.removeSubrange(buffer.startIndex...nl)
+            guard let lineObj = (try? JSONValue.parse(data: lineData))?.objectValue else { continue }
+            let msgID = lineObj["id"]?.intValue
+            if msgID == 1 {
+              if let errObj = lineObj["error"]?.objectValue {
+                rpcError = errObj["message"]?.stringValue ?? "JSON-RPC initialize error."
+                break
+              }
+              initResult = lineObj["result"]?.objectValue
+              let notif = #"{"jsonrpc":"2.0","method":"notifications/initialized"}"# + "\n"
+              let listReq = #"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"# + "\n"
+              try? stdinPipe.fileHandleForWriting.write(contentsOf: Data((notif + listReq).utf8))
+            } else if msgID == 2 {
+              if let tools = lineObj["result"]?.objectValue?["tools"]?.arrayValue {
+                toolCount = tools.count
+              }
+              finishedList = true
+              break
+            }
+          }
+          if rpcError != nil || finishedList { break }
+        }
+
+        timedOutFlag.lock()
+        let wasTimeout = didTimeout
+        timedOutFlag.unlock()
+
+        if let initResult {
+          let info = initResult["serverInfo"]?.objectValue
+          continuation.resume(returning: ConnectorMCPTestResult(
+            ok: true,
+            serverID: serverID,
+            transport: "stdio",
+            latencyMs: ms(),
+            serverName: info?["name"]?.stringValue,
+            serverVersion: info?["version"]?.stringValue,
+            protocolVersion: initResult["protocolVersion"]?.stringValue,
+            toolCount: toolCount
+          ))
+        } else if wasTimeout {
+          continuation.resume(returning: ConnectorMCPTestResult(
+            ok: false, serverID: serverID, transport: "stdio", latencyMs: ms(),
+            error: "Timed out after \(Int(timeoutSeconds))s waiting for MCP initialize response."
+          ))
+        } else {
+          let errText = rpcError ?? "MCP server exited before responding to initialize."
+          continuation.resume(returning: ConnectorMCPTestResult(
+            ok: false, serverID: serverID, transport: "stdio", latencyMs: ms(),
+            error: redactSecrets(String(errText.prefix(240)))
+          ))
+        }
+      }
+    }
+    return result
+  }
+
+  private func probeHTTPMCPServer(
+    serverID: String,
+    transport: String,
+    rawURL: String,
+    headers: [String: String],
+    timeoutSeconds: TimeInterval,
+    elapsedMs: () -> Int
+  ) async -> ConnectorMCPTestResult {
+    guard let url = URL(string: rawURL),
+      let scheme = url.scheme?.lowercased(),
+      (scheme == "http" || scheme == "https"),
+      url.host != nil
+    else {
+      return ConnectorMCPTestResult(
+        ok: false, serverID: serverID, transport: transport, latencyMs: elapsedMs(),
+        error: "Invalid MCP server URL."
+      )
+    }
+
+    let session = injectedSession ?? URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+    defer { if injectedSession == nil { session.finishTasksAndInvalidate() } }
+
+    func makePost(body: String, sessionID: String?) -> URLRequest {
+      var req = URLRequest(url: url, timeoutInterval: timeoutSeconds)
+      req.httpMethod = "POST"
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+      if let sessionID, !sessionID.isEmpty {
+        req.setValue(sessionID, forHTTPHeaderField: "Mcp-Session-Id")
+      }
+      for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+      req.httpBody = Data(body.utf8)
+      return req
+    }
+
+    let initBody = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"arisoo-probe","version":"0.5.5"}}}"#
+    do {
+      let (data, response) = try await session.data(for: makePost(body: initBody, sessionID: nil))
+      guard let http = response as? HTTPURLResponse else {
+        return ConnectorMCPTestResult(
+          ok: false, serverID: serverID, transport: transport, latencyMs: elapsedMs(),
+          error: "Invalid HTTP response from MCP server."
+        )
+      }
+      if http.statusCode == 401 || http.statusCode == 403 {
+        return ConnectorMCPTestResult(
+          ok: false, serverID: serverID, transport: transport, latencyMs: elapsedMs(),
+          error: "Authentication required (HTTP \(http.statusCode))."
+        )
+      }
+      guard (200...299).contains(http.statusCode) else {
+        return ConnectorMCPTestResult(
+          ok: false, serverID: serverID, transport: transport, latencyMs: elapsedMs(),
+          error: "MCP HTTP probe returned status \(http.statusCode)."
+        )
+      }
+      guard let initObj = Self.extractRPCObject(from: data),
+        let initResult = initObj["result"]?.objectValue
+      else {
+        let errMsg = Self.extractRPCObject(from: data)?["error"]?.objectValue?["message"]?.stringValue
+          ?? "Invalid JSON-RPC initialize response."
+        return ConnectorMCPTestResult(
+          ok: false, serverID: serverID, transport: transport, latencyMs: elapsedMs(),
+          error: Self.redactSecrets(String(errMsg.prefix(240)))
+        )
+      }
+
+      let mcpSessionID = http.value(forHTTPHeaderField: "Mcp-Session-Id")
+      var toolCount: Int?
+      let listBody = #"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
+      if let (listData, listResp) = try? await session.data(for: makePost(body: listBody, sessionID: mcpSessionID)),
+        let listHTTP = listResp as? HTTPURLResponse,
+        (200...299).contains(listHTTP.statusCode),
+        let tools = Self.extractRPCObject(from: listData)?["result"]?.objectValue?["tools"]?.arrayValue
+      {
+        toolCount = tools.count
+      }
+
+      let info = initResult["serverInfo"]?.objectValue
+      return ConnectorMCPTestResult(
+        ok: true,
+        serverID: serverID,
+        transport: transport,
+        latencyMs: elapsedMs(),
+        serverName: info?["name"]?.stringValue,
+        serverVersion: info?["version"]?.stringValue,
+        protocolVersion: initResult["protocolVersion"]?.stringValue,
+        toolCount: toolCount
+      )
+    } catch {
+      return ConnectorMCPTestResult(
+        ok: false, serverID: serverID, transport: transport, latencyMs: elapsedMs(),
+        error: Self.redactSecrets(String(error.localizedDescription.prefix(240)))
+      )
+    }
+  }
+
+  /// Extracts a JSON-RPC object from either a plain JSON body or an SSE `data: {...}` frame.
+  private static func extractRPCObject(from data: Data) -> [String: JSONValue]? {
+    if let direct = (try? JSONValue.parse(data: data))?.objectValue {
+      return direct
+    }
+    guard let text = String(data: data, encoding: .utf8) else { return nil }
+    for line in text.split(separator: "\n") {
+      let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard trimmed.hasPrefix("data:") else { continue }
+      let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+      if let obj = (try? JSONValue.parse(data: Data(payload.utf8)))?.objectValue {
+        return obj
+      }
+    }
+    return nil
   }
 
   /// Validates that an endpoint URL is strictly loopback-only (`127.0.0.1`, `localhost`, `::1`),

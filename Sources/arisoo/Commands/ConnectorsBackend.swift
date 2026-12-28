@@ -269,19 +269,31 @@ extension LiveWebBackend {
     var out = receipt.objectValue ?? [:]
     if let deliveries = out["deliveries"]?.arrayValue,
       let matched = deliveries.first(where: { $0.objectValue?["recipientAgentId"]?.stringValue == agentID })
-        ?? deliveries.first,
-      let did = matched.objectValue?["id"]?.stringValue
+        ?? deliveries.first
     {
-      out["deliveryId"] = .string(did)
+      if let did = matched.objectValue?["id"]?.stringValue {
+        out["deliveryId"] = .string(did)
+      }
       if let st = matched.objectValue?["status"]?.stringValue {
         out["status"] = .string(st)
+      }
+      if out["threadId"] == nil, let tid = matched.objectValue?["threadId"]?.stringValue {
+        out["threadId"] = .string(tid)
       }
     }
     return .object(out)
   }
 
   func connectorGetDelivery(id: String, agentID: String, deliveryID: String) async throws -> JSONValue {
-    try await resolveConnector(id).getDelivery(agentID: agentID, deliveryID: deliveryID)
+    let raw = try await resolveConnector(id).getDelivery(agentID: agentID, deliveryID: deliveryID)
+    var out = raw.objectValue ?? [:]
+    if out["deliveryId"] == nil, let did = out["id"]?.stringValue {
+      out["deliveryId"] = .string(did)
+    }
+    if out["replyText"] == nil, let answer = out["answer"] {
+      out["replyText"] = answer
+    }
+    return .object(out)
   }
 
   func connectorGetPending(id: String, agentID: String) async throws -> JSONValue {
@@ -363,5 +375,37 @@ extension LiveWebBackend {
       "connector_id": .string(id),
       "agent": created,
     ])
+  }
+
+  func connectorCatalog(id: String) async throws -> JSONValue {
+    let catalog = try await resolveConnector(id).modelCatalog()
+    var obj = try encodeConnectorJSON(catalog).objectValue ?? [:]
+    obj["connector_id"] = .string(id)
+    return .object(obj)
+  }
+
+  func connectorUpdateMCPAccess(id: String, serverID: String, body: JSONValue) async throws -> JSONValue {
+    guard let o = body.objectValue,
+      let everyone = o["everyone"]?.stringValue
+    else {
+      throw ArisooError.invalidData("Expected 'everyone' ('none'|'use'|'manage') in request body.")
+    }
+    let agents = o["agents"]?.arrayValue?.compactMap(\.stringValue) ?? []
+    let updated = try await resolveConnector(id).updateMCPAccess(
+      serverID: serverID,
+      everyone: everyone,
+      agents: agents,
+      callerRole: .admin
+    )
+    var obj = try encodeConnectorJSON(updated).objectValue ?? [:]
+    obj["connector_id"] = .string(id)
+    return .object(obj)
+  }
+
+  func connectorTestMCPServer(id: String, serverID: String, body _: JSONValue) async throws -> JSONValue {
+    let result = try await resolveConnector(id).testMCPServer(serverID: serverID)
+    var obj = try encodeConnectorJSON(result).objectValue ?? [:]
+    obj["connector_id"] = .string(id)
+    return .object(obj)
   }
 }

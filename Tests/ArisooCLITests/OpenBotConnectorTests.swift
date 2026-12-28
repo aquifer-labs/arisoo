@@ -247,7 +247,7 @@ private func makeTempOpenBotFixture() throws -> (dir: URL, dbPath: String, acces
   return (dir, dbPath, accessPath)
 }
 
-@Suite("OpenBot Connector v0.5.3")
+@Suite("OpenBot Connector v0.5.3", .serialized)
 struct OpenBotConnectorTests {
   @Test func enrichedSQLiteQueriesAndStrictSecretRedaction() async throws {
     let fixture = try makeTempOpenBotFixture()
@@ -572,5 +572,302 @@ struct OpenBotConnectorTests {
       callerRole: .admin
     )
     #expect(teammate.objectValue?["id"]?.stringValue == "agent-2")
+  }
+
+  @Test func modelCatalogGroupingVisibilityAndZeroSecrets() async throws {
+    let fixture = try makeTempOpenBotFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.dir) }
+
+    // Add routine/thread model tables to exercise all DB catalog sources.
+    var db: OpaquePointer?
+    #expect(sqlite3_open(fixture.dbPath, &db) == SQLITE_OK)
+    defer { sqlite3_close(db) }
+    let extraSQL = """
+      CREATE TABLE agent_routine_models (
+        routine_id TEXT PRIMARY KEY, provider TEXT, model TEXT
+      );
+      CREATE TABLE agent_thread_models (
+        thread_id TEXT PRIMARY KEY, provider TEXT, model TEXT
+      );
+      INSERT INTO agent_routine_models VALUES ('rt-1', 'codex', 'gpt-6.2-sol');
+      INSERT INTO agent_thread_models VALUES ('thr-1', 'antigravity', 'gemini-4-neon');
+      """
+    #expect(sqlite3_exec(db, extraSQL, nil, nil, nil) == SQLITE_OK)
+
+    try #"{"version":1,"off":["opencode"]}"#
+      .write(to: fixture.dir.appendingPathComponent("openbot-provider-use-v1.json"), atomically: true, encoding: .utf8)
+    try #"{"version":1,"providers":{"opencode":{"hidden":["opencode/big-pickle"]},"google":{"hidden":["gemini-old"]}}}"#
+      .write(to: fixture.dir.appendingPathComponent("openbot-model-visibility-v1.json"), atomically: true, encoding: .utf8)
+    try #"{"version":1,"defaultProvider":"google","defaultModel":"gemini-4-helium"}"#
+      .write(to: fixture.dir.appendingPathComponent("openbot-agent-defaults-v1.json"), atomically: true, encoding: .utf8)
+
+    let piModelsPath = fixture.dir.appendingPathComponent("pi-models.json").path
+    let piModels = """
+      {
+        "providers": {
+          "google": {
+            "apiKey": "SECRET_PI_KEY_MUST_NOT_LEAK",
+            "headers": {"Authorization": "Bearer TOP_SECRET_HEADER"},
+            "models": [
+              {"id": "gemini-4-helium", "name": "[API] Gemini 4 Helium", "apiKey": "INLINE_SECRET"},
+              {"id": "gemini-old", "name": "Gemini Old"}
+            ],
+            "modelOverrides": {
+              "gemini-4-pro": {"name": "[API] Gemini 4 Pro"}
+            }
+          },
+          "opencode": {
+            "models": [{"id": "opencode/big-pickle", "name": "Big Pickle"}]
+          }
+        }
+      }
+      """
+    try piModels.write(toFile: piModelsPath, atomically: true, encoding: .utf8)
+
+    let cfg = ConnectorConfig(
+      id: "openbot-cat",
+      kind: "openbot",
+      enabled: true,
+      dbPath: fixture.dbPath,
+      mcpAccessPath: fixture.accessPath,
+      allowSQLiteFallback: true,
+      allowMutations: false,
+      allowedAgentIDs: []
+    )
+    let connector = OpenBotConnector(config: cfg, piModelsPath: piModelsPath)
+    let catalog = try await connector.modelCatalog()
+
+    #expect(catalog.efforts == ["low", "medium", "high", "xhigh"])
+    #expect(catalog.defaultProvider == "google")
+    #expect(catalog.defaultModel == "gemini-4-helium")
+
+    let google = try #require(catalog.providers.first(where: { $0.id == "google" }))
+    #expect(google.enabled == true)
+    #expect(google.models.first(where: { $0.id == "gemini-4-helium" })?.visible == true)
+    #expect(google.models.first(where: { $0.id == "gemini-4-pro" })?.label == "[API] Gemini 4 Pro")
+    #expect(google.models.first(where: { $0.id == "gemini-old" })?.visible == false)
+
+    let opencode = try #require(catalog.providers.first(where: { $0.id == "opencode" }))
+    #expect(opencode.enabled == false)
+    #expect(opencode.models.first(where: { $0.id == "opencode/big-pickle" })?.visible == false)
+
+    #expect(catalog.providers.contains(where: { $0.id == "pi" }))
+    #expect(catalog.providers.contains(where: { $0.id == "codex" }))
+    #expect(catalog.providers.contains(where: { $0.id == "antigravity" }))
+
+    let json = String(decoding: try JSONEncoder().encode(catalog), as: UTF8.self)
+    #expect(!json.contains("SECRET_PI_KEY_MUST_NOT_LEAK"))
+    #expect(!json.contains("TOP_SECRET_HEADER"))
+    #expect(!json.contains("INLINE_SECRET"))
+  }
+
+  @Test func atomicMCPAccessUpdateValidationBackupAndPerms() async throws {
+    let fixture = try makeTempOpenBotFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.dir) }
+
+    // Seed access file with unknown top-level and per-server keys to ensure preservation.
+    let initialAccess = """
+      {"version":1,"revision":7,"memberServersLimited":true,"customTop":"keep-me","servers":{"mcp-stale":{"everyone":"use","agents":["agent-1"],"roles":{"role-ops":"manage"},"customServer":"stay"}}}
+      """
+    try initialAccess.write(toFile: fixture.accessPath, atomically: true, encoding: .utf8)
+
+    let roCfg = ConnectorConfig(
+      id: "ob-acl-ro",
+      kind: "openbot",
+      enabled: true,
+      dbPath: fixture.dbPath,
+      mcpAccessPath: fixture.accessPath,
+      allowSQLiteFallback: true,
+      allowMutations: false,
+      allowedAgentIDs: []
+    )
+    let roConn = OpenBotConnector(config: roCfg, piModelsPath: "")
+    let report = try await roConn.listMCPServers()
+    #expect(report.capabilities.canEditACL == true)
+    #expect(report.capabilities.canTestServer == true)
+    #expect(report.capabilities.canToggleServer == false)
+
+    do {
+      _ = try await roConn.updateMCPAccess(serverID: "mcp-stale", everyone: "none", agents: [], callerRole: .admin)
+      Issue.record("Expected ConnectorConflictError when allow_mutations = false")
+    } catch let err as ConnectorConflictError {
+      #expect(err.code == "mutations_disabled")
+    }
+
+    var rwCfg = roCfg
+    rwCfg.allowMutations = true
+    let rwConn = OpenBotConnector(config: rwCfg, piModelsPath: "")
+
+    // Validation failures
+    await #expect(throws: ArisooError.self) {
+      _ = try await rwConn.updateMCPAccess(serverID: "mcp-stale", everyone: "admin", agents: ["agent-1"], callerRole: .admin)
+    }
+    await #expect(throws: ArisooError.self) {
+      _ = try await rwConn.updateMCPAccess(serverID: "mcp-does-not-exist", everyone: "use", agents: [], callerRole: .admin)
+    }
+    await #expect(throws: ArisooError.self) {
+      _ = try await rwConn.updateMCPAccess(serverID: "mcp-stale", everyone: "use", agents: ["agent-ghost"], callerRole: .admin)
+    }
+    await #expect(throws: ArisooError.self) {
+      _ = try await rwConn.updateMCPAccess(serverID: "mcp-stale", everyone: "none", agents: [], callerRole: .readonly)
+    }
+
+    // Valid first write: bumps revision 7 -> 8, creates .bak once with original revision 7.
+    let updated1 = try await rwConn.updateMCPAccess(
+      serverID: "mcp-stale",
+      everyone: "none",
+      agents: ["agent-1", "agent-1"],
+      callerRole: .admin
+    )
+    #expect(updated1.revision == 8)
+    #expect(updated1.memberServersLimited == true)
+    #expect(updated1.servers.first(where: { $0.serverID == "mcp-stale" })?.everyone == "none")
+    #expect(updated1.servers.first(where: { $0.serverID == "mcp-stale" })?.agents == ["agent-1"])
+    #expect(updated1.servers.first(where: { $0.serverID == "mcp-stale" })?.roles["role-ops"] == "manage")
+
+    // Second write: bumps 8 -> 9, leaves .bak at original revision 7.
+    let updated2 = try await rwConn.updateMCPAccess(
+      serverID: "mcp-stale",
+      everyone: "manage",
+      agents: [],
+      callerRole: .admin
+    )
+    #expect(updated2.revision == 9)
+
+    let rawUpdated = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: fixture.accessPath))) as? [String: Any]
+    #expect(rawUpdated?["version"] as? Int == 1)
+    #expect(rawUpdated?["revision"] as? Int == 9)
+    #expect(rawUpdated?["memberServersLimited"] as? Bool == true)
+    #expect(rawUpdated?["customTop"] as? String == "keep-me")
+    let rawSrv = (rawUpdated?["servers"] as? [String: Any])?["mcp-stale"] as? [String: Any]
+    #expect(rawSrv?["customServer"] as? String == "stay")
+    #expect((rawSrv?["roles"] as? [String: Any])?["role-ops"] as? String == "manage")
+
+    let bakPath = fixture.accessPath + ".bak"
+    #expect(FileManager.default.fileExists(atPath: bakPath))
+    let rawBak = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: bakPath))) as? [String: Any]
+    #expect(rawBak?["revision"] as? Int == 7)
+
+    let targetAttrs = try FileManager.default.attributesOfItem(atPath: fixture.accessPath)
+    let targetPerms = (targetAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    #expect(targetPerms == 0o600)
+    let bakAttrs = try FileManager.default.attributesOfItem(atPath: bakPath)
+    let bakPerms = (bakAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    #expect(bakPerms == 0o600)
+  }
+
+  @Test func mcpServerTestProbeStdioAndHTTPSafeErrors() async throws {
+    let fixture = try makeTempOpenBotFixture()
+    defer { try? FileManager.default.removeItem(at: fixture.dir) }
+
+    // Create a minimal executable stdio mock MCP script (uses Python stdlib).
+    let mockScriptURL = fixture.dir.appendingPathComponent("mock-mcp.py")
+    let mockScript = """
+      #!/usr/bin/env python3
+      import json, sys
+      for line in sys.stdin:
+          msg = json.loads(line)
+          mid = msg.get("id")
+          if msg.get("method") == "initialize":
+              print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"mock-srv","version":"1.2.3"}}}), flush=True)
+          elif msg.get("method") == "tools/list":
+              print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"a"},{"name":"b"}]}}), flush=True)
+      """
+    try mockScript.write(to: mockScriptURL, atomically: true, encoding: .utf8)
+    #expect(chmod(mockScriptURL.path, 0o755) == 0)
+
+    let noToolsURL = fixture.dir.appendingPathComponent("mock-mcp-notools.py")
+    let noToolsScript = """
+      #!/usr/bin/env python3
+      import json, sys
+      for line in sys.stdin:
+          msg = json.loads(line)
+          mid = msg.get("id")
+          if msg.get("method") == "initialize":
+              print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"no-tools","version":"0.1"}}}), flush=True)
+          elif msg.get("method") == "tools/list":
+              print(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"not supported"}}), flush=True)
+      """
+    try noToolsScript.write(to: noToolsURL, atomically: true, encoding: .utf8)
+    #expect(chmod(noToolsURL.path, 0o755) == 0)
+
+    var db: OpaquePointer?
+    #expect(sqlite3_open(fixture.dbPath, &db) == SQLITE_OK)
+    defer { sqlite3_close(db) }
+    let insertSQL = """
+      INSERT INTO projection_mcp_servers VALUES (
+        'mcp-ok', 'mock-ok', 'stdio', 1, '\(mockScriptURL.path)',
+        '[]', '{"SECRET_TOKEN":"NEVER_RETURN_THIS"}', '', '[]'
+      );
+      INSERT INTO projection_mcp_servers VALUES (
+        'mcp-notools', 'mock-notools', 'stdio', 1, '\(noToolsURL.path)',
+        '[]', '[]', '', '[]'
+      );
+      INSERT INTO projection_mcp_servers VALUES (
+        'mcp-http', 'mock-http', 'http', 1, '',
+        '[]', '[]', 'https://example.invalid/mcp', '{"Authorization":"Bearer HTTP_SECRET_VALUE"}'
+      );
+      """
+    #expect(sqlite3_exec(db, insertSQL, nil, nil, nil) == SQLITE_OK)
+
+    final class Counter: @unchecked Sendable {
+      private let lock = NSLock()
+      private var value = 0
+      func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let v = value
+        value += 1
+        return v
+      }
+    }
+    let httpCounter = Counter()
+    MockOpenBotURLProtocol.reset { _ in
+      if httpCounter.next() == 0 {
+        return (200, Data(#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"http-srv","version":"2.0"}}}"#.utf8))
+      }
+      return (200, Data(#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t1"}]}}"#.utf8))
+    }
+
+    let cfg = ConnectorConfig(
+      id: "ob-probe",
+      kind: "openbot",
+      enabled: true,
+      dbPath: fixture.dbPath,
+      mcpAccessPath: fixture.accessPath,
+      allowSQLiteFallback: true,
+      allowMutations: false,
+      allowedAgentIDs: []
+    )
+    let connector = OpenBotConnector(config: cfg, session: makeMockSession(), piModelsPath: "")
+
+    let okRes = try await connector.testMCPServer(serverID: "mcp-ok")
+    #expect(okRes.ok == true)
+    #expect(okRes.serverName == "mock-srv")
+    #expect(okRes.serverVersion == "1.2.3")
+    #expect(okRes.toolCount == 2)
+    #expect(!String(decoding: try JSONEncoder().encode(okRes), as: UTF8.self).contains("NEVER_RETURN_THIS"))
+
+    let noToolsRes = try await connector.testMCPServer(serverID: "mcp-notools")
+    #expect(noToolsRes.ok == true)
+    #expect(noToolsRes.serverName == "no-tools")
+    #expect(noToolsRes.toolCount == nil)
+
+    let staleRes = try await connector.testMCPServer(serverID: "mcp-stale")
+    #expect(staleRes.ok == false)
+    #expect(staleRes.error != nil)
+
+    let httpRes = try await connector.testMCPServer(serverID: "mcp-http")
+    #expect(httpRes.ok == true)
+    #expect(httpRes.serverName == "http-srv")
+    #expect(httpRes.toolCount == 1)
+    #expect(!String(decoding: try JSONEncoder().encode(httpRes), as: UTF8.self).contains("HTTP_SECRET_VALUE"))
+
+    // HTTP 401 returns safe error without leaking header value
+    MockOpenBotURLProtocol.reset { _ in (401, Data(#"{"error":"denied"}"#.utf8)) }
+    let deniedRes = try await connector.testMCPServer(serverID: "mcp-http")
+    #expect(deniedRes.ok == false)
+    #expect(deniedRes.error?.contains("401") == true)
+    #expect(deniedRes.error?.contains("HTTP_SECRET_VALUE") == false)
   }
 }

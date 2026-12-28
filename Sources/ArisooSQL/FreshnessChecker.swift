@@ -255,4 +255,71 @@ public enum FreshnessChecker {
     }
     return nil
   }
+
+  /// Merges authoritative durable SLA overrides (from SQLite `runs.sqlite3`) over seed/table rows.
+  public static func mergeSLARecords(
+    base: [FreshnessSLARecord],
+    overrides: [FreshnessSLARecord]
+  ) -> [FreshnessSLARecord] {
+    guard !overrides.isEmpty else { return base }
+    var byKey: [String: FreshnessSLARecord] = [:]
+    for rec in base {
+      byKey[rec.source.lowercased()] = rec
+    }
+    for ov in overrides {
+      let key = ov.source.lowercased()
+      if let existing = byKey[key] {
+        let disabled = ov.slaDisabled || ov.maxAgeMinutes <= 0
+        byKey[key] = FreshnessSLARecord(
+          source: existing.source,
+          job: ov.job ?? existing.job,
+          maxAgeMinutes: disabled ? 0 : ov.maxAgeMinutes,
+          slaDisabled: disabled,
+          note: ov.note ?? existing.note
+        )
+      } else {
+        byKey[key] = ov
+      }
+    }
+    return byKey.values.sorted { $0.source.lowercased() < $1.source.lowercased() }
+  }
+
+  /// Merges authoritative durable SLA overrides over evaluated `FreshnessStatus` entries.
+  public static func mergeSLAOverrides(
+    statuses: [FreshnessStatus],
+    overrides: [FreshnessSLARecord]
+  ) -> [FreshnessStatus] {
+    guard !overrides.isEmpty else { return statuses }
+    let map = Dictionary(
+      overrides.map { ($0.source.lowercased(), $0) },
+      uniquingKeysWith: { _, latest in latest }
+    )
+    return statuses.map { st in
+      guard let ov = map[st.model.lowercased()] else { return st }
+      if ov.slaDisabled || ov.maxAgeMinutes <= 0 {
+        return FreshnessStatus(
+          model: st.model,
+          latestTimestamp: st.latestTimestamp,
+          ageMinutes: st.ageMinutes,
+          maxAgeMinutes: 0,
+          isStale: false,
+          detail: ov.note ?? "SLA disabled (job status monitored only)",
+          slaDisabled: true
+        )
+      }
+      let stale = st.ageMinutes.map { $0 > Double(ov.maxAgeMinutes) } ?? true
+      return FreshnessStatus(
+        model: st.model,
+        latestTimestamp: st.latestTimestamp,
+        ageMinutes: st.ageMinutes,
+        maxAgeMinutes: ov.maxAgeMinutes,
+        isStale: stale,
+        detail: ov.note ?? st.detail,
+        slaDisabled: false
+      )
+    }.sorted {
+      if $0.isStale != $1.isStale { return $0.isStale }
+      return $0.model < $1.model
+    }
+  }
 }

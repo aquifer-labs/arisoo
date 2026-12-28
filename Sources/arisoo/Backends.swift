@@ -395,6 +395,8 @@ struct LiveWebBackend: ArisooWebBackend {
 
   let memoryStore: (any MemoryStoreProvider)?
   private let ephemeralMemorySigningKey: Data
+  private let translationCache: MemoryTranslationCache?
+  private let docResolver: DocumentMediaResolver
 
   init(config: ArisooConfig, executor: any QueryExecutor, scheduler: Scheduler?) {
     self.config = config
@@ -403,6 +405,30 @@ struct LiveWebBackend: ArisooWebBackend {
     var keyBytes = [UInt8](repeating: 0, count: 32)
     _ = SecRandomCopyBytes(kSecRandomDefault, keyBytes.count, &keyBytes)
     self.ephemeralMemorySigningKey = Data(keyBytes)
+
+    let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+      .appendingPathComponent("runs.sqlite3").path
+    self.translationCache = try? MemoryTranslationCache(sqlitePath: ledgerPath)
+
+    var docRoots: [DocumentMediaResolver.Root] = []
+    var seenRootPaths = Set<String>()
+    func addRoot(label: String, path: String?) {
+      guard let path = path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return }
+      let expanded = (path as NSString).expandingTildeInPath
+      let resolved = config.resolvedPath(expanded)
+      if seenRootPaths.insert(resolved).inserted,
+        FileManager.default.fileExists(atPath: resolved)
+      {
+        docRoots.append(DocumentMediaResolver.Root(label: label, path: resolved))
+      }
+    }
+    let wikiParentCAS = URL(fileURLWithPath: config.resolvedPath(config.wiki.vaultPath))
+      .deletingLastPathComponent()
+      .appendingPathComponent("media-cas").path
+    addRoot(label: "media-cas", path: wikiParentCAS)
+    addRoot(label: "media-cas", path: "/Volumes/t7_ssd/homelab-storage/dwh/media-cas")
+    addRoot(label: "icloud_docs", path: config.wiki.icloudDocsRoot)
+    self.docResolver = DocumentMediaResolver(roots: docRoots, catalogAlias: config.lake.alias)
 
     // Attach memoryStore even on non-loopback configs; ArisooWebServer enforces
     // loopback/cookie unlock gating for privateMemoryCollections.
@@ -1356,40 +1382,22 @@ struct LiveWebBackend: ArisooWebBackend {
     var statuses = try await checkFreshnessWithTableFallback(
       models: loadModelsSafe(), config: config, executor: executor
     )
-    if config.lake.freshnessExpectationsTable == nil,
-      let ledger = try? openLedger(),
+    if let ledger = try? openLedger(),
       let overrides = try? await ledger.listFreshnessSLAs(),
       !overrides.isEmpty
     {
-      let map = Dictionary(
-        overrides.map { ($0.source.lowercased(), $0) },
-        uniquingKeysWith: { _, latest in latest }
-      )
-      statuses = statuses.map { st in
-        guard let ov = map[st.model.lowercased()] else { return st }
-        if ov.slaDisabled {
-          return FreshnessStatus(
-            model: st.model, latestTimestamp: st.latestTimestamp, ageMinutes: st.ageMinutes,
-            maxAgeMinutes: 0, isStale: false,
-            detail: ov.note ?? "SLA disabled (job status monitored only)",
-            slaDisabled: true
-          )
-        }
-        let stale = st.ageMinutes.map { $0 > Double(ov.maxAgeMinutes) } ?? true
-        return FreshnessStatus(
-          model: st.model, latestTimestamp: st.latestTimestamp, ageMinutes: st.ageMinutes,
-          maxAgeMinutes: ov.maxAgeMinutes, isStale: stale,
-          detail: ov.note ?? st.detail, slaDisabled: false
-        )
-      }.sorted {
-        if $0.isStale != $1.isStale { return $0.isStale }
-        return $0.model < $1.model
-      }
+      statuses = FreshnessChecker.mergeSLAOverrides(statuses: statuses, overrides: overrides)
     }
     return statuses
   }
 
   func listFreshnessSLAs() async throws -> [FreshnessSLARecord] {
+    let overrides: [FreshnessSLARecord]
+    if let ledger = try? openLedger(), let rows = try? await ledger.listFreshnessSLAs() {
+      overrides = rows
+    } else {
+      overrides = []
+    }
     if let rawTable = config.lake.freshnessExpectationsTable?.trimmingCharacters(in: .whitespacesAndNewlines),
       !rawTable.isEmpty
     {
@@ -1398,7 +1406,7 @@ struct LiveWebBackend: ArisooWebBackend {
       let result = try await executor.query(
         sql, budget: QueryBudget(maxRows: 1000, maxBytes: 128_000, timeoutSeconds: 10)
       )
-      return result.rows.compactMap { row in
+      let base = result.rows.compactMap { row -> FreshnessSLARecord? in
         guard row.count >= 4, row[0] != .null else { return nil }
         let source = row[0].textRepresentation
         let job = row[1] == .null ? nil : row[1].textRepresentation
@@ -1410,9 +1418,9 @@ struct LiveWebBackend: ArisooWebBackend {
           slaDisabled: disabled, note: note
         )
       }
+      return FreshnessChecker.mergeSLARecords(base: base, overrides: overrides)
     }
-    let ledger = try openLedger()
-    return try await ledger.listFreshnessSLAs()
+    return overrides
   }
 
   func upsertFreshnessSLA(_ record: FreshnessSLARecord) async throws -> FreshnessSLARecord {
@@ -1428,6 +1436,10 @@ struct LiveWebBackend: ArisooWebBackend {
       slaDisabled: disabled,
       note: record.note
     )
+    // ALWAYS persist authoritatively to SQLite ledger FIRST so overrides survive CSV/seed reloads.
+    let ledger = try openLedger()
+    try await ledger.upsertFreshnessSLA(normalized)
+
     if let rawTable = config.lake.freshnessExpectationsTable?.trimmingCharacters(in: .whitespacesAndNewlines),
       !rawTable.isEmpty
     {
@@ -1436,34 +1448,34 @@ struct LiveWebBackend: ArisooWebBackend {
       let jobSQL = normalized.job.map(q) ?? "NULL"
       let maxAgeSQL = normalized.slaDisabled ? "NULL" : String(normalized.maxAgeMinutes)
       let noteSQL = normalized.note.map(q) ?? "NULL"
-      let rwEngine = try ArisooCLI.makeReadWriteEngine(for: config, includeFederation: false)
       do {
-        try await rwEngine.execute(
-          "DELETE FROM \(qualified) WHERE lower(source) = lower(\(q(source)))",
-          timeoutSeconds: 30
-        )
-        try await rwEngine.execute(
-          "INSERT INTO \(qualified) (source, job, max_age_minutes, note) VALUES (\(q(source)), \(jobSQL), \(maxAgeSQL), \(noteSQL))",
-          timeoutSeconds: 30
-        )
-        // Update ops.data_freshness immediately so /api/freshness reflects the edit without waiting for cron.
-        let opsFresh = "\(ArisooEngine.sqlIdentifier(config.lake.alias)).ops.data_freshness"
-        let staleExpr = normalized.slaDisabled
-          ? "FALSE"
-          : "coalesce(age_minutes > \(normalized.maxAgeMinutes), TRUE)"
-        try? await rwEngine.execute(
-          "UPDATE \(opsFresh) SET max_age_minutes = \(maxAgeSQL), is_stale = \(staleExpr) WHERE lower(source) = lower(\(q(source)))",
-          timeoutSeconds: 15
-        )
-        await rwEngine.close()
+        let rwEngine = try ArisooCLI.makeReadWriteEngine(for: config, includeFederation: false)
+        do {
+          try await rwEngine.execute(
+            "DELETE FROM \(qualified) WHERE lower(source) = lower(\(q(source)))",
+            timeoutSeconds: 30
+          )
+          try await rwEngine.execute(
+            "INSERT INTO \(qualified) (source, job, max_age_minutes, note) VALUES (\(q(source)), \(jobSQL), \(maxAgeSQL), \(noteSQL))",
+            timeoutSeconds: 30
+          )
+          let opsFresh = "\(ArisooEngine.sqlIdentifier(config.lake.alias)).ops.data_freshness"
+          let staleExpr = normalized.slaDisabled
+            ? "FALSE"
+            : "coalesce(age_minutes > \(normalized.maxAgeMinutes), TRUE)"
+          try? await rwEngine.execute(
+            "UPDATE \(opsFresh) SET max_age_minutes = \(maxAgeSQL), is_stale = \(staleExpr) WHERE lower(source) = lower(\(q(source)))",
+            timeoutSeconds: 15
+          )
+          await rwEngine.close()
+        } catch {
+          await rwEngine.close()
+          throw error
+        }
       } catch {
-        await rwEngine.close()
-        throw error
+        fputs("Warning: SLA '\(source)' saved durably to SQLite ledger, but mirroring to \(rawTable) failed: \(error.localizedDescription)\n", stderr)
       }
-      return normalized
     }
-    let ledger = try openLedger()
-    try await ledger.upsertFreshnessSLA(normalized)
     return normalized
   }
 
@@ -1704,6 +1716,26 @@ struct LiveWebBackend: ArisooWebBackend {
 
   func listMCPProfiles() async -> [JSONValue] {
     config.mcpProfiles.values.sorted { $0.name < $1.name }.map(\.jsonValue)
+  }
+
+  func resolveDoc(ref: String) async throws -> DocResolveResult {
+    try await docResolver.resolve(ref: ref, executor: executor)
+  }
+
+  func openDoc(ref: String, thumb: Bool) async throws -> DocOpenPayload {
+    try await docResolver.open(ref: ref, thumb: thumb, executor: executor)
+  }
+
+  func translateMemory(
+    nodeId: String, lang: String, title: String, content: String
+  ) async throws -> MemoryTranslationResponse {
+    if let cache = translationCache {
+      return try await cache.translate(nodeId: nodeId, lang: lang, title: title, content: content)
+    }
+    let ledgerPath = URL(fileURLWithPath: config.resolvedPath(config.lake.stateDirectory))
+      .appendingPathComponent("runs.sqlite3").path
+    let cache = try MemoryTranslationCache(sqlitePath: ledgerPath)
+    return try await cache.translate(nodeId: nodeId, lang: lang, title: title, content: content)
   }
 
   private func openLedger() throws -> RunLedger {

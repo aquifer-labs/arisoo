@@ -236,10 +236,21 @@ enum EmbeddedUIScript {
       document.addEventListener('click', e => {
         if (activeListbox && !activeListbox.wrap.contains(e.target)) activeListbox.close();
       });
-      function mountListbox(host, options, value, onChange, prefix = '') {
+      function mountListbox(host, options, value, onChange, prefix = '', opts = {}) {
         let open = false;
         const safe = options.length ? options : [{ value: '', label: 'None' }];
         let cur = value;
+        let query = '';
+        const searchable = Boolean(opts.searchable);
+        const allowCustom = Boolean(opts.allowCustom);
+        const filtered = () => {
+          const q = query.trim().toLowerCase();
+          const list = q ? safe.filter(o => String(o.label || '').toLowerCase().includes(q) || String(o.value || '').toLowerCase().includes(q)) : safe.slice();
+          if (allowCustom && q && !list.some(o => String(o.value).toLowerCase() === q)) {
+            list.push({ value: query.trim(), label: `Use "${query.trim()}"`, _custom: true });
+          }
+          return list;
+        };
         let fIdx = Math.max(0, safe.findIndex(o => o.value === cur));
         const wrap = el('div', null, 'lb-wrap');
         const btn = el('button', null, 'lb-btn');
@@ -253,13 +264,34 @@ enum EmbeddedUIScript {
         const menu = el('div', null, 'lb-menu');
         menu.setAttribute('role', 'listbox');
         menu.hidden = true;
+        const listHost = searchable ? el('div', null, 'lb-menu-scroll') : menu;
+        const searchIn = searchable ? el('input', null, 'lb-search-input') : null;
+        if (searchIn) {
+          searchIn.type = 'search';
+          searchIn.placeholder = opts.searchPlaceholder || 'Search…';
+          searchIn.setAttribute('aria-label', opts.searchPlaceholder || 'Search options');
+          const sw = el('div', null, 'lb-search-wrap');
+          sw.append(searchIn);
+          menu.append(sw, listHost);
+          searchIn.addEventListener('click', ev => ev.stopPropagation());
+          searchIn.addEventListener('input', () => { query = searchIn.value; fIdx = 0; draw(); });
+          searchIn.addEventListener('keydown', e => {
+            const list = filtered();
+            if (e.key === 'ArrowDown') { e.preventDefault(); if (list.length) { fIdx = (fIdx + 1) % list.length; draw(); } }
+            else if (e.key === 'ArrowUp') { e.preventDefault(); if (list.length) { fIdx = (fIdx - 1 + list.length) % list.length; draw(); } }
+            else if (e.key === 'Enter' && list[fIdx]) { e.preventDefault(); cur = list[fIdx].value; close(); sync(); onChange(cur); }
+            else if (e.key === 'Escape') { e.preventDefault(); close(); btn.focus(); }
+          });
+        }
         const sync = () => {
-          const c = safe.find(o => o.value === cur) || safe[0];
-          lbl.textContent = (prefix ? prefix + ': ' : '') + c.label;
+          const c = safe.find(o => o.value === cur);
+          const text = c ? c.label : (cur || safe[0]?.label || 'None');
+          lbl.textContent = (prefix ? prefix + ': ' : '') + text;
         };
         const close = () => {
           open = false; menu.hidden = true; btn.setAttribute('aria-expanded', 'false');
           menu.classList.remove('align-right'); menu.style.transform = '';
+          query = ''; if (searchIn) searchIn.value = '';
           if (activeListbox && activeListbox.wrap === wrap) activeListbox = null;
         };
         const placeMenu = () => {
@@ -280,23 +312,32 @@ enum EmbeddedUIScript {
           }
         };
         const entry = { wrap, close };
-        const draw = () => menu.replaceChildren(...safe.map((o, i) => {
-          const b = el('button', o.label, 'lb-opt' + (i === fIdx ? ' focused' : ''));
-          b.type = 'button';
-          b.setAttribute('role', 'option');
-          b.setAttribute('aria-selected', String(o.value === cur));
-          b.addEventListener('click', ev => { ev.stopPropagation(); cur = o.value; close(); sync(); onChange(cur); });
-          return b;
-        }));
+        const draw = () => {
+          const list = filtered();
+          if (!list.length) {
+            listHost.replaceChildren(el('div', 'No matches', 'lb-empty'));
+            return;
+          }
+          listHost.replaceChildren(...list.map((o, i) => {
+            const b = el('button', o.label, 'lb-opt' + (i === fIdx ? ' focused' : ''));
+            b.type = 'button';
+            b.setAttribute('role', 'option');
+            b.setAttribute('aria-selected', String(o.value === cur));
+            b.addEventListener('click', ev => { ev.stopPropagation(); cur = o.value; close(); sync(); onChange(cur); });
+            return b;
+          }));
+        };
         btn.addEventListener('click', e => {
           e.stopPropagation();
           if (open) { close(); return; }
           if (activeListbox) activeListbox.close();
           open = true; menu.hidden = false; btn.setAttribute('aria-expanded', 'true');
           activeListbox = entry;
-          fIdx = Math.max(0, safe.findIndex(o => o.value === cur)); draw(); placeMenu();
+          fIdx = Math.max(0, filtered().findIndex(o => o.value === cur)); draw(); placeMenu();
+          if (searchIn) setTimeout(() => searchIn.focus(), 10);
         });
         btn.addEventListener('keydown', e => {
+          const list = filtered();
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
             if (!open) {
@@ -304,16 +345,16 @@ enum EmbeddedUIScript {
               open = true; menu.hidden = false; btn.setAttribute('aria-expanded', 'true');
               activeListbox = entry;
             }
-            fIdx = (fIdx + (e.key === 'ArrowDown' ? 1 : -1) + safe.length) % safe.length;
+            if (list.length) fIdx = (fIdx + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length;
             draw(); placeMenu();
-          } else if (e.key === 'Enter' && open) {
-            e.preventDefault(); cur = safe[fIdx].value; close(); sync(); onChange(cur);
+          } else if (e.key === 'Enter' && open && list[fIdx]) {
+            e.preventDefault(); cur = list[fIdx].value; close(); sync(); onChange(cur);
           } else if (e.key === 'Escape' && open) { e.preventDefault(); close(); }
         });
         sync();
         wrap.append(btn, menu);
         host.replaceChildren(wrap);
-        return { getValue: () => cur };
+        return { getValue: () => cur, setValue: v => { cur = v; sync(); } };
       }
 
       // Shared touch pinch-zoom & single-pointer pan helper
@@ -484,6 +525,7 @@ enum EmbeddedUIScript {
         pipeDetailJobId: null,
         pipeDetailData: null,
         pipeDetailLoading: false,
+        pipeDetailPollId: null,
         lvOpen: false,
         lvRestoreFocus: null,
         lvRun: null,
@@ -598,6 +640,14 @@ enum EmbeddedUIScript {
         memSse: null,
         memSseStatus: 'idle',
         memSseFingerprint: '',
+        memLang: 'en',
+        memTransCache: new Map(),
+        memTransLoading: new Set(),
+        memTransOffline: new Set(),
+        obCatalogCache: new Map(),
+        obMcpTestResults: new Map(),
+        obThreadShowActs: false,
+        routeSyncing: false,
         memPhysicsPaused: false,
         memGraphModified: false,
         memCanvasState: null,
@@ -995,6 +1045,96 @@ enum EmbeddedUIScript {
         });
       }
 
+      // URL Hash Routing (Airflow 3.4.1 pattern: survives Cmd+R reload & back/forward)
+      function buildHashRoute() {
+        const enc = s => encodeURIComponent(String(s || ''));
+        switch (state.space) {
+          case 'home': return '#/home';
+          case 'assets': return state.assetSelected ? `#/assets/${enc(state.assetSelected)}` : '#/assets';
+          case 'workbench': return '#/workbench';
+          case 'pipelines': return state.pipeDetailJobId ? `#/pipelines/${enc(state.pipeDetailJobId)}` : '#/pipelines';
+          case 'memory': return `#/memory/${enc(state.memView || 'graph')}`;
+          case 'plugin-openbot': {
+            const tab = state.obView || 'routines';
+            const sel = state.obSelectedId ? `/${enc(state.obSelectedId)}` : '';
+            return `#/openbot/${enc(tab)}${sel}`;
+          }
+          case 'settings': return `#/settings/${enc(state.setSec || 'tenants')}`;
+          default: return '#/home';
+        }
+      }
+      function syncHashRoute(replace = false) {
+        if (state.routeSyncing) return;
+        const target = buildHashRoute();
+        if (window.location.hash === target) return;
+        try {
+          if (replace && history.replaceState) history.replaceState(null, '', target);
+          else window.location.hash = target;
+        } catch (_) {}
+      }
+      function parseHashRoute(rawHash) {
+        const h = String(rawHash || '').replace(/^#\/?/, '').trim();
+        if (!h) return null;
+        const segs = h.split('/').filter(Boolean).map(s => {
+          try { return decodeURIComponent(s); } catch (_) { return s; }
+        });
+        const root = segs[0];
+        if (root === 'home') return { space: 'home' };
+        if (root === 'assets') return { space: 'assets', entity: segs.slice(1).join('/') || null };
+        if (root === 'workbench') return { space: 'workbench' };
+        if (root === 'pipelines') return { space: 'pipelines', entity: segs.slice(1).join('/') || null };
+        if (root === 'memory') return { space: 'memory', tab: segs[1] || 'graph' };
+        if (root === 'openbot') return { space: 'plugin-openbot', tab: segs[1] || 'routines', entity: segs.slice(2).join('/') || null };
+        if (root === 'settings') return { space: 'settings', tab: segs[1] || 'tenants' };
+        return null;
+      }
+      function applyHashRoute(rawHash, isInitial = false) {
+        const parsed = parseHashRoute(rawHash);
+        if (!parsed) return false;
+        state.routeSyncing = true;
+        try {
+          if (parsed.space === 'assets') {
+            if (parsed.entity) {
+              state.assetSelected = parsed.entity;
+              if (parsed.entity.includes('.')) state.assetDomain = parsed.entity.split('.')[0];
+            }
+            switchSpace('assets');
+          } else if (parsed.space === 'pipelines') {
+            if (parsed.entity) {
+              state.pipeDetailJobId = parsed.entity;
+              state.pipeSelJobId = parsed.entity;
+              switchSpace('pipelines');
+              openPipelineDetail(parsed.entity, true);
+            } else {
+              if (state.pipeDetailJobId) closePipelineDetail(true);
+              switchSpace('pipelines');
+            }
+          } else if (parsed.space === 'memory') {
+            const validTabs = ['graph', 'wiki', 'telemetry', 'dreams', 'timeline', 'okf', 'work-items', 'list'];
+            state.memView = validTabs.includes(parsed.tab) ? parsed.tab : 'graph';
+            switchSpace('memory');
+          } else if (parsed.space === 'plugin-openbot') {
+            const validOb = ['overview', 'routines', 'threads', 'agents', 'mcp', 'usage'];
+            state.obView = validOb.includes(parsed.tab) ? parsed.tab : 'routines';
+            state.obSelectedId = parsed.entity || null;
+            switchSpace('plugin-openbot');
+            if (parsed.entity && parsed.entity.startsWith('thread:')) {
+              const parts = parsed.entity.split(':');
+              if (parts.length >= 3) openOpenBotThread(parts[1], parts.slice(2).join(':'), 'Threads');
+            }
+          } else if (parsed.space === 'settings') {
+            state.setSec = parsed.tab || 'tenants';
+            switchSpace('settings');
+          } else {
+            switchSpace(parsed.space);
+          }
+        } finally {
+          state.routeSyncing = false;
+        }
+        if (isInitial) syncHashRoute(true);
+        return true;
+      }
+
       function switchSpace(id, load = true) {
         if (!byId('space-' + id)) return;
         if (id !== state.space) {
@@ -1028,6 +1168,7 @@ enum EmbeddedUIScript {
           btn.setAttribute('aria-pressed', String(on));
         });
         syncMobileNav(id);
+        syncHashRoute(false);
         if (load) loaders[id]?.();
       }
       tabEls.forEach(t => t.addEventListener('click', () => switchSpace(t.getAttribute('aria-controls').replace('space-', ''))));
@@ -2858,15 +2999,60 @@ enum EmbeddedUIScript {
       function stopPipeLiveTimers() {
         if (state.pipeLivePollId) { clearInterval(state.pipeLivePollId); state.pipeLivePollId = null; }
         if (state.pipeElapsedId) { clearInterval(state.pipeElapsedId); state.pipeElapsedId = null; }
+        if (state.pipeDetailPollId) { clearInterval(state.pipeDetailPollId); state.pipeDetailPollId = null; }
       }
       function updateLiveElapsedUI() {
         const node = document.getElementById('pipe-live-elapsed');
         const run = state.pipeSelRun;
-        if (!node || !run || !isRunActive(run)) return;
-        const started = new Date(run.startedAt).getTime();
-        if (Number.isFinite(started)) {
-          node.textContent = fmtDur(Math.max(0, Date.now() - started));
+        if (node && run && isRunActive(run)) {
+          const started = new Date(run.startedAt).getTime();
+          if (Number.isFinite(started)) node.textContent = fmtDur(Math.max(0, Date.now() - started));
         }
+        document.querySelectorAll('[data-live-started]').forEach(elNode => {
+          const started = new Date(elNode.getAttribute('data-live-started')).getTime();
+          if (Number.isFinite(started)) elNode.textContent = fmtDur(Math.max(0, Date.now() - started));
+        });
+      }
+      function startPipelineDetailPolling(jobId) {
+        if (state.pipeDetailPollId) { clearInterval(state.pipeDetailPollId); state.pipeDetailPollId = null; }
+        if (!state.pipeElapsedId) state.pipeElapsedId = setInterval(updateLiveElapsedUI, 250);
+        const pollDetail = async () => {
+          if (state.space !== 'pipelines' || state.pipeDetailJobId !== jobId) {
+            if (state.pipeDetailPollId) { clearInterval(state.pipeDetailPollId); state.pipeDetailPollId = null; }
+            return;
+          }
+          try {
+            let detail;
+            try {
+              detail = await api('jobs/' + encodeURIComponent(jobId) + '/detail');
+            } catch (_) {
+              detail = await api('jobs/' + encodeURIComponent(jobId));
+            }
+            if (state.pipeDetailJobId !== jobId) return;
+            const dRuns = Array.isArray(detail?.runs) ? detail.runs : [];
+            if (detail) {
+              state.pipeDetailData = detail;
+              dRuns.forEach(r => {
+                if (r?.runID) state.runs = [r, ...state.runs.filter(x => x.runID !== r.runID)];
+              });
+            }
+            const hasActive = dRuns.some(r => isRunActive(r));
+            renderPipelineDetail();
+            updateLiveElapsedUI();
+            if (!hasActive) {
+              state.pipePendingJobs.delete(jobId);
+              if (state.pipeDetailPollId) { clearInterval(state.pipeDetailPollId); state.pipeDetailPollId = null; }
+              if (state.pipeElapsedId && !state.pipeLivePollId) { clearInterval(state.pipeElapsedId); state.pipeElapsedId = null; }
+              const [rR, fR] = await Promise.allSettled([api('runs?limit=400'), api('freshness')]);
+              if (rR.status === 'fulfilled') state.runs = rR.value;
+              if (fR.status === 'fulfilled') state.freshness = fR.value;
+              if (state.pipeDetailJobId === jobId) renderPipelineDetail();
+              updateRailDots();
+            }
+          } catch (_) {}
+        };
+        state.pipeDetailPollId = setInterval(pollDetail, 1000);
+        setTimeout(pollDetail, 450);
       }
       function startLiveRunPolling(jobId, runObj) {
         stopPipeLiveTimers();
@@ -2944,41 +3130,63 @@ enum EmbeddedUIScript {
           jobID: job.id,
           pool: job.pool,
           status: 'running',
+          trigger: 'manual',
           startedAt: new Date().toISOString(),
           durationMs: 0,
           stdoutTail: 'Starting pipeline run…',
+        };
+        const prependDetailRun = r => {
+          if (state.pipeDetailJobId === job.id) {
+            if (!state.pipeDetailData) state.pipeDetailData = { job, runs: [r] };
+            else {
+              const cur = Array.isArray(state.pipeDetailData.runs) ? state.pipeDetailData.runs : [];
+              state.pipeDetailData.runs = [r, ...cur.filter(x => x.runID !== tempId && x.runID !== r.runID)];
+            }
+          }
         };
         state.pipePendingJobs.add(job.id);
         state.pipeSelJobId = job.id;
         state.pipeSelRun = optimisticRun;
         state.pipeInspTab = 'logs';
         state.runs = [optimisticRun, ...state.runs];
+        prependDetailRun(optimisticRun);
         renderPipelines();
-        if (isCompact()) {
+        if (state.pipeDetailJobId === job.id) renderPipelineDetail();
+        if (isCompact() && !state.pipeDetailJobId) {
           openSheet('Run Inspector', byId('pipe-inspector'), { borrow: true, restoreFocus: openerEl, kind: 'pipe-insp' });
         }
         stopPipeLiveTimers();
         state.pipeElapsedId = setInterval(updateLiveElapsedUI, 250);
         try {
-          const run = await api('jobs/' + encodeURIComponent(job.id) + '/trigger', { method: 'POST' });
+          const raw = await api('jobs/' + encodeURIComponent(job.id) + '/trigger', { method: 'POST' });
+          const run = raw?.run || raw;
           state.runs = state.runs.filter(r => r.runID !== tempId);
           if (run && run.runID) {
             state.runs = [run, ...state.runs.filter(r => r.runID !== run.runID)];
             state.pipeSelRun = run;
+            prependDetailRun(run);
           }
           if (isRunActive(run)) {
             startLiveRunPolling(job.id, run);
+            if (state.pipeDetailJobId === job.id) {
+              renderPipelineDetail();
+              startPipelineDetailPolling(job.id);
+            }
             renderPipelines();
           } else {
             state.pipePendingJobs.delete(job.id);
             stopPipeLiveTimers();
             toast(job.id + ': ' + (run?.status || 'done'));
-            loaders.pipelines();
+            if (state.pipeDetailJobId === job.id) await openPipelineDetail(job.id, true);
+            else loaders.pipelines();
           }
         } catch (err) {
           state.pipePendingJobs.delete(job.id);
           stopPipeLiveTimers();
           state.runs = state.runs.filter(r => r.runID !== tempId);
+          if (state.pipeDetailJobId === job.id && state.pipeDetailData && Array.isArray(state.pipeDetailData.runs)) {
+            state.pipeDetailData.runs = state.pipeDetailData.runs.filter(r => r.runID !== tempId);
+          }
           state.pipeSelRun = {
             runID: tempId,
             jobID: job.id,
@@ -2988,6 +3196,7 @@ enum EmbeddedUIScript {
           };
           toast(err.message, true);
           renderPipelines();
+          if (state.pipeDetailJobId === job.id) renderPipelineDetail();
         }
       }
 
@@ -3187,7 +3396,8 @@ enum EmbeddedUIScript {
       });
 
       // Full-Page Pipeline Detail View
-      function closePipelineDetail() {
+      function closePipelineDetail(skipHash = false) {
+        if (state.pipeDetailPollId) { clearInterval(state.pipeDetailPollId); state.pipeDetailPollId = null; }
         state.pipeDetailJobId = null;
         state.pipeDetailData = null;
         state.pipeDetailLoading = false;
@@ -3195,12 +3405,13 @@ enum EmbeddedUIScript {
         const detailView = byId('pipe-detail-view');
         if (detailView) detailView.hidden = true;
         if (listView) listView.hidden = false;
+        if (!skipHash) syncHashRoute(false);
         renderPipelines();
       }
-      async function openPipelineDetail(jobId) {
+      async function openPipelineDetail(jobId, skipHash = false) {
         if (!jobId) return;
         if (sheetState?.kind === 'pipe-insp') closeSheet(true);
-        pushNav('Pipelines', closePipelineDetail);
+        if (!skipHash) pushNav('Pipelines', () => closePipelineDetail());
         state.pipeDetailJobId = jobId;
         state.pipeSelJobId = jobId;
         state.pipeDetailLoading = true;
@@ -3208,22 +3419,30 @@ enum EmbeddedUIScript {
         const detailView = byId('pipe-detail-view');
         if (listView) listView.hidden = true;
         if (detailView) detailView.hidden = false;
+        if (!skipHash) syncHashRoute(false);
         renderPipelineDetail();
         try {
           let detail;
           try {
-            detail = await api('jobs/' + encodeURIComponent(jobId));
-          } catch (err) {
-            detail = await api('jobs?id=' + encodeURIComponent(jobId));
-            if (Array.isArray(detail)) {
-              const found = detail.find(x => x.id === jobId) || null;
-              detail = found ? { job: found, runs: state.runs.filter(r => r.jobID === jobId).slice(0, 50) } : null;
+            detail = await api('jobs/' + encodeURIComponent(jobId) + '/detail');
+          } catch (_) {
+            try {
+              detail = await api('jobs/' + encodeURIComponent(jobId));
+            } catch (err) {
+              detail = await api('jobs?id=' + encodeURIComponent(jobId));
+              if (Array.isArray(detail)) {
+                const found = detail.find(x => x.id === jobId) || null;
+                detail = found ? { job: found, runs: state.runs.filter(r => r.jobID === jobId).slice(0, 50) } : null;
+              }
             }
           }
           if (state.pipeDetailJobId === jobId) {
             state.pipeDetailData = detail;
             state.pipeDetailLoading = false;
             renderPipelineDetail();
+            if (Array.isArray(detail?.runs) && detail.runs.some(r => isRunActive(r))) {
+              startPipelineDetailPolling(jobId);
+            }
           }
         } catch (_) {
           if (state.pipeDetailJobId === jobId) {
@@ -3262,6 +3481,11 @@ enum EmbeddedUIScript {
         const runs = Array.isArray(d?.runs) && d.runs.length
           ? d.runs
           : activeConfiguredRuns().filter(r => r.jobID === job.id).slice(0, 50);
+        const mkElapsedBadge = r => {
+          const b = el('span', fmtDur(Math.max(0, Date.now() - (new Date(r.startedAt).getTime() || Date.now()))), 'pipe-live-elapsed-badge');
+          if (r.startedAt) b.setAttribute('data-live-started', r.startedAt);
+          return b;
+        };
         const stats = d?.stats || computeRunStatsLocal(runs);
         const sla = d?.sla || state.freshness.find(f => String(f.model || '').toLowerCase() === String(job.id).replace('/', '.').toLowerCase()) || null;
         const latestRun = runs[0] || null;
@@ -3373,7 +3597,7 @@ enum EmbeddedUIScript {
           runs.forEach(r => {
             const card = el('div', null, 'pipe-card click');
             const top = el('div', null, 'pipe-card-top');
-            top.append(stInline(r.status), el('span', fmtDur(r.durationMs), 'mono num muted'));
+            top.append(stInline(r.status), isRunActive(r) ? mkElapsedBadge(r) : el('span', fmtDur(r.durationMs), 'mono num muted'));
             const meta = el('div', null, 'pipe-card-meta');
             meta.append(el('span', `${String(r.runID || '').slice(0, 10)} · ${relTime(r.startedAt)}`, 'mono'), el('span', r.trigger || 'manual', 'dim'));
             card.append(top, meta);
@@ -3390,6 +3614,9 @@ enum EmbeddedUIScript {
           runs.forEach(r => {
             const tr = tb.insertRow(); tr.className = 'click';
             const tdSt = tr.insertCell(); tdSt.append(stInline(r.status));
+            const tdDur = tr.insertCell();
+            if (isRunActive(r)) tdDur.append(mkElapsedBadge(r));
+            else { tdDur.className = 'num'; tdDur.textContent = fmtDur(r.durationMs); }
             const tdBtn = tr.insertCell();
             const lb = el('button', 'Logs', 'btn capsule sm'); lb.type = 'button';
             lb.addEventListener('click', e => { e.stopPropagation(); openRunLogViewer(job.id, r); });
@@ -3398,7 +3625,7 @@ enum EmbeddedUIScript {
               el('td', String(r.runID || '').slice(0, 12), 'mono'),
               tdSt,
               el('td', r.startedAt ? new Date(r.startedAt).toLocaleString() : '-', 'muted num'),
-              el('td', isRunActive(r) ? 'running…' : fmtDur(r.durationMs), 'num'),
+              tdDur,
               el('td', r.exitCode == null ? '-' : String(r.exitCode), 'mono dim'),
               el('td', r.trigger || '-', 'muted'),
               tdBtn
@@ -3774,11 +4001,97 @@ enum EmbeddedUIScript {
         return out;
       }
 
+      // Multimodal Document/Media Resolver helpers (DOM-safe)
+      const DOC_REF_RE = /\b(doc:[A-Za-z0-9._\-\/]+|Docs\/[^\s"'<>(),;]+|[A-Za-z0-9][A-Za-z0-9._\-]*\.(?:jpg|jpeg|png|heic|webp|pdf))\b/gi;
+      function isDocMediaRef(str) {
+        const s = String(str || '').trim();
+        if (!s) return false;
+        return /^(doc:|Docs\/)/i.test(s) || /\.(?:jpg|jpeg|png|heic|webp|pdf)(?:$|\?|#)/i.test(s);
+      }
+      function makeDocChip(ref) {
+        const clean = String(ref || '').trim();
+        const b = el('button', clean, 'doc-chip');
+        b.type = 'button';
+        b.title = `Preview ${clean}`;
+        b.addEventListener('click', ev => { ev.stopPropagation(); openDocPreviewDrawer(clean); });
+        return b;
+      }
+      function appendWithDocChips(parent, text) {
+        const src = String(text || '');
+        let last = 0, m;
+        DOC_REF_RE.lastIndex = 0;
+        while ((m = DOC_REF_RE.exec(src)) !== null) {
+          if (m.index > last) parent.append(document.createTextNode(src.slice(last, m.index)));
+          parent.append(makeDocChip(m[1]));
+          last = m.index + m[0].length;
+        }
+        if (last < src.length) parent.append(document.createTextNode(src.slice(last)));
+      }
+      async function openDocPreviewDrawer(ref) {
+        const wrap = el('div', null, 'doc-preview-wrap');
+        wrap.append(el('div', ref, 'mono dim'));
+        wrap.append(el('div', 'Resolving document reference…', 'muted'));
+        openDrawer('Document Preview', wrap);
+        try {
+          const info = await api('docs/resolve?ref=' + encodeURIComponent(ref));
+          const nodes = [];
+          if (!info || !info.found) {
+            const box = el('div', null, 'wi-dag-empty');
+            box.append(el('strong', 'Not indexed yet'), el('span', info?.reason || `No local file matched "${ref}" in media-cas, iCloud Docs, or lake.raw.docs__documents.`));
+            nodes.push(box);
+          } else {
+            const name = info.name || ref;
+            const mime = String(info.mime || '');
+            const openUrl = info.openUrl || `/api/docs/open?ref=${encodeURIComponent(ref)}`;
+            const thumbUrl = info.thumbUrl || `/api/docs/open?ref=${encodeURIComponent(ref)}&thumb=1`;
+            const isImg = /^image\//i.test(mime) || /\.(jpg|jpeg|png|heic|webp)$/i.test(name);
+            const isPdf = /pdf/i.test(mime) || /\.pdf$/i.test(name);
+            if (isImg || isPdf) {
+              const frame = el('div', null, 'doc-preview-frame');
+              const img = document.createElement('img');
+              img.className = 'doc-preview-img';
+              img.alt = name;
+              img.src = thumbUrl;
+              img.addEventListener('error', () => {
+                frame.replaceChildren(el('div', 'Thumbnail preview unavailable — use Open Full or Download.', 'muted'));
+              });
+              frame.append(img);
+              nodes.push(frame);
+            }
+            const kvs = el('div', null, 'kv-rows');
+            [
+              ['Name', name],
+              ['Source', info.source || '-'],
+              ['MIME', mime || '-'],
+              ['Size', info.sizeBytes != null ? `${fmtNum(info.sizeBytes)} B` : '-'],
+              ['SHA-256', info.sha256 ? String(info.sha256).slice(0, 16) + '…' : '-'],
+            ].forEach(([k, v]) => {
+              const r = el('div', null, 'kv-row');
+              r.append(el('span', k, 'kv-k'), el('span', v, 'kv-v mono'));
+              kvs.append(r);
+            });
+            nodes.push(kvs);
+            const actions = el('div', null, 'doc-preview-actions');
+            const openA = el('a', 'Open Full', 'btn capsule prominent sm');
+            openA.href = openUrl; openA.target = '_blank'; openA.rel = 'noopener noreferrer';
+            const dlA = el('a', 'Download', 'btn capsule sm');
+            dlA.href = openUrl; dlA.setAttribute('download', name.split('/').pop() || 'document');
+            actions.append(openA, dlA);
+            nodes.push(actions);
+          }
+          wrap.replaceChildren(...nodes);
+        } catch (err) {
+          const box = el('div', null, 'wi-dag-empty');
+          box.append(el('strong', 'Preview unavailable'), el('span', err?.message || 'Could not resolve document reference.'));
+          wrap.replaceChildren(box);
+        }
+      }
+
       function appendInlineMd(parent, text, opts = {}) {
         const re = /(!\[[^\]]*\]\([^)]*\)|\[\[[^\]]+\]\]|\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
         let last = 0, m;
         while ((m = re.exec(text)) !== null) {
-          if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+          if (m.index > last) appendWithDocChips(parent, text.slice(last, m.index));
           const tok = m[0];
           if (tok.startsWith('![')) {
             const im = tok.match(/^!\[([^\]]*)\]\([^)]*\)$/);
@@ -3800,7 +4113,11 @@ enum EmbeddedUIScript {
             });
             parent.append(btn);
           } else if (tok.startsWith('**')) parent.append(el('strong', tok.slice(2, -2)));
-          else if (tok.startsWith('`')) parent.append(el('code', tok.slice(1, -1)));
+          else if (tok.startsWith('`')) {
+            const codeTxt = tok.slice(1, -1);
+            if (isDocMediaRef(codeTxt)) parent.append(makeDocChip(codeTxt));
+            else parent.append(el('code', codeTxt));
+          }
           else if (tok.startsWith('*')) parent.append(el('em', tok.slice(1, -1)));
           else if (/^https?:\/\//.test(tok)) {
             const a = el('a', tok); a.href = tok; a.target = '_blank'; a.rel = 'noopener noreferrer';
@@ -3810,11 +4127,11 @@ enum EmbeddedUIScript {
             if (lm) {
               const a = el('a', lm[1]); a.href = lm[2]; a.target = '_blank'; a.rel = 'noopener noreferrer';
               parent.append(a);
-            } else parent.append(document.createTextNode(tok));
+            } else appendWithDocChips(parent, tok);
           }
           last = m.index + tok.length;
         }
-        if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+        if (last < text.length) appendWithDocChips(parent, text.slice(last));
       }
 
       function renderMarkdownSafe(text, opts = {}) {
@@ -6023,6 +6340,51 @@ enum EmbeddedUIScript {
         renderWorkItems();
       }
 
+      function mergeWorkItemsByCanonical(rawItems) {
+        const byKey = new Map();
+        (rawItems || []).forEach(item => {
+          const col = item?.key?.collection || 'default';
+          const ref = item?.key?.canonical_task_ref || item?.title || '';
+          const mk = `${col}::${ref}`;
+          const existingProjs = Array.isArray(item?.projects) && item.projects.length
+            ? item.projects.map(p => ({ project: p.project || p.scope || 'default', assocCount: Number(p.assocCount ?? p.associated_count ?? 0), partOfCount: Number(p.partOfCount ?? p.part_of_count ?? 0) }))
+            : [{ project: item?.key?.resolved_scope || 'default', assocCount: Number(item?.associated_count || 0), partOfCount: Number(item?.part_of_count || 0) }];
+          if (!byKey.has(mk)) {
+            byKey.set(mk, { ...item, projects: existingProjs });
+            return;
+          }
+          const prev = byKey.get(mk);
+          prev.associated_count = Number(prev.associated_count || 0) + Number(item.associated_count || 0);
+          prev.part_of_count = Number(prev.part_of_count || 0) + Number(item.part_of_count || 0);
+          if (item.edge_count != null) prev.edge_count = Number(prev.edge_count || 0) + Number(item.edge_count || 0);
+          const pm = new Map(prev.projects.map(p => [p.project, p]));
+          existingProjs.forEach(p => {
+            if (pm.has(p.project)) {
+              const cur = pm.get(p.project);
+              cur.assocCount += p.assocCount;
+              cur.partOfCount += p.partOfCount;
+            } else {
+              prev.projects.push(p);
+              pm.set(p.project, p);
+            }
+          });
+        });
+        return [...byKey.values()];
+      }
+      function renderWiProjectPills(item) {
+        const row = el('div', null, 'wi-projects');
+        const projs = Array.isArray(item?.projects) ? item.projects : [];
+        if (!projs.length) {
+          row.append(el('span', item?.key?.resolved_scope || 'default', 'wi-proj-pill'));
+          return row;
+        }
+        projs.forEach(p => {
+          const cnt = Number(p.assocCount || 0) + Number(p.partOfCount || 0);
+          row.append(el('span', cnt > 0 ? `${p.project} · ${cnt}` : p.project, 'wi-proj-pill'));
+        });
+        return row;
+      }
+
       function renderWorkItems() {
         const host = byId('mem-work-items-wrap');
         if (!host) return;
@@ -6073,7 +6435,7 @@ enum EmbeddedUIScript {
           parts.push(banner);
         }
 
-        const items = data.items || [];
+        const items = mergeWorkItemsByCanonical(data.items || []);
         if (state.wiMode === 'dag') {
           const dag = state.wiDAG || { nodes: [], edges: [], has_cycles: false, cycles: [] };
           const dagCard = el('div', null, 'wi-dag-wrap');
@@ -6086,20 +6448,45 @@ enum EmbeddedUIScript {
           if (dag.has_cycles) dBar.append(el('span', `Cycle warning (${(dag.cycles || []).length})`, 'obs-status-chip contradicts'));
           dagCard.append(dBar);
 
-          const stack = el('div', null, 'wi-dag-stack');
-          (dag.nodes || []).forEach(n => {
-            const c = el('div', null, 'wi-card' + (n.in_cycle ? ' cycle' : ''));
-            c.append(el('div', n.key?.canonical_task_ref || n.label, 'wi-ref'), el('div', n.label), el('div', `blocked_by: ${n.blocked_by_count} · blocks: ${n.blocks_count}${n.in_cycle ? ' · CYCLE' : ''}`, 'wi-meta'));
-            stack.append(c);
-          });
-          dagCard.append(stack);
-
-          const svgWrap = el('div', null, 'wi-dag-svg-desktop');
           const nodes = dag.nodes || [];
           const edges = dag.edges || [];
           if (!nodes.length) {
-            svgWrap.append(el('div', 'No work_item DAG edges found.', 'muted'));
+            const emptyDag = el('div', null, 'wi-dag-empty');
+            emptyDag.append(
+              el('strong', 'No dependency edges yet'),
+              el('span', 'Explicit blocks or implemented_by relations between work items will appear here as a DAG. Showing root work items below when available.')
+            );
+            dagCard.append(emptyDag);
+            if (items.length) {
+              const rootStack = el('div', null, 'wi-dag-stack');
+              rootStack.style.display = 'flex';
+              rootStack.style.marginTop = '10px';
+              items.slice(0, 12).forEach(it => {
+                const c = el('button', null, 'wi-card'); c.type = 'button';
+                c.append(el('div', it.key?.canonical_task_ref || it.title, 'wi-ref'), el('div', it.title || '-'), renderWiProjectPills(it));
+                c.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(it.key); });
+                rootStack.append(c);
+              });
+              dagCard.append(rootStack);
+            }
+            parts.push(dagCard);
           } else {
+            if (!edges.length) {
+              dagCard.append(el('div', 'No explicit blocks edges recorded yet — showing root work items.', 'wi-meta'));
+            }
+            const stack = el('div', null, 'wi-dag-stack');
+            nodes.forEach(n => {
+              const c = el('div', null, 'wi-card' + (n.in_cycle ? ' cycle' : ''));
+              c.append(el('div', n.key?.canonical_task_ref || n.label, 'wi-ref'), el('div', n.label), el('div', `blocked_by: ${n.blocked_by_count} · blocks: ${n.blocks_count}${n.in_cycle ? ' · CYCLE' : ''}`, 'wi-meta'));
+              if (n.kind === 'work_item') {
+                c.style.cursor = 'pointer';
+                c.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(n.key); });
+              }
+              stack.append(c);
+            });
+            dagCard.append(stack);
+
+            const svgWrap = el('div', null, 'wi-dag-svg-desktop');
             const w = 780, h = Math.max(240, Math.ceil(nodes.length / 4) * 96 + 40);
             const ns = 'http://www.w3.org/2000/svg';
             const svg = document.createElementNS(ns, 'svg');
@@ -6150,9 +6537,9 @@ enum EmbeddedUIScript {
               svg.append(g);
             });
             svgWrap.append(svg);
+            dagCard.append(svgWrap);
+            parts.push(dagCard);
           }
-          dagCard.append(svgWrap);
-          parts.push(dagCard);
         } else if (state.wiMode === 'timeline') {
           if (!state.wiSelected || !isWiSelectedAuthorized(data)) {
             const card = el('div', null, 'obs-card');
@@ -6186,7 +6573,13 @@ enum EmbeddedUIScript {
               el('div', String(ev.content || '').slice(0, 260), 'muted')
             );
             if (ev.evidence_ref || (ev.sources || []).length) {
-              row.append(el('div', `Evidence: ${ev.evidence_ref || ev.sources.join(', ')}`, 'obs-status-chip machine'));
+              const evWrap = el('div', null, 'wi-evidence');
+              const evText = String(ev.evidence_ref || ev.sources.join(', '));
+              const evChip = el('span', null, 'obs-status-chip machine');
+              evChip.append(document.createTextNode('Evidence: '));
+              appendWithDocChips(evChip, evText);
+              evWrap.append(evChip);
+              row.append(evWrap);
             }
             card.append(row);
           });
@@ -6205,7 +6598,8 @@ enum EmbeddedUIScript {
               card.append(
                 el('div', item.key.canonical_task_ref, 'wi-ref'),
                 el('div', item.title),
-                el('div', `${item.key.collection} / ${item.key.resolved_scope} · part_of:${item.part_of_count} · assoc:${item.associated_count}`, 'wi-meta')
+                renderWiProjectPills(item),
+                el('div', `${item.key.collection} · part_of:${item.part_of_count} · assoc:${item.associated_count}`, 'wi-meta')
               );
               card.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(item.key); });
               col.append(card);
@@ -6229,12 +6623,14 @@ enum EmbeddedUIScript {
               refBtn.style.background = 'transparent'; refBtn.style.border = '0'; refBtn.style.padding = '0';
               refBtn.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(item.key); });
               const refTd = document.createElement('td'); refTd.append(refBtn);
+              const scopeTd = document.createElement('td');
+              scopeTd.append(renderWiProjectPills(item));
               const extTd = document.createElement('td'); extTd.append(renderValidatedLink(item.external_url, item.external_url_valid, item.source_locator || '—'));
               tr.append(
                 refTd,
                 el('td', item.provider, 'mono'),
                 el('td', item.status),
-                el('td', `${item.key.collection} / ${item.key.resolved_scope}`, 'mono muted'),
+                scopeTd,
                 el('td', item.title),
                 el('td', `p:${item.part_of_count} a:${item.associated_count}`, 'num muted'),
                 extTd
@@ -6523,7 +6919,57 @@ enum EmbeddedUIScript {
           backBar.append(bBtn);
           parts.push(backBar);
         }
-        parts.push(el('div', cleanDisplayTitle(m.title, m.collection || 'Memory'), 'insp-name'));
+        const metaObj = m.metadata || {};
+        const cacheKey = `${m.id}:ru`;
+        const hasNativeRu = Boolean(metaObj.title_ru || metaObj.content_ru);
+        const cachedRu = state.memTransCache.get(cacheKey);
+        const showRu = state.memLang === 'ru';
+        const isTransLoading = state.memTransLoading.has(cacheKey);
+        const isTransOffline = state.memTransOffline.has(cacheKey);
+        const dispTitle = (showRu && (metaObj.title_ru || cachedRu?.title)) || cleanDisplayTitle(m.title, m.collection || 'Memory');
+        const dispContent = (showRu && (metaObj.content_ru || cachedRu?.content)) || m.content;
+
+        const titleRow = el('div', null, 'mem-reader-title-row');
+        titleRow.append(el('div', dispTitle, 'insp-name'));
+        const langTog = el('div', null, 'mem-lang-toggle');
+        langTog.setAttribute('role', 'group');
+        langTog.setAttribute('aria-label', 'Language');
+        ['en', 'ru'].forEach(code => {
+          const lb = el('button', code.toUpperCase(), 'mem-lang-btn' + (state.memLang === code ? ' active' : ''));
+          lb.type = 'button';
+          lb.disabled = isTransLoading && code === 'ru';
+          lb.addEventListener('click', async () => {
+            state.memLang = code;
+            if (code === 'ru' && !hasNativeRu && !cachedRu && !state.memTransLoading.has(cacheKey)) {
+              state.memTransLoading.add(cacheKey);
+              state.memTransOffline.delete(cacheKey);
+              renderMemoryInspector(detail);
+              try {
+                const res = await api('memory/translate', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ nodeId: m.id, lang: 'ru', title: cleanDisplayTitle(m.title, ''), content: String(m.content || '') }),
+                });
+                state.memTransLoading.delete(cacheKey);
+                if (res && res.available !== false && (res.title || res.content)) {
+                  state.memTransCache.set(cacheKey, { title: res.title, content: res.content });
+                } else {
+                  state.memTransOffline.add(cacheKey);
+                }
+              } catch (_) {
+                state.memTransLoading.delete(cacheKey);
+                state.memTransOffline.add(cacheKey);
+              }
+            }
+            if (state.memSelectedId === m.id) renderMemoryInspector(detail);
+          });
+          langTog.append(lb);
+        });
+        titleRow.append(langTog);
+        parts.push(titleRow);
+        if (showRu && isTransLoading) parts.push(el('div', 'Translating locally…', 'mem-lang-note'));
+        else if (showRu && !hasNativeRu && !cachedRu && isTransOffline) parts.push(el('div', 'Local translator offline — showing original EN.', 'mem-lang-note'));
+
         const statusRow = el('div'); statusRow.style.display = 'flex'; statusRow.style.gap = '6px'; statusRow.style.flexWrap = 'wrap'; statusRow.style.alignItems = 'center';
         statusRow.append(stInline(m.archived ? 'archived' : 'active'));
         if (m.collection) statusRow.append(el('span', m.collection, 'mem-pill'));
@@ -6546,14 +6992,22 @@ enum EmbeddedUIScript {
           parts.push(tw);
         }
 
-        parts.push(renderMarkdownSafe(m.content));
+        parts.push(renderMarkdownSafe(dispContent));
 
         if (m.evidence_ref) {
-          const ev = el('button', 'Evidence: ' + m.evidence_ref, 'mem-ev-chip'); ev.type = 'button';
-          ev.addEventListener('click', () => {
-            openInWorkbench(evidenceQuery(m.evidence_ref), 'evidence.sql');
-          });
-          parts.push(ev);
+          if (isDocMediaRef(m.evidence_ref)) {
+            const evBtn = el('button', 'Evidence: ' + m.evidence_ref, 'doc-chip');
+            evBtn.type = 'button';
+            evBtn.title = `Preview ${m.evidence_ref}`;
+            evBtn.addEventListener('click', ev => { ev.stopPropagation(); openDocPreviewDrawer(m.evidence_ref); });
+            parts.push(evBtn);
+          } else {
+            const ev = el('button', 'Evidence: ' + m.evidence_ref, 'mem-ev-chip'); ev.type = 'button';
+            ev.addEventListener('click', () => {
+              openInWorkbench(evidenceQuery(m.evidence_ref), 'evidence.sql');
+            });
+            parts.push(ev);
+          }
         }
 
         const neigh = detail?.neighbors || [];
@@ -7212,6 +7666,7 @@ enum EmbeddedUIScript {
         if (wiWrap) wiWrap.hidden = state.memView !== 'work-items';
         if (state.memView !== 'graph') stopMemSim();
         syncObsSidebar();
+        if (state.space === 'memory') syncHashRoute(true);
 
         if (state.memView === 'work-items') {
           try {
@@ -7254,13 +7709,14 @@ enum EmbeddedUIScript {
         }
 
         if (state.memView === 'graph' && state.memGraphSource === 'wiki') {
-          state.memGraphLoading = !soft;
-          if (!soft) { memSim.nodes = []; memSim.edges = []; drawMemCanvas(); }
+          const hasExisting = memSim.nodes.length > 0;
+          state.memGraphLoading = !soft && !hasExisting;
+          if (!soft && !hasExisting) { memSim.nodes = []; memSim.edges = []; drawMemCanvas(); }
           await Promise.allSettled([loadWikiTree(), loadWikiGraph(), loadGraphifySummary()]);
           if (seq !== state.memoryRenderSeq) return;
           state.memGraphLoading = false;
           byId('mem-count').textContent = `${fmtNum(state.wikiGraph?.nodes?.length || 0)} wiki nodes`;
-          renderMemoryGraph({ preservePositions: soft });
+          renderMemoryGraph({ preservePositions: soft || hasExisting });
           const selNode = state.wikiGraph?.nodes?.find(n => n.id === state.memSelectedId) || state.wikiGraph?.nodes?.[0];
           if (!soft && selNode?.path) loadWikiInspector(selNode.path);
           return;
@@ -7890,6 +8346,7 @@ enum EmbeddedUIScript {
         const seq = ++state.opsRenderSeq;
         byId('set-nav').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.sec === state.setSec));
         renderSettingsPills();
+        if (state.space === 'settings') syncHashRoute(true);
         const body = byId('set-body'), acts = byId('set-actions');
         acts.replaceChildren();
         body.classList.remove('card-mode');
@@ -9086,22 +9543,80 @@ enum EmbeddedUIScript {
         const f = el('form', null, 'ob-form');
         const save = el('button', 'Save Changes', 'btn prominent sm'); save.type = 'submit';
         if (mode === 'settings') {
-          const mIn = el('input', null, 'input'); mIn.value = ag.model || '';
-          const pIn = el('input', null, 'input'); pIn.value = ag.provider || '';
-          const eIn = el('input', null, 'input'); eIn.value = ag.reasoningEffort || ''; eIn.placeholder = 'low | medium | high';
-          const f1 = el('label', 'Model', 'field'); f1.append(mIn);
-          const f2 = el('label', 'Provider', 'field'); f2.append(pIn);
-          const f3 = el('label', 'Reasoning Effort', 'field'); f3.append(eIn);
-          f.append(f1, f2, f3, save);
+          let selProvider = ag.provider || '';
+          let selModel = ag.model || '';
+          let selEffort = ag.reasoningEffort || '';
+          const pHost = el('div');
+          const mHost = el('div');
+          const eHost = el('div');
+          const statusNote = el('div', 'Loading provider/model catalog…', 'dim mono');
+          const f1 = el('div', null, 'field'); f1.append(el('span', 'Provider', 'kv-k'), pHost);
+          const f2 = el('div', null, 'field'); f2.append(el('span', 'Model', 'kv-k'), mHost);
+          const f3 = el('div', null, 'field'); f3.append(el('span', 'Reasoning Effort', 'kv-k'), eHost);
+          f.append(statusNote, f1, f2, f3, save);
+
+          let catalog = state.obCatalogCache.get(ag._instanceId) || null;
+          const renderCascading = () => {
+            const providers = Array.isArray(catalog?.providers) ? catalog.providers : [];
+            const pOpts = providers.map(p => ({ value: p.id, label: p.label || p.id }));
+            if (selProvider && !pOpts.some(o => o.value === selProvider)) pOpts.unshift({ value: selProvider, label: selProvider });
+            const matchedProv = providers.find(p => p.id === selProvider);
+            const rawModels = matchedProv ? (matchedProv.models || []) : providers.flatMap(p => (p.models || []).map(md => ({ ...md, _prov: p.id })));
+            const mOpts = rawModels.map(md => ({ value: md.id, label: md.label || md.id }));
+            if (selModel && !mOpts.some(o => o.value === selModel)) mOpts.unshift({ value: selModel, label: selModel });
+            const efforts = Array.isArray(catalog?.efforts) && catalog.efforts.length ? catalog.efforts : ['low', 'medium', 'high', 'xhigh'];
+            const eOpts = [{ value: '', label: 'Default' }, ...efforts.map(ef => ({ value: ef, label: ef }))];
+
+            mountListbox(pHost, pOpts.length ? pOpts : [{ value: '', label: 'Custom provider…' }], selProvider, v => {
+              selProvider = v;
+              const nextP = providers.find(p => p.id === v);
+              if (nextP?.models?.length && !nextP.models.some(md => md.id === selModel)) {
+                selModel = nextP.models[0].id;
+              }
+              renderCascading();
+            }, '', { searchable: true, allowCustom: true, searchPlaceholder: 'Search or enter provider…' });
+
+            mountListbox(mHost, mOpts.length ? mOpts : [{ value: '', label: 'Custom model…' }], selModel, v => {
+              selModel = v;
+            }, '', { searchable: true, allowCustom: true, searchPlaceholder: 'Search or enter model…' });
+
+            mountListbox(eHost, eOpts, selEffort, v => {
+              selEffort = v;
+            }, '', { searchable: true, allowCustom: true, searchPlaceholder: 'Select effort…' });
+          };
+          renderCascading();
+          if (catalog) {
+            statusNote.textContent = `Catalog: ${(catalog.providers || []).length} providers`;
+          } else {
+            api(`connectors/${encodeURIComponent(ag._instanceId)}/catalog`).then(res => {
+              if (res && Array.isArray(res.providers)) {
+                catalog = res;
+                state.obCatalogCache.set(ag._instanceId, res);
+                statusNote.textContent = `Catalog: ${res.providers.length} providers`;
+                renderCascading();
+              } else {
+                statusNote.textContent = 'Custom entry mode (catalog unavailable)';
+              }
+            }).catch(() => {
+              statusNote.textContent = 'Custom entry mode (catalog offline)';
+            });
+          }
+
           f.addEventListener('submit', async e => {
             e.preventDefault(); save.disabled = true;
             const res = await obMutate(ag._instanceId, `agents/${encodeURIComponent(ag.id)}/settings`, {
-              model: mIn.value.trim() || undefined,
-              provider: pIn.value.trim() || undefined,
-              reasoningEffort: eIn.value.trim() || undefined,
+              model: selModel.trim() || undefined,
+              provider: selProvider.trim() || undefined,
+              reasoningEffort: selEffort.trim() || undefined,
             }, 'Agent settings updated');
             save.disabled = false;
-            if (res) { closeDrawer(); loadOpenBotWorkspace(); }
+            if (res) {
+              ag.model = selModel.trim() || ag.model;
+              ag.provider = selProvider.trim() || ag.provider;
+              ag.reasoningEffort = selEffort.trim() || '';
+              closeDrawer();
+              renderOpenBotWorkspace();
+            }
           });
           openDrawer(`Settings · ${ag.name || ag.id}`, f);
           return;
@@ -9167,6 +9682,7 @@ enum EmbeddedUIScript {
       function renderOpenBotReader() {
         const host = byId('ob-reader');
         if (!host) return;
+        host.classList.remove('ob-thread-mode');
         if (state.obError) {
           if (state.obError.status === 403) {
             const box = el('div', null, 'empty-state');
@@ -9185,54 +9701,82 @@ enum EmbeddedUIScript {
           return;
         }
         if (state.obSelectedId && String(state.obSelectedId).startsWith('thread:') && state.obSelectedThreadDetail) {
+          host.classList.add('ob-thread-mode');
           const td = state.obSelectedThreadDetail;
           const th = td.thread || {};
           const instId = td._instanceId;
           const inst = obGetInst(instId);
           const writable = obInstanceWritable(inst, th.agentID);
-          const wrap = el('div', null, 'ob-reader-inner');
-          const bBar = el('div', null, 'ob-back-bar');
-          const bBtn = el('button', '← Back', 'btn ghost sm nav-back-btn'); bBtn.type = 'button';
-          bBtn.addEventListener('click', popNav);
-          bBar.append(bBtn);
-          wrap.append(bBar);
+          const shell = el('div', null, 'ob-thread-shell');
 
-          const head = el('div', null, 'ob-reader-head');
-          const tCol = el('div');
-          tCol.append(el('h3', th.title || th.id || 'Thread', 'ob-reader-title'), el('div', th.threadID || th.id || '', 'dim mono'));
-          head.append(tCol);
+          // Sticky Top Header
+          const head = el('div', null, 'ob-thread-head');
+          const topRow = el('div', null, 'ob-thread-head-row');
+          const leftGrp = el('div'); leftGrp.style.display = 'flex'; leftGrp.style.alignItems = 'center'; leftGrp.style.gap = '6px'; leftGrp.style.minWidth = '0';
+          const bBtn = el('button', '←', 'btn ghost sm nav-back-btn'); bBtn.type = 'button';
+          bBtn.setAttribute('aria-label', 'Back');
+          bBtn.addEventListener('click', popNav);
+          leftGrp.append(bBtn, el('h3', th.title || th.id || 'Thread', 'ob-thread-title'));
+          const rightGrp = el('div'); rightGrp.style.display = 'flex'; rightGrp.style.alignItems = 'center'; rightGrp.style.gap = '6px'; rightGrp.style.flexShrink = '0';
           if (th.agentID) {
             const agLink = el('button', obAgentName(th.agentID, instId), 'btn capsule sm'); agLink.type = 'button';
             agLink.addEventListener('click', () => obGoToAgent(th.agentID, instId, 'Thread'));
-            head.append(agLink);
+            rightGrp.append(agLink);
           }
-          wrap.append(head);
-
-          if (td._error) {
-            wrap.append(el('div', td._error, 'ob-run-err'));
-            host.replaceChildren(wrap);
-            return;
+          if (writable && th.agentID) {
+            const newChatBtn = el('button', 'New Chat', 'btn capsule sm'); newChatBtn.type = 'button';
+            newChatBtn.addEventListener('click', async () => {
+              newChatBtn.disabled = true;
+              await obMutate(instId, `agents/${encodeURIComponent(th.agentID)}/context/clear`, {}, 'Started new chat');
+              newChatBtn.disabled = false;
+            });
+            rightGrp.append(newChatBtn);
           }
-
+          topRow.append(leftGrp, rightGrp);
+          head.append(topRow);
+          const subLine = [th.agentID ? obAgentName(th.agentID, instId) : null, th.threadID || th.id || ''].filter(Boolean).join(' · ');
+          if (subLine) head.append(el('div', subLine, 'ob-thread-sub'));
           const ctx = td.contextUsage || th.contextUsage;
           if (ctx && ctx.windowTokens > 0) {
             const pct = Math.min(100, Math.round(((ctx.usedTokens || 0) / ctx.windowTokens) * 100));
-            const cb = el('div', null, 'ob-ctx-bar');
-            const cTop = el('div', null, 'ob-row-head');
-            cTop.append(el('span', `Context: ${fmtCompact(ctx.usedTokens || 0)} / ${fmtCompact(ctx.windowTokens)} tok (${pct}%)`, 'num'), ctx.estimated ? el('span', 'estimated', 'dim') : el('span', 'exact', 'dim'));
             const track = el('div', null, 'ob-ctx-track');
             const fill = el('div', null, 'ob-ctx-fill' + (pct >= 80 ? ' warn' : ''));
             fill.style.width = `${Math.max(2, pct)}%`;
             track.append(fill);
-            cb.append(cTop, track);
-            wrap.append(cb);
+            head.append(track);
+          }
+          shell.append(head);
+
+          if (td._error) {
+            const errScroll = el('div', null, 'ob-chat-scroll');
+            errScroll.append(el('div', td._error, 'ob-run-err'));
+            shell.append(errScroll);
+            host.replaceChildren(shell);
+            return;
           }
 
+          // Scrollable Messages Stream (auto-scrolled to newest at bottom)
+          const scroll = el('div', null, 'ob-chat-scroll');
           const msgs = Array.isArray(td.messages) ? td.messages : [];
           const acts = Array.isArray(td.activities) ? td.activities : [];
-          wrap.append(el('div', `Messages (${msgs.length})`, 'ob-section-lbl'));
-          const stream = el('div', null, 'ob-chat-stream');
-          if (!msgs.length) stream.append(el('div', 'No messages recorded in this thread yet.', 'dim'));
+
+          if (acts.length) {
+            const actBar = el('div'); actBar.style.display = 'flex'; actBar.style.justifyContent = 'space-between'; actBar.style.alignItems = 'center';
+            const actTog = el('button', `${state.obThreadShowActs ? 'Hide' : 'Show'} Activities (${acts.length})`, 'btn ghost sm');
+            actTog.type = 'button';
+            actTog.addEventListener('click', () => { state.obThreadShowActs = !state.obThreadShowActs; renderOpenBotReader(); });
+            actBar.append(actTog, el('span', 'Newest first', 'dim mono'));
+            scroll.append(actBar);
+            if (state.obThreadShowActs) {
+              const actCard = el('div', null, 'ob-activity');
+              acts.slice().reverse().slice(0, 40).forEach(a => {
+                actCard.append(el('div', `${a.activityType || 'activity'}: ${a.summary || ''}`, 'muted mono'));
+              });
+              scroll.append(actCard);
+            }
+          }
+
+          if (!msgs.length) scroll.append(el('div', 'No messages recorded in this thread yet.', 'dim'));
           msgs.forEach(m => {
             const role = String(m.author || 'assistant').toLowerCase();
             const isUser = role === 'user' || role === 'human';
@@ -9240,61 +9784,98 @@ enum EmbeddedUIScript {
             const meta = el('div', null, 'ob-msg-meta');
             meta.append(el('span', m.author || role, 'ob-msg-author'), el('span', [m.deliveryStatus || m.status, m.createdAt ? relTime(m.createdAt) : ''].filter(Boolean).join(' · ')));
             card.append(meta, renderMarkdownSafe(m.text || ''));
-            const turnActs = m.turnID ? acts.filter(a => a.turnID === m.turnID) : [];
+            const turnActs = m.turnID ? acts.filter(a => a.turnID === m.turnID).slice().reverse() : [];
             if (turnActs.length) {
               const det = el('details', null, 'ob-activity');
               det.append(el('summary', `${turnActs.length} tool activit${turnActs.length === 1 ? 'y' : 'ies'}`));
               turnActs.forEach(a => det.append(el('div', `${a.activityType || 'activity'}: ${a.summary || ''}`, 'muted mono')));
               card.append(det);
             }
-            stream.append(card);
+            scroll.append(card);
           });
-          wrap.append(stream);
-
-          const orphanActs = acts.filter(a => !a.turnID || !msgs.some(m => m.turnID === a.turnID));
-          if (orphanActs.length) {
-            const det = el('details', null, 'ob-activity');
-            det.append(el('summary', `Activities (${orphanActs.length})`));
-            orphanActs.slice(0, 30).forEach(a => det.append(el('div', `${a.activityType || 'activity'}: ${a.summary || ''}`, 'muted mono')));
-            wrap.append(det);
-          }
 
           if (td.fileHistory?.paths?.length) {
-            wrap.append(el('div', `Files Touched (${td.fileHistory.paths.length})`, 'ob-section-lbl'));
             const fw = el('div', null, 'ob-badges');
-            td.fileHistory.paths.slice(0, 18).forEach(fp => fw.append(el('span', String(fp).split('/').pop() || fp, 'ob-badge')));
-            wrap.append(fw);
+            td.fileHistory.paths.slice(0, 18).forEach(fp => {
+              const fName = String(fp).split('/').pop() || fp;
+              fw.append(isDocMediaRef(fName) ? makeDocChip(fName) : el('span', fName, 'ob-badge'));
+            });
+            scroll.append(fw);
           }
 
+          // Floating ↓ Latest Pill
+          const jumpBtn = el('button', '↓ Latest', 'btn capsule sm ob-jump-latest');
+          jumpBtn.type = 'button';
+          jumpBtn.hidden = true;
+          jumpBtn.addEventListener('click', () => {
+            scroll.scrollTo({ top: scroll.scrollHeight, behavior: 'smooth' });
+          });
+          scroll.addEventListener('scroll', () => {
+            const dist = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight;
+            jumpBtn.hidden = dist < 120;
+          }, { passive: true });
+          shell.append(scroll, jumpBtn);
+
+          // Bottom-Pinned Reply Composer
           if (writable && th.agentID) {
-            const comp = el('div', null, 'ob-composer');
-            const ta = el('textarea', null, 'input'); ta.placeholder = `Reply to ${obAgentName(th.agentID, instId)}…`;
+            const comp = el('div', null, 'ob-composer-pinned');
             const delivEl = el('div');
-            const sendBtn = el('button', 'Send Message', 'btn capsule prominent sm'); sendBtn.type = 'button';
-            sendBtn.addEventListener('click', async () => {
+            const row = el('div', null, 'ob-composer-row');
+            const ta = el('textarea', null, 'input');
+            ta.rows = 1;
+            ta.placeholder = `Reply to ${obAgentName(th.agentID, instId)}…`;
+            const sendBtn = el('button', 'Send', 'btn capsule prominent sm'); sendBtn.type = 'button';
+            const doSend = async () => {
               const text = ta.value.trim(); if (!text) return;
               sendBtn.disabled = true;
               const res = await obMutate(instId, `agents/${encodeURIComponent(th.agentID)}/messages`, { text, threadId: th.threadID || th.id }, 'Message queued');
               sendBtn.disabled = false;
-              if (!res?.deliveryId) return;
+              const did = res?.deliveryId || res?.deliveries?.[0]?.id;
+              if (!did) return;
               ta.value = '';
+              msgs.push({ author: 'user', text, status: res.status || 'queued', createdAt: new Date().toISOString() });
+              const uCard = el('div', null, 'ob-msg user');
+              uCard.append(el('div', 'user · just now', 'ob-msg-meta'), renderMarkdownSafe(text));
+              scroll.append(uCard);
+              scroll.scrollTop = scroll.scrollHeight;
               obStopDeliveryPoll();
-              const dCard = el('div', null, 'ob-delivery');
-              const drawD = d => dCard.replaceChildren(el('strong', `Delivery ${d.status || 'queued'}`), el('div', d.answer || d.error || 'Waiting for response…', d.error ? 'err-text mono' : 'muted'));
+              const dCard = el('div', null, 'ob-delivery-inline');
+              const drawD = d => {
+                dCard.classList.toggle('err', Boolean(d.error));
+                dCard.textContent = d.error ? `Error: ${d.error}` : (d.answer || d.replyText || `Delivery ${d.status || 'queued'}…`);
+              };
               drawD({ status: res.status || 'queued' });
               delivEl.replaceChildren(dCard);
               state.obDeliveryPollId = setInterval(async () => {
                 try {
-                  const d = await api(`connectors/${encodeURIComponent(instId)}/agents/${encodeURIComponent(th.agentID)}/deliveries/${encodeURIComponent(res.deliveryId)}`);
+                  const d = await api(`connectors/${encodeURIComponent(instId)}/agents/${encodeURIComponent(th.agentID)}/deliveries/${encodeURIComponent(did)}`);
                   drawD(d);
-                  if (['completed', 'succeeded', 'delivered', 'failed', 'error', 'cancelled'].includes(String(d.status || '').toLowerCase())) obStopDeliveryPoll();
+                  const st = String(d.status || '').toLowerCase();
+                  if (['completed', 'succeeded', 'delivered', 'failed', 'error', 'cancelled'].includes(st)) {
+                    obStopDeliveryPoll();
+                    const reply = d.answer || d.replyText;
+                    if (reply) {
+                      const aCard = el('div', null, 'ob-msg assistant');
+                      aCard.append(el('div', `${obAgentName(th.agentID, instId)} · ${st}`, 'ob-msg-meta'), renderMarkdownSafe(reply));
+                      scroll.append(aCard);
+                      scroll.scrollTop = scroll.scrollHeight;
+                      delivEl.replaceChildren();
+                    }
+                  }
                 } catch (_) { obStopDeliveryPoll(); }
-              }, 1500);
+              }, 1200);
+            };
+            sendBtn.addEventListener('click', doSend);
+            ta.addEventListener('keydown', e => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); doSend(); }
             });
-            comp.append(ta, sendBtn, delivEl);
-            wrap.append(comp);
+            row.append(ta, sendBtn);
+            comp.append(delivEl, row);
+            shell.append(comp);
           }
-          host.replaceChildren(wrap);
+
+          host.replaceChildren(shell);
+          requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
           return;
         }
 
@@ -9387,22 +9968,66 @@ enum EmbeddedUIScript {
           const srv = servers.find(s => `${s._instanceId}:${s.id}` === state.obSelectedId) || servers[0];
           if (!srv) { emptyBox(host, 'No MCP server selected', 'Pick an MCP server to inspect transport, redacted key names, and ACLs.'); return; }
           state.obSelectedId = `${srv._instanceId}:${srv.id}`;
+          const mcpData = state.obMcps?.get?.(srv._instanceId) || {};
+          const caps = mcpData.capabilities || {};
+          const inst = obGetInst(srv._instanceId);
+          const canEditACL = caps.canEditACL !== false && obInstanceWritable(inst);
+          const canTest = caps.canTestServer !== false;
+
           const wrap = el('div', null, 'ob-reader-inner');
           const head = el('div', null, 'ob-reader-head');
           const tCol = el('div'); tCol.append(el('h3', srv.name || srv.id, 'ob-reader-title'), el('div', srv.id, 'dim mono'));
-          head.append(tCol, el('span', srv.enabled ? 'enabled' : 'disabled', 'ob-badge ' + (srv.enabled ? 'ok' : '')));
-          wrap.append(head);
+          const hActions = el('div', null, 'ob-act-bar');
+          hActions.append(el('span', srv.enabled ? 'enabled' : 'disabled', 'ob-badge ' + (srv.enabled ? 'ok' : '')));
+          const testBtn = el('button', 'Test Connection', 'btn capsule sm'); testBtn.type = 'button';
+          testBtn.disabled = !canTest;
+          const srvKey = `${srv._instanceId}:${srv.id}`;
+          const testHost = el('div');
+          const renderTestRes = tr => {
+            if (!tr) { testHost.replaceChildren(); return; }
+            if (tr.loading) { testHost.replaceChildren(el('div', 'Probing MCP server…', 'ob-test-result')); return; }
+            const box = el('div', null, 'ob-test-result ' + (tr.ok ? 'ok' : 'err'));
+            box.textContent = tr.ok
+              ? `OK · ${tr.latencyMs ?? '?'}ms · ${tr.toolCount ?? '?'} tools${tr.serverName ? ' · ' + tr.serverName : ''}${tr.serverVersion ? ' v' + tr.serverVersion : ''}`
+              : `Failed: ${tr.error || 'unknown error'}`;
+            testHost.replaceChildren(box);
+          };
+          renderTestRes(state.obMcpTestResults.get(srvKey));
+          testBtn.addEventListener('click', async () => {
+            testBtn.disabled = true;
+            state.obMcpTestResults.set(srvKey, { loading: true });
+            renderTestRes({ loading: true });
+            try {
+              const res = await api(`connectors/${encodeURIComponent(srv._instanceId)}/mcp-servers/${encodeURIComponent(srv.id)}/test`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+              });
+              state.obMcpTestResults.set(srvKey, res);
+              renderTestRes(res);
+            } catch (err) {
+              const fail = { ok: false, error: err?.message || 'Test failed' };
+              state.obMcpTestResults.set(srvKey, fail);
+              renderTestRes(fail);
+            } finally { testBtn.disabled = false; }
+          });
+          hActions.append(testBtn);
+          head.append(tCol, hActions);
+          wrap.append(head, testHost);
+
           if (srv.staleBinaryWarning) {
             const warn = el('div', null, 'ob-banner');
             warn.append(el('strong', 'Stale binary warning: '), el('span', srv.staleBinaryWarning));
             wrap.append(warn);
           }
+          const cmdVal = el('span', srv.command || '-', 'ob-meta-v mono-scroll');
+          cmdVal.title = srv.command || '';
+          const urlVal = el('span', srv.url || '-', 'ob-meta-v mono-scroll');
+          urlVal.title = srv.url || '';
           wrap.append(obMetaGrid([
             ['Transport', srv.transport || '-'],
             ['Instance', srv._instanceName],
-            ['Command', srv.command || '-'],
-            ['URL', srv.url || '-'],
-            ['Everyone', srv.everyone || 'restricted'],
+            ['Command', cmdVal],
+            ['URL', urlVal],
+            ['Everyone', srv.everyone || 'none'],
             ['Allowed Agents', String(srv.allowedAgentIDs?.length || 0)],
           ]));
           if (srv.args?.length) {
@@ -9416,12 +10041,61 @@ enum EmbeddedUIScript {
           envKeys.forEach(k => keyRow.append(el('span', `env:${k}`, 'ob-badge')));
           hdrKeys.forEach(k => keyRow.append(el('span', `hdr:${k}`, 'ob-badge')));
           wrap.append(keyRow);
-          if (srv.allowedAgentIDs?.length) {
-            wrap.append(el('div', 'Explicitly Allowed Agents', 'ob-section-lbl'));
-            const agBadges = el('div', null, 'ob-badges');
-            srv.allowedAgentIDs.forEach(aid => agBadges.append(el('span', obAgentName(aid, srv._instanceId), 'ob-badge accent')));
-            wrap.append(agBadges);
+
+          // Interactive Access Control (ACL) Panel
+          const aclPanel = el('div', null, 'ob-acl-controls');
+          aclPanel.append(el('div', 'Access Control (ACL)', 'ob-section-lbl'));
+          let curEveryone = ['none', 'use', 'manage'].includes(srv.everyone) ? srv.everyone : 'none';
+          const curAgents = new Set(srv.allowedAgentIDs || []);
+          const evSeg = el('div', null, 'capsule-group seg');
+          const evLbl = el('div', 'Everyone level', 'ob-meta-k');
+          ['none', 'use', 'manage'].forEach(lvl => {
+            const b = el('button', lvl, 'cap-btn' + (curEveryone === lvl ? ' active' : ''));
+            b.type = 'button'; b.disabled = !canEditACL;
+            b.addEventListener('click', () => {
+              curEveryone = lvl;
+              evSeg.querySelectorAll('button').forEach(x => x.classList.toggle('active', x.textContent === lvl));
+            });
+            evSeg.append(b);
+          });
+          const instAgents = state.obAgents.filter(a => a._instanceId === srv._instanceId);
+          const agLbl = el('div', 'Per-agent allowlist', 'ob-meta-k');
+          const chipsWrap = el('div', null, 'ob-acl-chips');
+          if (!instAgents.length) chipsWrap.append(el('span', 'No agents loaded for this instance.', 'dim'));
+          instAgents.forEach(ag => {
+            const ch = el('button', ag.name || ag.id, 'ob-acl-chip' + (curAgents.has(ag.id) ? ' on' : ''));
+            ch.type = 'button'; ch.disabled = !canEditACL;
+            ch.addEventListener('click', () => {
+              if (curAgents.has(ag.id)) curAgents.delete(ag.id);
+              else curAgents.add(ag.id);
+              ch.classList.toggle('on', curAgents.has(ag.id));
+            });
+            chipsWrap.append(ch);
+          });
+          aclPanel.append(evLbl, evSeg, agLbl, chipsWrap);
+          if (canEditACL) {
+            const saveAcl = el('button', 'Save ACL', 'btn capsule prominent sm'); saveAcl.type = 'button';
+            saveAcl.style.alignSelf = 'flex-start';
+            saveAcl.addEventListener('click', async () => {
+              saveAcl.disabled = true;
+              const res = await obMutate(srv._instanceId, `mcp-servers/${encodeURIComponent(srv.id)}/access`, {
+                everyone: curEveryone,
+                agents: [...curAgents],
+              }, 'MCP ACL saved');
+              saveAcl.disabled = false;
+              if (res) {
+                srv.everyone = curEveryone;
+                srv.allowedAgentIDs = [...curAgents];
+                const rawSrv = (mcpData.servers || []).find(x => x.id === srv.id);
+                if (rawSrv) { rawSrv.everyone = curEveryone; rawSrv.allowedAgentIDs = [...curAgents]; }
+                renderOpenBotWorkspace();
+              }
+            });
+            aclPanel.append(saveAcl);
+          } else {
+            aclPanel.append(el('div', caps.note || 'Read-only policy — enable allow_mutations to edit ACLs.', 'dim'));
           }
+          wrap.append(aclPanel);
           host.replaceChildren(wrap);
           return;
         }
@@ -9605,7 +10279,19 @@ enum EmbeddedUIScript {
             if (!delArmed) { delArmed = true; delBtn.textContent = 'Confirm Delete'; delBtn.classList.add('danger'); return; }
             delBtn.disabled = true;
             const res = await obMutate(rt._instanceId, `routines/${encodeURIComponent(rt.id)}/delete`, { agentID: rt.agentID }, 'Routine deleted');
-            if (res) { if (sheetState?.kind === 'ob-reader') closeSheet(true); state.obSelectedId = null; loadOpenBotWorkspace(); }
+            if (res) {
+              const listHost = byId('ob-list');
+              const savedScroll = listHost ? listHost.scrollTop : 0;
+              if (sheetState?.kind === 'ob-reader') closeSheet(true);
+              const before = obFilteredRoutines();
+              const idx = before.findIndex(x => x._instanceId === rt._instanceId && x.id === rt.id);
+              state.obRoutines = state.obRoutines.filter(x => !(x._instanceId === rt._instanceId && x.id === rt.id));
+              const after = obFilteredRoutines();
+              const nextRt = after[Math.min(Math.max(0, idx), after.length - 1)] || null;
+              state.obSelectedId = nextRt ? `${nextRt._instanceId}:${nextRt.id}` : null;
+              renderOpenBotWorkspace();
+              if (listHost) listHost.scrollTop = savedScroll;
+            }
             else delBtn.disabled = false;
           });
           actBar.append(runBtn, togBtn, editBtn, delBtn);
@@ -9644,7 +10330,10 @@ enum EmbeddedUIScript {
           });
         }
 
-        const rtRuns = state.obRuns.filter(rn => rn._instanceId === rt._instanceId && rn.routineID === rt.id);
+        const rtRuns = state.obRuns
+          .filter(rn => rn._instanceId === rt._instanceId && rn.routineID === rt.id)
+          .slice()
+          .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
         wrap.append(el('div', `Run History (${rtRuns.length})`, 'ob-section-lbl'));
         if (!rtRuns.length) {
           wrap.append(el('div', 'No recorded runs for this routine yet.', 'dim'));
@@ -9664,6 +10353,7 @@ enum EmbeddedUIScript {
       }
 
       function renderOpenBotWorkspace() {
+        if (state.space === 'plugin-openbot') syncHashRoute(true);
         ['ob-view-tabs', 'ob-mobile-views'].forEach(tid => {
           byId(tid)?.querySelectorAll('button[data-obview]').forEach(b => {
             b.classList.toggle('active', b.dataset.obview === state.obView);
@@ -10380,7 +11070,16 @@ enum EmbeddedUIScript {
           const [jR, rR] = await Promise.allSettled([api('jobs'), api('runs?limit=400')]);
           if (jR.status === 'fulfilled') state.jobs = jR.value;
           if (rR.status === 'fulfilled') state.runs = rR.value;
-          renderPipelines(); updateRailDots();
+          if (state.pipeDetailJobId) {
+            const listView = byId('pipe-list-view');
+            const detailView = byId('pipe-detail-view');
+            if (listView) listView.hidden = true;
+            if (detailView) detailView.hidden = false;
+            renderPipelineDetail();
+          } else {
+            renderPipelines();
+          }
+          updateRailDots();
         },
         memory() { renderMemory(); },
         settings() { renderSettings(); },
@@ -10400,7 +11099,7 @@ enum EmbeddedUIScript {
         const mgw = byId('mem-graph-wrap'); if (mgw) ro.observe(mgw);
       }
 
-      // Boot & URL query params for deterministic captures
+      // Boot & URL hash/query routing (restores route on Cmd+R & hashchange)
       const params = new URLSearchParams(location.search);
       const qTheme = params.get('theme');
       if (qTheme === 'dark' || qTheme === 'light' || qTheme === 'auto') state.themeMode = qTheme;
@@ -10409,9 +11108,15 @@ enum EmbeddedUIScript {
       if (params.get('assetSub')) state.assetSub = params.get('assetSub');
       if (params.get('wbOut')) state.wbOut = params.get('wbOut');
       if (params.get('setSec')) state.setSec = params.get('setSec');
-      const initial = params.get('tab') || 'home';
       loadPlugins();
-      switchSpace(initial);
+      window.addEventListener('hashchange', () => {
+        if (!state.routeSyncing) applyHashRoute(window.location.hash, false);
+      });
+      if (!applyHashRoute(window.location.hash, true)) {
+        const initial = params.get('tab') || 'home';
+        switchSpace(initial);
+        syncHashRoute(true);
+      }
     })();
     """#
 }

@@ -51,6 +51,17 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     let value: Value
   }
 
+  private struct MemoryGraphCacheKey: Hashable, Sendable {
+    let collections: [String]
+    let namespace: String?
+    let query: String
+    let focusID: UUID?
+    let focusHops: Int
+    let includeSharedTags: Bool
+    let includeClusters: Bool?
+    let limit: Int
+  }
+
   private let session: URLSession
   private var cache: [CacheKey: PointRef] = [:]
   private var tierSampleCache: [String: TierSampleCache] = [:]
@@ -60,8 +71,12 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   private var cacheGeneration: UInt64 = 0
   private var telemetrySWR: [String: SWREntry<MemoryStoreTelemetry>] = [:]
   private var facetsSWR: [String: SWREntry<MemoryFacets>] = [:]
+  private var workItemsSWR: [WorkItemsCacheKey: SWREntry<WorkItemListResponse>] = [:]
+  private var memoryGraphSWR: [MemoryGraphCacheKey: SWREntry<MemoryGraph>] = [:]
   private var inFlightTelemetryRefresh: [String: Task<Void, Never>] = [:]
   private var inFlightFacetsRefresh: [String: Task<Void, Never>] = [:]
+  private var inFlightWorkItemsRefresh: [WorkItemsCacheKey: Task<Void, Never>] = [:]
+  private var inFlightMemoryGraphRefresh: [MemoryGraphCacheKey: Task<Void, Never>] = [:]
   private let workItemsCache: TTLMemoryCache<WorkItemsCacheKey, WorkItemListResponse>
   private let communitiesCache: TTLMemoryCache<String, [MemoryCommunityReport]>
 
@@ -588,6 +603,37 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
   }
 
   public func graph(_ req: MemoryGraphRequest) async throws -> MemoryGraph {
+    let targetCols = resolvedCollections(req.collections).sorted()
+    let cacheKey = MemoryGraphCacheKey(
+      collections: targetCols,
+      namespace: req.namespace,
+      query: req.query,
+      focusID: req.focusID,
+      focusHops: req.focusHops,
+      includeSharedTags: req.includeSharedTags,
+      includeClusters: req.includeClusters,
+      limit: req.limit
+    )
+    let now = Date()
+    if let entry = memoryGraphSWR[cacheKey] {
+      let age = now.timeIntervalSince(entry.fetchedAt)
+      if age < swrFreshTTL {
+        return entry.value
+      }
+      if age < swrStaleTTL {
+        scheduleMemoryGraphRefresh(cacheKey: cacheKey, req: req)
+        return entry.value
+      }
+    }
+    let gen = cacheGeneration
+    let result = try await fetchMemoryGraph(req)
+    if gen == cacheGeneration {
+      memoryGraphSWR[cacheKey] = SWREntry(fetchedAt: Date(), value: result)
+    }
+    return result
+  }
+
+  private func fetchMemoryGraph(_ req: MemoryGraphRequest) async throws -> MemoryGraph {
     let page = try await query(MemoryQuery(
       collections: req.collections,
       namespace: req.namespace,
@@ -606,6 +652,32 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     )
   }
 
+  private func scheduleMemoryGraphRefresh(cacheKey: MemoryGraphCacheKey, req: MemoryGraphRequest) {
+    guard inFlightMemoryGraphRefresh[cacheKey] == nil else { return }
+    let gen = cacheGeneration
+    inFlightMemoryGraphRefresh[cacheKey] = Task { [weak self] in
+      guard let self else { return }
+      if let refreshed = try? await self.fetchMemoryGraph(req) {
+        await self.storeMemoryGraphRefresh(cacheKey: cacheKey, value: refreshed, expectedGeneration: gen)
+      } else {
+        await self.clearMemoryGraphInFlight(cacheKey: cacheKey, expectedGeneration: gen)
+      }
+    }
+  }
+
+  private func storeMemoryGraphRefresh(
+    cacheKey: MemoryGraphCacheKey, value: MemoryGraph, expectedGeneration: UInt64
+  ) {
+    guard expectedGeneration == cacheGeneration else { return }
+    memoryGraphSWR[cacheKey] = SWREntry(fetchedAt: Date(), value: value)
+    inFlightMemoryGraphRefresh.removeValue(forKey: cacheKey)
+  }
+
+  private func clearMemoryGraphInFlight(cacheKey: MemoryGraphCacheKey, expectedGeneration: UInt64) {
+    guard expectedGeneration == cacheGeneration else { return }
+    inFlightMemoryGraphRefresh.removeValue(forKey: cacheKey)
+  }
+
   public nonisolated func invalidateTTLCaches() {
     workItemsCache.removeAll()
     communitiesCache.removeAll()
@@ -615,10 +687,16 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     cacheGeneration &+= 1
     telemetrySWR.removeAll()
     facetsSWR.removeAll()
+    workItemsSWR.removeAll()
+    memoryGraphSWR.removeAll()
     for task in inFlightTelemetryRefresh.values { task.cancel() }
     inFlightTelemetryRefresh.removeAll()
     for task in inFlightFacetsRefresh.values { task.cancel() }
     inFlightFacetsRefresh.removeAll()
+    for task in inFlightWorkItemsRefresh.values { task.cancel() }
+    inFlightWorkItemsRefresh.removeAll()
+    for task in inFlightMemoryGraphRefresh.values { task.cancel() }
+    inFlightMemoryGraphRefresh.removeAll()
   }
 
   public func invalidateCaches() async {
@@ -627,11 +705,13 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
     tierSampleCache.removeAll()
   }
 
-  /// Concurrently pre-warms facets and telemetry SWR caches on startup.
+  /// Concurrently pre-warms facets, telemetry, workItems, and default memoryGraph SWR caches on startup.
   public func warmCaches() async {
     async let f: MemoryFacets? = try? facets(collections: nil)
     async let t: MemoryStoreTelemetry? = try? telemetry(collections: nil)
-    _ = await (f, t)
+    async let w: WorkItemListResponse? = try? workItems(WorkItemQuery(collections: nil))
+    async let g: MemoryGraph? = try? graph(MemoryGraphRequest(collections: nil, limit: 120))
+    _ = await (f, t, w, g)
   }
 
   private struct CollectionTelemetrySnapshot: Sendable {
@@ -1050,17 +1130,35 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       maxScanPages: filter.maxScanPages
     )
     let now = Date()
-    if let cached = workItemsCache.get(cacheKey, now: now) {
-      return cached
+    if let entry = workItemsSWR[cacheKey] {
+      let age = now.timeIntervalSince(entry.fetchedAt)
+      if age < swrFreshTTL {
+        return entry.value
+      }
+      if age < swrStaleTTL {
+        scheduleWorkItemsRefresh(cacheKey: cacheKey, targetCols: targetCols, filter: filter)
+        return entry.value
+      }
     }
+    let gen = cacheGeneration
+    let result = try await fetchWorkItems(targetCols: targetCols, filter: filter)
+    if gen == cacheGeneration {
+      workItemsSWR[cacheKey] = SWREntry(fetchedAt: Date(), value: result)
+    }
+    return result
+  }
 
+  private func fetchWorkItems(
+    targetCols: [String],
+    filter: WorkItemQuery
+  ) async throws -> WorkItemListResponse {
     let scan = try await scanWorkItemRecords(
       collections: targetCols,
       project: filter.project,
       cursor: filter.cursor,
       maxPages: filter.maxScanPages
     )
-    let result = WorkItemAggregator.buildList(
+    return WorkItemAggregator.buildList(
       records: scan.records,
       query: filter,
       collections: targetCols,
@@ -1069,8 +1167,36 @@ public actor QdrantMemoryStore: MemoryStoreProvider {
       urlPolicy: urlPolicy,
       scanWindowStart: scan.windowStart
     )
-    workItemsCache.set(cacheKey, value: result)
-    return result
+  }
+
+  private func scheduleWorkItemsRefresh(
+    cacheKey: WorkItemsCacheKey,
+    targetCols: [String],
+    filter: WorkItemQuery
+  ) {
+    guard inFlightWorkItemsRefresh[cacheKey] == nil else { return }
+    let gen = cacheGeneration
+    inFlightWorkItemsRefresh[cacheKey] = Task { [weak self] in
+      guard let self else { return }
+      if let refreshed = try? await self.fetchWorkItems(targetCols: targetCols, filter: filter) {
+        await self.storeWorkItemsRefresh(cacheKey: cacheKey, value: refreshed, expectedGeneration: gen)
+      } else {
+        await self.clearWorkItemsInFlight(cacheKey: cacheKey, expectedGeneration: gen)
+      }
+    }
+  }
+
+  private func storeWorkItemsRefresh(
+    cacheKey: WorkItemsCacheKey, value: WorkItemListResponse, expectedGeneration: UInt64
+  ) {
+    guard expectedGeneration == cacheGeneration else { return }
+    workItemsSWR[cacheKey] = SWREntry(fetchedAt: Date(), value: value)
+    inFlightWorkItemsRefresh.removeValue(forKey: cacheKey)
+  }
+
+  private func clearWorkItemsInFlight(cacheKey: WorkItemsCacheKey, expectedGeneration: UInt64) {
+    guard expectedGeneration == cacheGeneration else { return }
+    inFlightWorkItemsRefresh.removeValue(forKey: cacheKey)
   }
 
   public func workItemDetail(

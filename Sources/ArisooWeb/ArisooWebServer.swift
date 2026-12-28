@@ -438,7 +438,10 @@ private struct HTTPRequest {
         return .html(EmbeddedUI.page(projectName: backend.projectName))
       case "/favicon.ico":
         try require("GET", "HEAD")
-        return .svg(Self.faviconSVG)
+        return .ico(PWAAssets.faviconICO)
+      case "/favicon-32.png":
+        try require("GET", "HEAD")
+        return .png(PWAAssets.favicon32PNG)
       case "/manifest.webmanifest":
         try require("GET", "HEAD")
         return .manifest(PWAAssets.manifestJSON(projectName: backend.projectName))
@@ -904,6 +907,47 @@ private struct HTTPRequest {
         let created = try await memory.create(adjusted)
         await memory.invalidateCaches()
         return try .json(created)
+      case "/api/docs/resolve":
+        try require("GET")
+        guard let ref = queryItems.first(where: { $0.name == "ref" })?.value,
+          !ref.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw HTTPFailure.badRequest("Expected ref query parameter.") }
+        _ = try DocumentMediaResolver.validateRef(ref)
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to resolve documents.")
+        }
+        return try await .json(backend.resolveDoc(ref: ref))
+      case "/api/docs/open":
+        try require("GET", "HEAD")
+        guard let ref = queryItems.first(where: { $0.name == "ref" })?.value,
+          !ref.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw HTTPFailure.badRequest("Expected ref query parameter.") }
+        _ = try DocumentMediaResolver.validateRef(ref)
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to open documents.")
+        }
+        let thumb = queryItems.first(where: { $0.name == "thumb" })?.value == "1"
+        let payload = try await backend.openDoc(ref: ref, thumb: thumb)
+        return HTTPResponse(
+          contentType: payload.contentType,
+          body: payload.data,
+          cacheControl: "private, max-age=300"
+        )
+      case "/api/memory/translate":
+        try require("POST")
+        guard await hasPrivateAccess(using: backend) else {
+          throw HTTPFailure(403, "Private session is locked. Unlock to translate memory.")
+        }
+        guard let req = try? JSONDecoder().decode(MemoryTranslateRequest.self, from: body),
+          !req.nodeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw HTTPFailure.badRequest("Expected nodeId and lang ('ru' or 'en').") }
+        let res = try await backend.translateMemory(
+          nodeId: req.nodeId,
+          lang: req.lang ?? "ru",
+          title: req.title ?? "",
+          content: req.content ?? ""
+        )
+        return try .json(res)
       case "/api/memory/revise":
         try require("POST")
         guard let memory = backend.memoryStore,
@@ -1386,12 +1430,16 @@ private struct HTTPRequest {
           else { throw HTTPFailure.badRequest("Invalid job identifier.") }
           return try await .json(backend.jobDetail(id: joined))
         }
-        guard segments.count == 5, segments[1] == "api", segments[2] == "jobs",
-          let id = segments[3].removingPercentEncoding, !id.isEmpty,
-          !id.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        guard segments.count >= 5, segments[1] == "api", segments[2] == "jobs",
+          let action = segments.last
         else { throw HTTPFailure(404, "Route not found.") }
+        let idParts = segments[3..<(segments.count - 1)].compactMap { $0.removingPercentEncoding }
+        let id = idParts.joined(separator: "/")
+        guard idParts.count == segments.count - 4, !id.isEmpty,
+          !id.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else { throw HTTPFailure(400, "Invalid job identifier.") }
         try require("POST")
-        switch segments[4] {
+        switch action {
         case "trigger":
           let req = body.isEmpty ? TriggerRequest()
             : (try? JSONDecoder().decode(TriggerRequest.self, from: body)) ?? TriggerRequest()
@@ -1488,6 +1536,9 @@ private struct HTTPRequest {
       case "mcp":
         try require("GET")
         return try await .json(backend.connectorMCP(id: connectorID))
+      case "catalog":
+        try require("GET")
+        return try await .json(backend.connectorCatalog(id: connectorID))
       case "usage":
         try require("GET")
         let days = max(1, min(queryItems.first { $0.name == "days" }?.value.flatMap(Self.decimal) ?? 30, 365))
@@ -1523,6 +1574,20 @@ private struct HTTPRequest {
       try require("POST")
       let rid = try Self.safeConnectorSegment(segments[5])
       return try await .json(backend.connectorUpdateRoutine(id: connectorID, routineID: rid, body: parseJSONBody()))
+    }
+
+    if segments.count == 7, resource == "mcp-servers" {
+      try require("POST")
+      let sid = try Self.safeConnectorSegment(segments[5])
+      switch segments[6] {
+      case "access":
+        return try await .json(backend.connectorUpdateMCPAccess(id: connectorID, serverID: sid, body: parseJSONBody()))
+      case "test":
+        let payload = body.isEmpty ? JSONValue.object([:]) : try parseJSONBody()
+        return try await .json(backend.connectorTestMCPServer(id: connectorID, serverID: sid, body: payload))
+      default:
+        throw HTTPFailure(404, "Route not found.")
+      }
     }
 
     if segments.count == 7, resource == "routines", segments[6] == "trigger" {
@@ -1875,10 +1940,13 @@ private struct HTTPRequest {
       throw HTTPFailure(405, "Method not allowed.", allow: allowed.joined(separator: ", "))
     }
   }
+}
 
-  private static let faviconSVG = #"""
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Arisoo"><defs><linearGradient id="as-tile" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FCFDFE"/><stop offset="100%" stop-color="#EBF0F6"/></linearGradient><linearGradient id="as-c1" x1="10" y1="10" x2="48" y2="36" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2F6FD4"/><stop offset="55%" stop-color="#1D56B8"/><stop offset="100%" stop-color="#0047A0"/></linearGradient><linearGradient id="as-c2" x1="12" y1="30" x2="54" y2="54" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2463C7"/><stop offset="55%" stop-color="#1650B0"/><stop offset="100%" stop-color="#003E8F"/></linearGradient><linearGradient id="as-cr" x1="34" y1="10" x2="54" y2="18" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#E04352"/><stop offset="100%" stop-color="#CD2E3A"/></linearGradient><clipPath id="as-clip"><rect x="10" y="10" width="44" height="44" rx="12.5"/></clipPath></defs><rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="url(#as-tile)" stroke="#1C1F26" stroke-opacity="0.10" stroke-width="1"/><g clip-path="url(#as-clip)"><path d="M9 9 L30.0 9 L30.0 16.4 C30.0 19.8 32.8 22.6 36.2 22.6 L55 22.6 L55 31.8 C46.2 31.2 41.8 24.2 32.4 24.2 C22.2 24.2 17.8 35.2 9 36.4 Z" fill="url(#as-c1)"/><path d="M9 45.0 C19.4 43.8 23.6 32.4 33.2 32.4 C42.2 32.4 46.8 38.6 55 39.2 L55 55 L9 55 Z" fill="url(#as-c2)"/><path d="M34.4 10 L54 10 L54 18.2 L36.6 18.2 C35.38 18.2 34.4 17.22 34.4 16.0 Z" fill="url(#as-cr)"/></g></svg>
-    """#
+private struct MemoryTranslateRequest: Decodable {
+  let nodeId: String
+  let lang: String?
+  let title: String?
+  let content: String?
 }
 
 private struct MemoryUnlockRequest: Decodable {
@@ -1997,7 +2065,7 @@ private struct TriggerJobResponse: Encodable {
     case runIDCamel = "runID"
     case jobIDCamel = "jobID"
     case startedAtCamel = "startedAt"
-    case pool, trigger, attempt
+    case pool, trigger, attempt, run
   }
 
   func encode(to encoder: any Encoder) throws {
@@ -2012,6 +2080,7 @@ private struct TriggerJobResponse: Encodable {
     try c.encode(run.pool.rawValue, forKey: .pool)
     try c.encode(run.trigger, forKey: .trigger)
     try c.encode(run.attempt, forKey: .attempt)
+    try c.encode(run, forKey: .run)
   }
 }
 
@@ -2173,9 +2242,18 @@ private struct HTTPResponse {
     )
   }
 
+  static func ico(_ data: Data) -> HTTPResponse {
+    HTTPResponse(
+      contentType: "image/x-icon",
+      body: data,
+      cacheControl: "public, max-age=86400"
+    )
+  }
+
   func write(to descriptor: Int32, headOnly: Bool = false) {
     let reason = switch status {
     case 200: "OK"
+    case 202: "Accepted"
     case 400: "Bad Request"
     case 403: "Forbidden"
     case 404: "Not Found"

@@ -192,11 +192,12 @@ struct ArisooWebBackendV043Tests {
     let backend = TelemetryMockBackend(store: store, telemetryDir: dir)
     let reply = try roundTrip("GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n", backend: backend)
     #expect(reply.status == 200)
-    #expect(reply.headers["content-type"] == "image/svg+xml")
-    let svg = String(decoding: reply.body, as: UTF8.self)
-    #expect(svg.contains("#1D56B8"))
-    #expect(svg.contains("#CD2E3A"))
-    #expect(svg.contains("#1C1F26"))
+    #expect(reply.headers["content-type"] == "image/x-icon")
+    #expect(reply.body.prefix(6) == Data([0x00, 0x00, 0x01, 0x00, 0x02, 0x00]))
+    let pngReply = try roundTrip("GET /favicon-32.png HTTP/1.1\r\nHost: localhost\r\n\r\n", backend: backend)
+    #expect(pngReply.status == 200)
+    #expect(pngReply.headers["content-type"] == "image/png")
+    #expect(pngReply.body.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]))
   }
 
   private func roundTrip(
