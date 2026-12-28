@@ -1423,9 +1423,16 @@ private struct HTTPRequest {
           return try .json(logs)
         }
         if method == "GET", segments.count >= 4, segments[1] == "api", segments[2] == "jobs" {
-          let decodedParts = segments[3...].compactMap { $0.removingPercentEncoding }
+          var decodedParts = segments[3...].compactMap { $0.removingPercentEncoding }
+          guard decodedParts.count == segments.count - 3 else {
+            throw HTTPFailure.badRequest("Invalid job identifier.")
+          }
+          if decodedParts.count >= 2, decodedParts.last == "detail" {
+            decodedParts.removeLast()
+          }
+          // Handle percent-encoded slash inside the ID segment (`riot%2Fsync/detail` -> `riot/sync`).
           let joined = decodedParts.joined(separator: "/")
-          guard decodedParts.count == segments.count - 3, !joined.isEmpty,
+          guard !joined.isEmpty,
             !joined.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
           else { throw HTTPFailure.badRequest("Invalid job identifier.") }
           return try await .json(backend.jobDetail(id: joined))

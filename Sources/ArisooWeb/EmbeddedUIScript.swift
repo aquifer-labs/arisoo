@@ -6371,16 +6371,29 @@ enum EmbeddedUIScript {
         });
         return [...byKey.values()];
       }
+      function shortProjectLabel(proj) {
+        const raw = String(proj || 'default').trim();
+        if (!raw) return 'default';
+        const parts = raw.split('/').filter(Boolean);
+        return parts.length ? parts[parts.length - 1] : raw;
+      }
       function renderWiProjectPills(item) {
         const row = el('div', null, 'wi-projects');
         const projs = Array.isArray(item?.projects) ? item.projects : [];
         if (!projs.length) {
-          row.append(el('span', item?.key?.resolved_scope || 'default', 'wi-proj-pill'));
+          const full = item?.key?.resolved_scope || 'default';
+          const pill = el('span', shortProjectLabel(full), 'wi-proj-pill');
+          pill.title = full;
+          row.append(pill);
           return row;
         }
         projs.forEach(p => {
           const cnt = Number(p.assocCount || 0) + Number(p.partOfCount || 0);
-          row.append(el('span', cnt > 0 ? `${p.project} · ${cnt}` : p.project, 'wi-proj-pill'));
+          const full = p.project || 'default';
+          const lbl = shortProjectLabel(full);
+          const pill = el('span', cnt > 0 ? `${lbl} · ${cnt}` : lbl, 'wi-proj-pill');
+          pill.title = cnt > 0 ? `${full} · ${cnt}` : full;
+          row.append(pill);
         });
         return row;
       }
@@ -6395,8 +6408,13 @@ enum EmbeddedUIScript {
           b.type = 'button';
           b.addEventListener('click', async () => {
             state.wiMode = m;
-            if (m === 'dag') await loadWorkItemDAG(state.wiSelected?.key?.canonical_task_ref);
             renderWorkItems();
+            if (m === 'dag') {
+              try {
+                await loadWorkItemDAG(state.wiSelected?.key?.canonical_task_ref);
+              } catch (_) {}
+              if (state.wiMode === 'dag') renderWorkItems();
+            }
           });
           seg.append(b);
         });
@@ -6608,22 +6626,43 @@ enum EmbeddedUIScript {
           });
           parts.push(board);
         } else {
-          const listCard = el('div', null, 'obs-card');
           if (!items.length) {
+            const listCard = el('div', null, 'obs-card');
             listCard.append(el('div', 'No canonical work items found in authorized scopes.', 'muted'));
+            parts.push(listCard);
+          } else if (isMobile()) {
+            const mc = el('div', null, 'wi-mobile-cards');
+            items.forEach(item => {
+              const card = el('button', null, 'wi-card'); card.type = 'button';
+              const top = el('div', null, 'wi-card-top');
+              const refEl = el('span', item.key.canonical_task_ref, 'wi-ref');
+              refEl.title = item.key.canonical_task_ref;
+              top.append(refEl, el('span', item.status || 'todo', 'mem-pill'));
+              card.append(top);
+              if (item.title && item.title !== item.key.canonical_task_ref) {
+                card.append(el('div', item.title, 'muted'));
+              }
+              card.append(renderWiProjectPills(item));
+              const meta = el('div', `${item.provider} · p:${item.part_of_count} a:${item.associated_count}`, 'wi-meta num');
+              card.append(meta);
+              card.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(item.key); });
+              mc.append(card);
+            });
+            parts.push(mc);
           } else {
+            const listCard = el('div', null, 'obs-card');
             const sc = el('div', null, 'table-scroll hug');
-            const tbl = el('table', null, 'dt');
+            const tbl = el('table', null, 'dt wi-table');
             const hr = tbl.createTHead().insertRow();
-            ['Task Ref', 'Provider', 'Status', 'Scope', 'Title', 'Links', 'External'].forEach(h => hr.append(el('th', h)));
+            [['Task Ref', 'wi-ref-cell'], ['Provider', ''], ['Status', ''], ['Scope', 'wi-scope-cell'], ['Title', 'wi-title-cell'], ['Links', 'wi-links-cell'], ['External', '']].forEach(([h, cls]) => hr.append(el('th', h, cls || undefined)));
             const tb = tbl.createTBody();
             items.forEach(item => {
               const tr = tb.insertRow();
               const refBtn = el('button', item.key.canonical_task_ref, 'wi-ref'); refBtn.type = 'button';
-              refBtn.style.background = 'transparent'; refBtn.style.border = '0'; refBtn.style.padding = '0';
+              refBtn.style.background = 'transparent'; refBtn.style.border = '0'; refBtn.style.padding = '0'; refBtn.style.whiteSpace = 'nowrap';
               refBtn.addEventListener('click', () => { state.wiMode = 'timeline'; loadWorkItemDetail(item.key); });
-              const refTd = document.createElement('td'); refTd.append(refBtn);
-              const scopeTd = document.createElement('td');
+              const refTd = el('td', null, 'wi-ref-cell'); refTd.append(refBtn);
+              const scopeTd = el('td', null, 'wi-scope-cell');
               scopeTd.append(renderWiProjectPills(item));
               const extTd = document.createElement('td'); extTd.append(renderValidatedLink(item.external_url, item.external_url_valid, item.source_locator || '—'));
               tr.append(
@@ -6631,15 +6670,15 @@ enum EmbeddedUIScript {
                 el('td', item.provider, 'mono'),
                 el('td', item.status),
                 scopeTd,
-                el('td', item.title),
-                el('td', `p:${item.part_of_count} a:${item.associated_count}`, 'num muted'),
+                el('td', item.title, 'wi-title-cell'),
+                el('td', `p:${item.part_of_count} a:${item.associated_count}`, 'num muted wi-links-cell'),
                 extTd
               );
             });
             sc.append(tbl);
             listCard.append(sc);
+            parts.push(listCard);
           }
-          parts.push(listCard);
         }
 
         const legacy = data.legacy_items || [];
@@ -10022,14 +10061,21 @@ enum EmbeddedUIScript {
           cmdVal.title = srv.command || '';
           const urlVal = el('span', srv.url || '-', 'ob-meta-v mono-scroll');
           urlVal.title = srv.url || '';
-          wrap.append(obMetaGrid([
+          const mcpGrid = obMetaGrid([
             ['Transport', srv.transport || '-'],
             ['Instance', srv._instanceName],
-            ['Command', cmdVal],
-            ['URL', urlVal],
             ['Everyone', srv.everyone || 'none'],
             ['Allowed Agents', String(srv.allowedAgentIDs?.length || 0)],
-          ]));
+          ]);
+          const cmdCell = el('div', null, 'ob-meta-cell full');
+          cmdCell.append(el('span', 'Command', 'ob-meta-k'), cmdVal);
+          mcpGrid.append(cmdCell);
+          if (srv.url) {
+            const urlCell = el('div', null, 'ob-meta-cell full');
+            urlCell.append(el('span', 'URL', 'ob-meta-k'), urlVal);
+            mcpGrid.append(urlCell);
+          }
+          wrap.append(mcpGrid);
           if (srv.args?.length) {
             wrap.append(el('div', 'Arguments', 'ob-section-lbl'), el('pre', srv.args.join(' '), 'ob-prompt'));
           }

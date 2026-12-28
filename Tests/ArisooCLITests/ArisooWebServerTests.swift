@@ -97,6 +97,9 @@ private struct MockSSEBackend: ArisooWebBackend {
   func triggerJobAsync(id: String, params: [String: String]) async throws -> JobRunRecord {
     JobRunRecord(runID: "run-async-1", jobID: id, pool: .fast, trigger: "web", status: .running, startedAt: Date(timeIntervalSince1970: 1_700_000_000))
   }
+  func jobDetail(id: String) async throws -> JSONValue {
+    .object(["job": .object(["id": .string(id)]), "runs": .array([])])
+  }
 }
 
 @Suite("Arisoo Web Server SSE & Connector Conflicts v0.5.3")
@@ -232,5 +235,12 @@ struct ArisooWebServerTests {
     #expect(jObj?["jobID"]?.stringValue == "riot/sync")
     #expect(jObj?["status"]?.stringValue == "running")
     #expect(jObj?["run"]?.objectValue?["status"]?.stringValue == "running")
+
+    // 9. Verify GET /api/jobs/:id/detail works for BOTH %2F-encoded and unescaped slash job IDs.
+    for path in ["/api/jobs/riot%2Fsync/detail", "/api/jobs/riot/sync/detail", "/api/jobs/riot%2Fsync"] {
+      let (dd, dr) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+      #expect((dr as? HTTPURLResponse)?.statusCode == 200)
+      #expect((try JSONValue.parse(data: dd).objectValue)?["job"]?.objectValue?["id"]?.stringValue == "riot/sync")
+    }
   }
 }

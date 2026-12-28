@@ -3784,11 +3784,19 @@ enum EmbeddedUIStyles {
     .wi-projects { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 0; }
     .wi-proj-pill {
       display: inline-flex; align-items: center; gap: 3px;
-      padding: 1px 6px; border-radius: 999px;
-      font-family: var(--font-mono); font-size: 10.5px; font-weight: 560;
+      padding: 2px 8px; border-radius: 999px;
+      font-family: var(--font-mono); font-size: 11px; font-weight: 560;
       color: var(--ink-2); background: var(--surface-sunken); border: 1px solid var(--line);
-      max-width: 100%; overflow-wrap: anywhere;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 180px;
+      line-height: 1.4;
     }
+    .wi-table td.wi-ref-cell, .wi-table th.wi-ref-cell { white-space: nowrap; }
+    .wi-table td.wi-links-cell { white-space: nowrap; }
+    .wi-table td.wi-title-cell { min-width: 160px; max-width: 300px; overflow-wrap: anywhere; }
+    .wi-table td.wi-scope-cell { min-width: 150px; }
+    .wi-mobile-cards { display: flex; flex-direction: column; gap: 8px; }
+    .wi-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+    .wi-card-top .wi-ref { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .wi-dag-empty {
       display: flex; flex-direction: column; gap: 6px; padding: 18px 14px;
       border-radius: 10px; border: 1px dashed var(--line-strong);
@@ -4287,6 +4295,7 @@ enum EmbeddedUIStyles {
       border: 1px solid var(--line);
     }
     .ob-meta-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .ob-meta-cell.full { grid-column: 1 / -1; }
     .ob-meta-k {
       font-size: 10.5px;
       font-weight: 650;
