@@ -4176,11 +4176,11 @@ enum EmbeddedUIScript {
       }
 
       // Multimodal Document/Media Resolver helpers (DOM-safe)
-      const DOC_REF_RE = /\b(doc:[A-Za-z0-9._\-\/]+|Docs\/[^\s"'<>(),;]+|[A-Za-z0-9][A-Za-z0-9._\-]*\.(?:jpg|jpeg|png|heic|webp|pdf))\b/gi;
+      const DOC_REF_RE = /\b(cas:sha256:[0-9a-f]{12,64}|icloud:[^\s"'<>(),;]+|doc:[A-Za-z0-9._\-\/:]+|Docs\/[^\s"'<>(),;]+|[A-Za-z0-9][A-Za-z0-9._\-]*\.(?:jpg|jpeg|png|heic|webp|pdf))\b/gi;
       function isDocMediaRef(str) {
         const s = String(str || '').trim();
         if (!s) return false;
-        return /^(doc:|Docs\/)/i.test(s) || /\.(?:jpg|jpeg|png|heic|webp|pdf)(?:$|\?|#)/i.test(s);
+        return /^(cas:sha256:|icloud:|doc:|Docs\/)/i.test(s) || /\.(?:jpg|jpeg|png|heic|webp|pdf)(?:$|\?|#)/i.test(s);
       }
       function makeDocChip(ref) {
         const clean = String(ref || '').trim();
@@ -7969,10 +7969,8 @@ enum EmbeddedUIScript {
 
         if (m.evidence_ref) {
           if (isDocMediaRef(m.evidence_ref)) {
-            const evBtn = el('button', 'Evidence: ' + m.evidence_ref, 'doc-chip');
-            evBtn.type = 'button';
-            evBtn.title = `Preview ${m.evidence_ref}`;
-            evBtn.addEventListener('click', ev => { ev.stopPropagation(); openDocPreviewDrawer(m.evidence_ref); });
+            const evBtn = makeDocChip(m.evidence_ref);
+            evBtn.textContent = 'Evidence: ' + m.evidence_ref;
             parts.push(evBtn);
           } else {
             const ev = el('button', 'Evidence: ' + m.evidence_ref, 'mem-ev-chip'); ev.type = 'button';
@@ -7980,6 +7978,13 @@ enum EmbeddedUIScript {
               openInWorkbench(evidenceQuery(m.evidence_ref), 'evidence.sql');
             });
             parts.push(ev);
+          }
+        }
+        if (m.media_ref && m.media_ref !== m.evidence_ref) {
+          if (isDocMediaRef(m.media_ref)) {
+            const medBtn = makeDocChip(m.media_ref);
+            medBtn.textContent = 'Media: ' + m.media_ref;
+            parts.push(medBtn);
           }
         }
 

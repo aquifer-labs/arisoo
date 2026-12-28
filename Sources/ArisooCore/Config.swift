@@ -2,7 +2,7 @@ import Foundation
 
 /// Single source of truth for the Arisoo package, CLI, Web UI, and MCP version.
 public enum ArisooVersion {
-  public static let current = "0.5.8"
+  public static let current = "0.5.9"
 }
 
 /// Declarative rolling retention policy applied before DuckLake maintenance compaction.
@@ -268,6 +268,8 @@ public struct WikiConfig: Sendable, Codable, Equatable {
   public var enabled: Bool
   public var vaultPath: String
   public var icloudDocsRoot: String?
+  public var mediaCasPath: String?
+  public var mediaSourceRoots: [String]
   public var allowedSubpaths: [String]
   public var duplicateWindowHours: Int
   public var rebuildOnIngest: Bool
@@ -276,6 +278,8 @@ public struct WikiConfig: Sendable, Codable, Equatable {
     enabled: Bool = true,
     vaultPath: String = "./wiki",
     icloudDocsRoot: String? = nil,
+    mediaCasPath: String? = nil,
+    mediaSourceRoots: [String] = [],
     allowedSubpaths: [String] = [],
     duplicateWindowHours: Int = 48,
     rebuildOnIngest: Bool = false
@@ -283,6 +287,8 @@ public struct WikiConfig: Sendable, Codable, Equatable {
     self.enabled = enabled
     self.vaultPath = vaultPath
     self.icloudDocsRoot = icloudDocsRoot
+    self.mediaCasPath = mediaCasPath
+    self.mediaSourceRoots = mediaSourceRoots
     self.allowedSubpaths = allowedSubpaths
     self.duplicateWindowHours = max(1, duplicateWindowHours)
     self.rebuildOnIngest = rebuildOnIngest
@@ -676,6 +682,8 @@ public struct ArisooConfig: Sendable, Codable, Equatable {
         enabled: wiki["enabled"]?.boolValue ?? true,
         vaultPath: wiki["vault_path"]?.stringValue ?? "./wiki",
         icloudDocsRoot: wiki["icloud_docs_root"]?.stringValue,
+        mediaCasPath: wiki["media_cas_path"]?.stringValue,
+        mediaSourceRoots: wiki["media_source_roots"]?.arrayValue?.compactMap(\.stringValue) ?? [],
         allowedSubpaths: wiki["allowed_subpaths"]?.arrayValue?.compactMap(\.stringValue) ?? [],
         duplicateWindowHours: dupWindow,
         rebuildOnIngest: wiki["rebuild_on_ingest"]?.boolValue ?? false

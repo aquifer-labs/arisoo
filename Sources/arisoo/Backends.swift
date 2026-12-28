@@ -441,8 +441,10 @@ struct LiveWebBackend: ArisooWebBackend {
     let wikiParentCAS = URL(fileURLWithPath: config.resolvedPath(config.wiki.vaultPath))
       .deletingLastPathComponent()
       .appendingPathComponent("media-cas").path
+    addRoot(label: "media-cas", path: config.wiki.mediaCasPath)
     addRoot(label: "media-cas", path: wikiParentCAS)
     addRoot(label: "media-cas", path: "/Volumes/t7_ssd/homelab-storage/dwh/media-cas")
+    addRoot(label: "documents", path: "/Volumes/t7_ssd/homelab-storage/dwh/documents")
     addRoot(label: "icloud_docs", path: config.wiki.icloudDocsRoot)
     self.docResolver = DocumentMediaResolver(roots: docRoots, catalogAlias: config.lake.alias)
     self.hostRegistry = HostServiceRegistry(config: config.hostServices)

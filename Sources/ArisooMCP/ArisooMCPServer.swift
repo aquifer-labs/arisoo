@@ -48,6 +48,7 @@ public protocol ArisooMCPBackend: Sendable {
   // v0.4.4 Governed Ingest, Wiki, Graphify, and Admin-Only Connectors
   func ingestDocument(arguments: [String: JSONValue]) async throws -> JSONValue
   func ingestDocument(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue
+  func ingestMedia(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue
   func ingestEvent(arguments: [String: JSONValue]) async throws -> JSONValue
   func ingestEvent(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue
   func ingestApprove(arguments: [String: JSONValue]) async throws -> JSONValue
@@ -141,6 +142,10 @@ public extension ArisooMCPBackend {
 
   func ingestDocument(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue {
     try await ingestDocument(arguments: arguments)
+  }
+
+  func ingestMedia(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue {
+    throw ArisooError.executionFailed("Media ingest is unavailable.")
   }
 
   func ingestEvent(arguments: [String: JSONValue]) async throws -> JSONValue {
@@ -868,6 +873,27 @@ public struct ArisooMCPServer: Sendable {
         arguments: sanitizedArgs,
         proposer: authenticatedProposer
       ).jsonString()
+    case .ingestMedia:
+      guard let profile else {
+        throw ArisooError.securityViolation(
+          "Media ingest requires an explicit authenticated MCP profile."
+        )
+      }
+      if !profile.mode.allowsAuthorTools {
+        throw ArisooError.securityViolation(
+          "Media ingest requires author or admin mode (profile '\(profile.name)' is \(profile.mode.rawValue))."
+        )
+      }
+      if let domain = try args.value("domain", as: \.stringValue) {
+        try SQLScopeGuard.validateDomain(domain, profile: profile)
+      }
+      var sanitizedArgs = args.values
+      sanitizedArgs.removeValue(forKey: "proposer")
+      let authenticatedProposer = "mcp:\(profile.name)"
+      return try await backend.ingestMedia(
+        arguments: sanitizedArgs,
+        proposer: authenticatedProposer
+      ).jsonString()
     case .ingestEvent:
       guard let profile else {
         throw ArisooError.securityViolation(
@@ -1158,6 +1184,7 @@ private enum Tool: String, CaseIterable {
   case trigger = "arisoo_trigger"
   case ingestUpsert = "arisoo_ingest_upsert"
   case ingestDocument = "arisoo_ingest_document"
+  case ingestMedia = "arisoo_ingest_media"
   case ingestEvent = "arisoo_ingest_event"
   case ingestApprove = "arisoo_ingest_approve"
   case wikiSearch = "arisoo_wiki_search"
@@ -1199,7 +1226,7 @@ private enum Tool: String, CaseIterable {
   var requiresAuthor: Bool {
     switch self {
     case .proposeModel, .applyModel, .executeWrite, .trigger, .ingestUpsert,
-      .ingestDocument, .ingestEvent:
+      .ingestDocument, .ingestMedia, .ingestEvent:
       true
     default:
       false
@@ -1312,6 +1339,14 @@ private enum Tool: String, CaseIterable {
         "phase": Self.property("string", choices: ["dry_run", "proposed", "verified"]),
       ]
       required = ["path", "domain", "phase"]
+    case .ingestMedia:
+      description = "Governed multimodal ingestion of a photo, PDF, or text/Markdown note into tenant-isolated Media-CAS with Apple Vision OCR and idempotent RAG indexing."
+      properties = [
+        "path": string, "domain": string, "title": string, "description": string,
+        "tags": Self.property("array"), "doc_date": string, "language": string,
+        "dry_run": bool,
+      ]
+      required = ["path", "domain", "title"]
     case .ingestEvent:
       description = "Validate, dry-run, or propose a structured domain event (never fabricates missing fields)."
       properties = [

@@ -7,6 +7,9 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 #endif
+#if canImport(PDFKit)
+import PDFKit
+#endif
 
 /// Result returned by `GET /api/docs/resolve?ref=<ref>`.
 public struct DocResolveResult: Sendable, Codable, Equatable {
@@ -84,9 +87,22 @@ public struct DocumentMediaResolver: Sendable {
     self.catalogAlias = catalogAlias
   }
 
-  /// Validates a caller-supplied ref, rejecting path traversal, backslashes, NUL/control chars,
-  /// and encoded traversal tokens before touching the filesystem.
-  public static func validateRef(_ rawRef: String) throws -> String {
+  public struct ParsedRef: Sendable, Equatable {
+    public let prefix: String?
+    public let body: String
+    public let raw: String
+
+    public init(prefix: String?, body: String, raw: String) {
+      self.prefix = prefix
+      self.body = body
+      self.raw = raw
+    }
+  }
+
+  /// Parses and validates a caller-supplied ref across all canonical prefixes
+  /// (`cas:sha256:`, `cas:`, `icloud:`, `doc:`), rejecting traversal, backslashes,
+  /// NUL/control characters, encoded traversal tokens, and absolute paths.
+  public static func parseRef(_ rawRef: String) throws -> ParsedRef {
     let trimmed = rawRef.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, trimmed.utf8.count <= 512 else {
       throw ArisooError.invalidData("Document ref is required and must be <= 512 bytes.")
@@ -114,8 +130,30 @@ public struct DocumentMediaResolver: Sendable {
     {
       throw ArisooError.securityViolation("Forbidden character in document ref.")
     }
+
+    func splitPrefix(_ value: String) -> (prefix: String?, body: String) {
+      let lower = value.lowercased()
+      if lower.hasPrefix("cas:sha256:") {
+        return ("cas:sha256", String(value.dropFirst("cas:sha256:".count)))
+      }
+      if lower.hasPrefix("cas:") {
+        return ("cas", String(value.dropFirst("cas:".count)))
+      }
+      if lower.hasPrefix("icloud:") {
+        return ("icloud", String(value.dropFirst("icloud:".count)))
+      }
+      if lower.hasPrefix("doc:") {
+        return ("doc", String(value.dropFirst("doc:".count)))
+      }
+      return (nil, value)
+    }
+
     for candidate in [trimmed, decoded] {
-      let stripped = candidate.hasPrefix("doc:") ? String(candidate.dropFirst(4)) : candidate
+      let parts = splitPrefix(candidate)
+      let stripped = parts.body
+      guard !stripped.isEmpty else {
+        throw ArisooError.invalidData("Document ref body cannot be empty.")
+      }
       if stripped == ".."
         || stripped.hasPrefix("../")
         || stripped.hasSuffix("/..")
@@ -125,28 +163,42 @@ public struct DocumentMediaResolver: Sendable {
       {
         throw ArisooError.securityViolation("Path traversal or absolute path forbidden in document ref.")
       }
+      if parts.prefix == "cas:sha256" && !stripped.allSatisfy({ $0.isHexDigit }) {
+        throw ArisooError.invalidData("Invalid hex digest in cas:sha256 ref.")
+      }
     }
-    return decoded.hasPrefix("doc:") ? String(decoded.dropFirst(4)) : decoded
+    let decodedParts = splitPrefix(decoded)
+    return ParsedRef(prefix: decodedParts.prefix, body: decodedParts.body, raw: decoded)
   }
 
-  /// Resolves a ref to metadata across configured roots (`media-cas`, `icloud_docs`) and optionally
-  /// `lake.raw.docs__documents`.
+  /// Validates a caller-supplied ref, rejecting path traversal, backslashes, NUL/control chars,
+  /// and encoded traversal tokens before touching the filesystem.
+  public static func validateRef(_ rawRef: String) throws -> String {
+    try parseRef(rawRef).body
+  }
+
+  /// Resolves a ref to metadata across configured roots (`media-cas`, `documents`, `icloud_docs`)
+  /// and optionally `raw.docs__evidence` / `raw.docs__documents`.
   public func resolve(
     ref rawRef: String,
     executor: (any QueryExecutor)? = nil
   ) async throws -> DocResolveResult {
-    let cleanRef = try Self.validateRef(rawRef)
-    if let match = findLocalFile(ref: cleanRef) {
+    let parsed = try Self.parseRef(rawRef)
+    if let match = findLocalFile(parsed: parsed) {
       return buildFoundResult(ref: rawRef, source: match.root.label, url: match.url)
     }
-    if let executor, let indexed = await lookupInDocsTable(ref: cleanRef, executor: executor) {
+    if let executor, let indexed = await lookupInDocsTable(rawRef: parsed.raw, cleanRef: parsed.body, executor: executor) {
       if let localPath = indexed.path, let contained = containAbsolutePath(localPath) {
         return buildFoundResult(ref: rawRef, source: contained.root.label, url: contained.url)
       }
-      if let sha = indexed.sha256, !sha.isEmpty, let match = findLocalFile(ref: sha) {
+      if let sha = indexed.sha256, !sha.isEmpty,
+        let match = findLocalFile(parsed: ParsedRef(prefix: "cas:sha256", body: sha, raw: "cas:sha256:\(sha)"))
+      {
         return buildFoundResult(ref: rawRef, source: match.root.label, url: match.url)
       }
-      if let name = indexed.name, !name.isEmpty, let match = findLocalFile(ref: name) {
+      if let name = indexed.name, !name.isEmpty,
+        let match = findLocalFile(parsed: ParsedRef(prefix: nil, body: name, raw: name))
+      {
         return buildFoundResult(ref: rawRef, source: match.root.label, url: match.url)
       }
       return DocResolveResult(
@@ -171,28 +223,34 @@ public struct DocumentMediaResolver: Sendable {
   }
 
   /// Opens a strictly contained file inside the configured roots, optionally generating a JPEG
-  /// thumbnail (max 640px) via ImageIO when `thumb` is true.
+  /// thumbnail (max 640px) via ImageIO (images) or PDFKit (PDF page 1) when `thumb` is true.
   public func open(
     ref rawRef: String,
     thumb: Bool,
     executor: (any QueryExecutor)? = nil
   ) async throws -> DocOpenPayload {
-    let cleanRef = try Self.validateRef(rawRef)
+    let parsed = try Self.parseRef(rawRef)
     let matched: (root: Root, url: URL)
-    if let local = findLocalFile(ref: cleanRef) {
+    if let local = findLocalFile(parsed: parsed) {
       matched = local
-    } else if let executor, let indexed = await lookupInDocsTable(ref: cleanRef, executor: executor) {
+    } else if let executor,
+      let indexed = await lookupInDocsTable(rawRef: parsed.raw, cleanRef: parsed.body, executor: executor)
+    {
       if let p = indexed.path, let contained = containAbsolutePath(p) {
         matched = contained
-      } else if let sha = indexed.sha256, !sha.isEmpty, let bySha = findLocalFile(ref: sha) {
+      } else if let sha = indexed.sha256, !sha.isEmpty,
+        let bySha = findLocalFile(parsed: ParsedRef(prefix: "cas:sha256", body: sha, raw: "cas:sha256:\(sha)"))
+      {
         matched = bySha
-      } else if let name = indexed.name, !name.isEmpty, let byName = findLocalFile(ref: name) {
+      } else if let name = indexed.name, !name.isEmpty,
+        let byName = findLocalFile(parsed: ParsedRef(prefix: nil, body: name, raw: name))
+      {
         matched = byName
       } else {
-        throw ArisooError.notFound("Document '\(cleanRef)' is indexed but not available inside allowed roots.")
+        throw ArisooError.notFound("Document '\(parsed.raw)' is indexed but not available inside allowed roots.")
       }
     } else {
-      throw ArisooError.notFound("Document '\(cleanRef)' not found.")
+      throw ArisooError.notFound("Document '\(parsed.raw)' not found.")
     }
 
     guard let canonical = Self.canonicalPath(matched.url.path),
@@ -212,8 +270,16 @@ public struct DocumentMediaResolver: Sendable {
 
     let fileURL = URL(fileURLWithPath: canonical)
     let fileName = fileURL.lastPathComponent
-    if thumb, Self.isImageExtension(fileURL.pathExtension) {
-      if let jpeg = Self.makeJPEGThumbnail(from: fileURL, maxPixel: Self.defaultThumbnailMaxPixel) {
+    if thumb {
+      let ext = fileURL.pathExtension.lowercased()
+      if Self.isImageExtension(ext),
+        let jpeg = Self.makeJPEGThumbnail(from: fileURL, maxPixel: Self.defaultThumbnailMaxPixel)
+      {
+        return DocOpenPayload(data: jpeg, contentType: "image/jpeg", fileName: fileName + ".jpg")
+      }
+      if ext == "pdf",
+        let jpeg = Self.makePDFThumbnail(from: fileURL, maxPixel: Self.defaultThumbnailMaxPixel)
+      {
         return DocOpenPayload(data: jpeg, contentType: "image/jpeg", fileName: fileName + ".jpg")
       }
     }
@@ -225,7 +291,15 @@ public struct DocumentMediaResolver: Sendable {
   // MARK: - Containment & Search
 
   private func containAbsolutePath(_ rawPath: String) -> (root: Root, url: URL)? {
-    guard let targetReal = Self.canonicalPath(rawPath) else { return nil }
+    let normalizedPath: String
+    if rawPath.lowercased().hasPrefix("file://"), let url = URL(string: rawPath), url.isFileURL {
+      normalizedPath = url.path
+    } else if rawPath.lowercased().hasPrefix("file://") {
+      normalizedPath = String(rawPath.dropFirst("file://".count))
+    } else {
+      normalizedPath = rawPath
+    }
+    guard let targetReal = Self.canonicalPath(normalizedPath) else { return nil }
     for root in roots {
       guard let rootReal = Self.canonicalPath(root.path) else { continue }
       if targetReal == rootReal || targetReal.hasPrefix(rootReal + "/") {
@@ -235,15 +309,33 @@ public struct DocumentMediaResolver: Sendable {
     return nil
   }
 
-  private func findLocalFile(ref cleanRef: String) -> (root: Root, url: URL)? {
+  private func orderedRoots(for parsed: ParsedRef) -> [Root] {
+    let preferredLabel: String?
+    switch parsed.prefix {
+    case "cas", "cas:sha256":
+      preferredLabel = "media-cas"
+    case "icloud":
+      preferredLabel = "icloud_docs"
+    default:
+      preferredLabel = nil
+    }
+    guard let preferredLabel else { return roots }
+    let preferred = roots.filter { $0.label == preferredLabel }
+    let others = roots.filter { $0.label != preferredLabel }
+    return preferred + others
+  }
+
+  private func findLocalFile(parsed: ParsedRef) -> (root: Root, url: URL)? {
+    let cleanRef = parsed.body
     let normalizedLower = cleanRef.lowercased()
     let targetName = (cleanRef as NSString).lastPathComponent.lowercased()
     let targetStem = ((cleanRef as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased()
-    let looksLikeSHA = cleanRef.count >= 12
-      && cleanRef.allSatisfy { $0.isHexDigit }
+    let looksLikeSHA = parsed.prefix == "cas:sha256"
+      || (cleanRef.count >= 12 && cleanRef.allSatisfy { $0.isHexDigit })
+    let candidateRoots = orderedRoots(for: parsed)
 
     // 1. Direct relative subpath check (fast path, rejects symlink escape via realpath).
-    for root in roots {
+    for root in candidateRoots {
       guard let rootReal = Self.canonicalPath(root.path) else { continue }
       let directURL = URL(fileURLWithPath: rootReal).appendingPathComponent(cleanRef)
       if let targetReal = Self.canonicalPath(directURL.path) {
@@ -270,10 +362,10 @@ public struct DocumentMediaResolver: Sendable {
       }
     }
 
-    // 2. Bounded recursive scan by exact filename / stem / sha256.
+    // 2. Bounded recursive scan by exact filename / stem / sha256 (matches <hex>.*, <tenant>/<domain>/<hex>.*).
     let fm = FileManager.default
     var scanned = 0
-    for root in roots {
+    for root in candidateRoots {
       guard let rootReal = Self.canonicalPath(root.path) else { continue }
       let rootURL = URL(fileURLWithPath: rootReal, isDirectory: true)
       var queue: [(URL, Int)] = [(rootURL, 0)]
@@ -300,7 +392,7 @@ public struct DocumentMediaResolver: Sendable {
           let nameLower = name.lowercased()
           let stemLower = (name as NSString).deletingPathExtension.lowercased()
           let matchedByName = nameLower == targetName || (!targetStem.isEmpty && stemLower == targetStem)
-          let matchedBySHA = looksLikeSHA && stemLower.hasPrefix(normalizedLower)
+          let matchedBySHA = looksLikeSHA && (stemLower == normalizedLower || stemLower.hasPrefix(normalizedLower))
           if matchedByName || matchedBySHA {
             if let targetReal = Self.canonicalPath(child.path),
               targetReal.hasPrefix(rootReal + "/")
@@ -320,13 +412,42 @@ public struct DocumentMediaResolver: Sendable {
     let sha256: String?
   }
 
-  private func lookupInDocsTable(ref: String, executor: any QueryExecutor) async -> IndexedDoc? {
-    guard let aliasIdent = try? SQLSyntax.identifier(catalogAlias) else { return nil }
+  private func lookupInDocsTable(
+    rawRef: String,
+    cleanRef: String,
+    executor: any QueryExecutor
+  ) async -> IndexedDoc? {
+    // Prefer canonical `raw.docs__evidence`, falling back to legacy `raw.docs__documents`.
+    if let hit = await lookupInTable(
+      tableName: "docs__evidence",
+      rawRef: rawRef,
+      cleanRef: cleanRef,
+      executor: executor
+    ) {
+      return hit
+    }
+    return await lookupInTable(
+      tableName: "docs__documents",
+      rawRef: rawRef,
+      cleanRef: cleanRef,
+      executor: executor
+    )
+  }
+
+  private func lookupInTable(
+    tableName: String,
+    rawRef: String,
+    cleanRef: String,
+    executor: any QueryExecutor
+  ) async -> IndexedDoc? {
+    guard let aliasIdent = try? SQLSyntax.identifier(catalogAlias),
+      let tableIdent = try? SQLSyntax.identifier(tableName)
+    else { return nil }
     let colSQL = """
       SELECT column_name FROM information_schema.columns
       WHERE lower(table_catalog) = \(SQLSyntax.literal(catalogAlias.lowercased()))
         AND lower(table_schema) = 'raw'
-        AND lower(table_name) = 'docs__documents'
+        AND lower(table_name) = \(SQLSyntax.literal(tableName.lowercased()))
       """
     guard let colTable = try? await executor.query(
       colSQL, budget: QueryBudget(maxRows: 64, maxBytes: 8_192, timeoutSeconds: 4)
@@ -334,33 +455,49 @@ public struct DocumentMediaResolver: Sendable {
       return nil
     }
     let cols = Set(colTable.rows.compactMap { $0.first?.textRepresentation.lowercased() })
-    let nameCol = ["file_name", "filename", "name", "title"].first { cols.contains($0) }
-    let pathCol = ["source_path", "file_path", "path", "rel_path"].first { cols.contains($0) }
-    let shaCol = ["sha256", "content_sha256", "hash"].first { cols.contains($0) }
-    let needle = ref.lowercased()
-    let lit = SQLSyntax.literal(needle)
-    let stem = ((ref as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased()
+    let idCol = ["doc_id", "document_id"].first { cols.contains($0) }
+    let nameCol = ["filename", "file_name", "name", "doc_title", "title"].first { cols.contains($0) }
+    let pathCol = ["source_uri", "source_path", "file_path", "path", "rel_path"].first { cols.contains($0) }
+    let shaCol = ["sha256", "digest", "content_sha256", "hash"].first { cols.contains($0) }
+
+    var needles: [String] = []
+    for candidate in [rawRef.lowercased(), cleanRef.lowercased()] {
+      if !candidate.isEmpty && !needles.contains(candidate) {
+        needles.append(candidate)
+      }
+    }
+    let lastComponent = (cleanRef as NSString).lastPathComponent.lowercased()
+    let stem = ((cleanRef as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased()
+    let looksLikeSHA = cleanRef.count >= 12 && cleanRef.allSatisfy { $0.isHexDigit }
+
     var preds: [String] = []
-    if let nameCol {
-      let c = try? SQLSyntax.identifier(nameCol)
-      if let c {
-        preds.append("lower(CAST(\(c) AS VARCHAR)) = \(lit)")
-        if !stem.isEmpty && stem != needle {
-          preds.append("lower(CAST(\(c) AS VARCHAR)) = \(SQLSyntax.literal(stem))")
-        }
+    if let idCol, let c = try? SQLSyntax.identifier(idCol) {
+      for needle in needles {
+        preds.append("lower(CAST(\(c) AS VARCHAR)) = \(SQLSyntax.literal(needle))")
       }
     }
-    if let pathCol {
-      let c = try? SQLSyntax.identifier(pathCol)
-      if let c {
-        preds.append("lower(CAST(\(c) AS VARCHAR)) = \(lit)")
-        preds.append("ends_with(lower(CAST(\(c) AS VARCHAR)), \(SQLSyntax.literal("/" + (ref as NSString).lastPathComponent.lowercased())))")
+    if let nameCol, let c = try? SQLSyntax.identifier(nameCol) {
+      for needle in needles {
+        preds.append("lower(CAST(\(c) AS VARCHAR)) = \(SQLSyntax.literal(needle))")
+      }
+      if !stem.isEmpty && !needles.contains(stem) {
+        preds.append("lower(CAST(\(c) AS VARCHAR)) = \(SQLSyntax.literal(stem))")
       }
     }
-    if let shaCol {
-      let c = try? SQLSyntax.identifier(shaCol)
-      if let c {
-        preds.append("lower(CAST(\(c) AS VARCHAR)) = \(lit)")
+    if let pathCol, let c = try? SQLSyntax.identifier(pathCol) {
+      for needle in needles {
+        preds.append("lower(CAST(\(c) AS VARCHAR)) = \(SQLSyntax.literal(needle))")
+      }
+      if !lastComponent.isEmpty {
+        preds.append("ends_with(lower(CAST(\(c) AS VARCHAR)), \(SQLSyntax.literal("/" + lastComponent)))")
+      }
+    }
+    if let shaCol, let c = try? SQLSyntax.identifier(shaCol) {
+      for needle in needles {
+        preds.append("lower(CAST(\(c) AS VARCHAR)) = \(SQLSyntax.literal(needle))")
+      }
+      if looksLikeSHA {
+        preds.append("starts_with(lower(CAST(\(c) AS VARCHAR)), \(SQLSyntax.literal(cleanRef.lowercased())))")
       }
     }
     guard !preds.isEmpty else { return nil }
@@ -371,7 +508,7 @@ public struct DocumentMediaResolver: Sendable {
     let selectParts = [castExpr(nameCol), castExpr(pathCol), castExpr(shaCol)]
     let sql = """
       SELECT \(selectParts.joined(separator: ", "))
-      FROM \(aliasIdent).raw.docs__documents
+      FROM \(aliasIdent).raw.\(tableIdent)
       WHERE \(preds.joined(separator: " OR "))
       LIMIT 1
       """
@@ -398,7 +535,8 @@ public struct DocumentMediaResolver: Sendable {
       sha = nil
     }
     let encodedRef = ref.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ref
-    let isImg = Self.isImageExtension(url.pathExtension)
+    let ext = url.pathExtension.lowercased()
+    let hasThumb = Self.isImageExtension(ext) || ext == "pdf"
     return DocResolveResult(
       found: true,
       ref: ref,
@@ -408,7 +546,7 @@ public struct DocumentMediaResolver: Sendable {
       sizeBytes: sizeBytes,
       sha256: sha,
       openUrl: "/api/docs/open?ref=\(encodedRef)",
-      thumbUrl: isImg ? "/api/docs/open?ref=\(encodedRef)&thumb=1" : nil
+      thumbUrl: hasThumb ? "/api/docs/open?ref=\(encodedRef)&thumb=1" : nil
     )
   }
 
@@ -452,6 +590,43 @@ public struct DocumentMediaResolver: Sendable {
     guard let cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
       return nil
     }
+    let out = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(
+      out, UTType.jpeg.identifier as CFString, 1, nil
+    ) else { return nil }
+    CGImageDestinationAddImage(dest, cgImg, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else { return nil }
+    return out as Data
+    #else
+    return nil
+    #endif
+  }
+
+  public static func makePDFThumbnail(from fileURL: URL, maxPixel: Int) -> Data? {
+    #if canImport(PDFKit) && canImport(ImageIO) && canImport(UniformTypeIdentifiers)
+    guard let pdf = PDFDocument(url: fileURL),
+      !pdf.isLocked,
+      let page = pdf.page(at: 0),
+      let pageRef = page.pageRef
+    else { return nil }
+    let bounds = page.bounds(for: .mediaBox)
+    guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else {
+      return nil
+    }
+    let maxSide = max(bounds.width, bounds.height)
+    let scale = CGFloat(max(64, maxPixel)) / maxSide
+    let width = max(1, Int((bounds.width * scale).rounded(.up)))
+    let height = max(1, Int((bounds.height * scale).rounded(.up)))
+    guard let context = CGContext(
+      data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+    ) else { return nil }
+    let raster = CGRect(x: 0, y: 0, width: width, height: height)
+    context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    context.fill(raster)
+    context.concatenate(pageRef.getDrawingTransform(.mediaBox, rect: raster, rotate: 0, preserveAspectRatio: true))
+    context.drawPDFPage(pageRef)
+    guard let cgImg = context.makeImage() else { return nil }
     let out = NSMutableData()
     guard let dest = CGImageDestinationCreateWithData(
       out, UTType.jpeg.identifier as CFString, 1, nil

@@ -86,6 +86,7 @@ public struct MCPAccessProfile: Sendable, Codable, Equatable {
   public static let ingestAuthorTools: [String] = [
     "arisoo_ingest_document",
     "arisoo_ingest_event",
+    "arisoo_ingest_media",
   ]
 
   public static let adminOnlyTools: [String] = [

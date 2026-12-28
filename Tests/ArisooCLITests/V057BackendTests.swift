@@ -92,10 +92,10 @@ private func httpPost(_ url: URL, body: Data) async throws -> (Int, Data) {
 
 @Suite("Arisoo v0.5.7 Pluggable Memory & MLX Tests", .serialized)
 struct V057BackendTests {
-  @Test("Version is 0.5.8, PWA cache is v13, and arisoo-mlx :8080 leads translation chain")
+  @Test("Version is 0.5.9, PWA cache is v14, and arisoo-mlx :8080 leads translation chain")
   func versionAndTranslationPriority() {
-    #expect(ArisooVersion.current == "0.5.8")
-    #expect(PWAAssets.serviceWorkerJS.contains("arisoo-shell-v13"))
+    #expect(ArisooVersion.current == "0.5.9")
+    #expect(PWAAssets.serviceWorkerJS.contains("arisoo-shell-v14"))
     #expect(MemoryTranslationCache.defaultEndpoints.first?.name == "mlx")
     #expect(MemoryTranslationCache.defaultEndpoints.first?.baseURL.port == 8080)
     #expect(MemoryTranslationConfig.defaultEndpoints.first == "http://127.0.0.1:8080")

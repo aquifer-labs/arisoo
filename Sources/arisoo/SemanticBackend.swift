@@ -35,26 +35,87 @@ extension LiveMCPBackend {
     }
     switch operation {
     case .rag:
-      let index: ArisooEngine?
+      var index: ArisooEngine?
       if let template = config.evidenceProjectionPath {
         let path = template.replacingOccurrences(of: "{tenant}", with: tenant.label)
           .replacingOccurrences(of: "{domain}", with: domain)
-        let quoted = ArisooEngine.sqlSingleQuoted(config.resolvedPath(path))
-        index = try ArisooEngine(config: EngineConfig(attachStatements: [
-          "LOAD fts", "ATTACH \(quoted) AS evidence_projection (READ_ONLY)",
-          "USE evidence_projection",
-        ], sandboxExternalAccess: true))
-      } else {
-        index = nil
+        let resolvedPath = config.resolvedPath(path)
+        if FileManager.default.fileExists(atPath: resolvedPath) {
+          let quoted = ArisooEngine.sqlSingleQuoted(resolvedPath)
+          index = try? ArisooEngine(config: EngineConfig(attachStatements: [
+            "LOAD fts", "ATTACH \(quoted) AS evidence_projection (READ_ONLY)",
+            "USE evidence_projection",
+          ], sandboxExternalAccess: true))
+        }
       }
-      let search = EvidenceSearch(
-        engine: engine, catalog: catalogAlias, pointers: index.map(DuckDBEvidenceIndex.init(engine:)))
+      let queryStr = arguments["query"]?.stringValue ?? ""
+      let level = arguments["level"]?.intValue ?? 0
+      let limit = arguments["limit"]?.intValue ?? 12
+      let maxRounds = arguments["max_rounds"]?.intValue ?? 2
+      let docID = arguments["document_id"]?.stringValue
+      let pointerClient = index.map(DuckDBEvidenceIndex.init(engine:))
+
       do {
-        let result = try await search.search(
-          query: arguments["query"]?.stringValue ?? "", tenant: tenant.label, domain: domain,
-          level: arguments["level"]?.intValue ?? 0, limit: arguments["limit"]?.intValue ?? 12,
-          maxRounds: arguments["max_rounds"]?.intValue ?? 2,
-          documentID: arguments["document_id"]?.stringValue)
+        var catalogsToSearch: [String] = []
+        if catalogAlias != config.lake.alias {
+          if await EvidenceSearch.hasEvidenceTable(engine: engine, catalog: catalogAlias) {
+            catalogsToSearch.append(catalogAlias)
+          }
+          if await EvidenceSearch.hasEvidenceTable(engine: engine, catalog: config.lake.alias) {
+            catalogsToSearch.append(config.lake.alias)
+          }
+        }
+        if catalogsToSearch.isEmpty {
+          catalogsToSearch = [catalogAlias]
+        }
+
+        let result: JSONValue
+        if catalogsToSearch.count == 1 {
+          let search = EvidenceSearch(
+            engine: engine, catalog: catalogsToSearch[0], pointers: pointerClient)
+          result = try await search.search(
+            query: queryStr, tenant: tenant.label, domain: domain,
+            level: level, limit: limit, maxRounds: maxRounds,
+            documentID: docID)
+        } else {
+          var mergedHits: [JSONValue] = []
+          var seenKeys = Set<String>()
+          var maxRoundSeen: Int64 = 1
+          var anyTruncated = false
+          for cat in catalogsToSearch {
+            let search = EvidenceSearch(engine: engine, catalog: cat, pointers: pointerClient)
+            guard let partial = try? await search.search(
+              query: queryStr, tenant: tenant.label, domain: domain,
+              level: level, limit: limit, maxRounds: maxRounds,
+              documentID: docID),
+              let obj = partial.objectValue
+            else { continue }
+            if let r = obj["rounds"]?.intValue {
+              maxRoundSeen = max(maxRoundSeen, Int64(r))
+            }
+            if obj["truncated"]?.boolValue == true {
+              anyTruncated = true
+            }
+            for hit in obj["hits"]?.arrayValue ?? [] {
+              guard let hObj = hit.objectValue else { continue }
+              let key = "\(hObj["document_id"]?.stringValue ?? "")|\(hObj["digest"]?.stringValue ?? "")|\(hObj["ordinal"]?.intValue ?? -1)"
+              if seenKeys.insert(key).inserted {
+                mergedHits.append(hit)
+              }
+            }
+          }
+          let clampedLimit = min(50, max(1, limit))
+          if mergedHits.count > clampedLimit {
+            anyTruncated = true
+            mergedHits = Array(mergedHits.prefix(clampedLimit))
+          }
+          result = .object([
+            "level": .integer(Int64(level)),
+            "rounds": .integer(maxRoundSeen),
+            "truncated": .bool(anyTruncated),
+            "hits": .array(mergedHits),
+          ])
+        }
         await index?.close()
         return result
       } catch {

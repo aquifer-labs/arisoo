@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreML
 import CryptoKit
 import Foundation
+import ImageIO
 import PDFKit
 import Vision
 
@@ -101,6 +102,80 @@ public enum DocumentExtractor {
     return Document(digest: identity, kind: kind, chunks: chunks)
   }
 
+  /// Extracts SHA-256 digest, dimensions, MIME type, and Apple Vision OCR text from an image.
+  /// Photos containing no recognizable text return `ocrText: ""`.
+  public static func extractImage(_ url: URL) throws -> (
+    digest: String, kind: String, ocrText: String, mimeType: String, width: Int?, height: Int?
+  ) {
+    let ext = url.pathExtension.lowercased()
+    let mimeType: String
+    switch ext {
+    case "jpg", "jpeg": mimeType = "image/jpeg"
+    case "png": mimeType = "image/png"
+    case "heic": mimeType = "image/heic"
+    case "heif": mimeType = "image/heif"
+    case "webp": mimeType = "image/webp"
+    default:
+      throw ArisooError.invalidData("Unsupported image extension '.\(ext)'.")
+    }
+
+    let identity = try digest(of: url)
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+      throw ArisooError.invalidData("Unreadable image file.")
+    }
+    let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+    let width = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue
+    let height = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue
+
+    let cgImage: CGImage
+    let thumbOpts: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: 2400,
+      kCGImageSourceShouldCacheImmediately: true,
+    ]
+    if let rendered = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+      cgImage = rendered
+    } else if let direct = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+      cgImage = direct
+    } else {
+      throw ArisooError.invalidData("Unable to decode image for OCR.")
+    }
+
+    let ocrText = try recognizeImage(cgImage)
+    guard try digest(of: url) == identity else {
+      throw ArisooError.invalidData("Image changed during extraction.")
+    }
+    return (
+      digest: identity,
+      kind: "image",
+      ocrText: ocrText,
+      mimeType: mimeType,
+      width: width,
+      height: height
+    )
+  }
+
+  private static func recognizeImage(_ image: CGImage) throws -> String {
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    let supported = try request.supportedRecognitionLanguages()
+    request.recognitionLanguages = ["en-US", "ru-RU"].filter(supported.contains)
+    for (stage, devices) in try request.supportedComputeStageDevices {
+      if let neuralEngine = devices.first(where: { device in
+        if case .neuralEngine = device { return true }
+        return false
+      }) {
+        request.setComputeDevice(neuralEngine, for: stage)
+      }
+    }
+    try VNImageRequestHandler(cgImage: image).perform([request])
+    return (request.results ?? [])
+      .compactMap { $0.topCandidates(1).first?.string }
+      .joined(separator: "\n")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
   private static func usable(_ text: String) -> Bool {
     let scalars = text.unicodeScalars
     guard !scalars.isEmpty else { return false }
@@ -129,21 +204,7 @@ public enum DocumentExtractor {
     guard let image = context.makeImage() else {
       throw ArisooError.executionFailed("Cannot rasterize PDF page.")
     }
-    let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .accurate
-    let supported = try request.supportedRecognitionLanguages()
-    request.recognitionLanguages = ["en-US", "ru-RU"].filter(supported.contains)
-    for (stage, devices) in try request.supportedComputeStageDevices {
-      if let neuralEngine = devices.first(where: { device in
-        if case .neuralEngine = device { return true }
-        return false
-      }) {
-        request.setComputeDevice(neuralEngine, for: stage)
-      }
-    }
-    try VNImageRequestHandler(cgImage: image).perform([request])
-    return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-      .joined(separator: "\n")
+    return try recognizeImage(image)
   }
 
   private final class XMLText: NSObject, XMLParserDelegate {

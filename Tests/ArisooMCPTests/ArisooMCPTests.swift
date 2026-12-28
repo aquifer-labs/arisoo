@@ -300,7 +300,7 @@ struct ArisooMCPTests {
       "arisoo_host_services", "arisoo_host_service_inspect",
       "arisoo_host_service_logs", "arisoo_host_ports",
     ]
-    let ingestAuthor = ["arisoo_ingest_document", "arisoo_ingest_event"]
+    let ingestAuthor = ["arisoo_ingest_document", "arisoo_ingest_media", "arisoo_ingest_event"]
     #expect(names == (mode == .readOnly
       ? discovery + semantic + wikiRead + openbotRead + hostRead
       : discovery + semantic + author + ["arisoo_ingest_upsert"] + ingestAuthor + wikiRead + openbotRead + hostRead))

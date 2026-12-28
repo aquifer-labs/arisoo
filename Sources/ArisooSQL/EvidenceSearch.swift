@@ -91,7 +91,30 @@ public struct EvidenceSearch: Sendable {
     )
   }
 
+  /// Returns true when `<catalog>.raw.docs__evidence` exists and is readable.
+  public static func hasEvidenceTable(engine: ArisooEngine, catalog: String) async -> Bool {
+    guard TenantScope.isValidIdentifier(catalog) else { return false }
+    let sql = """
+      SELECT 1 FROM information_schema.columns
+      WHERE lower(table_catalog) = ?
+        AND lower(table_schema) = 'raw'
+        AND lower(table_name) = 'docs__evidence'
+      LIMIT 1
+      """
+    guard let res = try? await engine.query(
+      sql,
+      bindings: [.string(catalog.lowercased())],
+      budget: QueryBudget(maxRows: 1, maxBytes: 1_024, timeoutSeconds: 4)
+    ) else {
+      return false
+    }
+    return !res.rows.isEmpty
+  }
+
   /// Searches the scoped corpus and returns document pointers, matching snippets, or full chunks.
+  /// Automatically detects live `wave2` schema (`doc_id`, `tenant_id`, `corpus`, `sha256`,
+  /// `content_text`, `chunk_index`, `head_sha256`, `is_deleted`) vs legacy schema (`tenant`,
+  /// `domain`, `document_id`, `digest`, `kind`, `ordinal`, `text`, `revoked`).
   public func search(
     query: String, tenant: String, domain: String, level: Int, limit: Int, maxRounds: Int = 2,
     documentID: String? = nil
@@ -106,6 +129,14 @@ public struct EvidenceSearch: Sendable {
     }.prefix(8).map(String.init)
     guard !words.isEmpty || documentID != nil else {
       throw ArisooError.invalidData("Evidence search requires a query or a document ID.")
+    }
+
+    let isWave2 = await detectWave2Schema()
+    if isWave2 {
+      return try await searchWave2(
+        query: query, words: words, tenant: tenant, domain: domain,
+        level: level, limit: limit, maxRounds: maxRounds, documentID: documentID
+      )
     }
 
     let tenantScope: [CellValue] = [.string(tenant), .string(domain)]
@@ -179,6 +210,152 @@ public struct EvidenceSearch: Sendable {
         ]
         let docID = row[0].textRepresentation
         item["evidence_ref"] = .string(docID.hasPrefix("doc:") ? docID : "doc:" + docID)
+        if level > 0 {
+          item["ordinal"] = row[3].jsonValue
+          item["text"] = row[4].jsonValue
+        }
+        return .object(item)
+      }),
+    ])
+  }
+
+  private func detectWave2Schema() async -> Bool {
+    let sql = """
+      SELECT column_name FROM information_schema.columns
+      WHERE lower(table_catalog) = ?
+        AND lower(table_schema) = 'raw'
+        AND lower(table_name) = 'docs__evidence'
+      """
+    guard let res = try? await engine.query(
+      sql,
+      bindings: [.string(catalog.lowercased())],
+      budget: QueryBudget(maxRows: 64, maxBytes: 8_192, timeoutSeconds: 4)
+    ) else {
+      return false
+    }
+    let cols = Set(res.rows.compactMap { $0.first?.textRepresentation.lowercased() })
+    return cols.contains("doc_id") && cols.contains("tenant_id") && cols.contains("sha256")
+  }
+
+  private func searchWave2(
+    query: String,
+    words: [String],
+    tenant: String,
+    domain: String,
+    level: Int,
+    limit: Int,
+    maxRounds: Int,
+    documentID: String?
+  ) async throws -> JSONValue {
+    let table = ArisooEngine.sqlIdentifier(catalog) + ".raw."
+    let scopeBindings: [CellValue] = [
+      .string(tenant),
+      .string(domain),
+      .string(domain),
+      .string(domain),
+    ]
+    let fromClause: String
+    let projection: String
+    if level == 0 {
+      fromClause = """
+        FROM \(table)docs__evidence e
+        JOIN \(table)docs__heads h
+          ON h.doc_id = e.doc_id AND h.corpus = e.corpus
+        LEFT JOIN \(table)docs__chunks c
+          ON c.doc_id = e.doc_id AND c.corpus = e.corpus
+          AND c.parser_version = h.head_parser_ver
+        WHERE e.tenant_id = ?
+          AND (lower(e.corpus) = lower(?) OR lower(e.corpus) LIKE '%' || lower(?) || '%' OR lower(?) = 'all')
+          AND COALESCE(h.is_deleted, false) IS FALSE
+          AND e.sha256 = h.head_sha256
+        """
+      projection = """
+        SELECT DISTINCT e.doc_id, e.sha256, COALESCE(e.mime_type, ''), 0::BIGINT, '',
+          e.doc_title, e.corpus, e.filename, e.source_uri
+        """
+    } else {
+      let textExpr = level == 1 ? "left(c.content_text, 240)" : "c.content_text"
+      fromClause = """
+        FROM \(table)docs__chunks c
+        JOIN \(table)docs__evidence e
+          ON e.doc_id = c.doc_id AND e.corpus = c.corpus
+        JOIN \(table)docs__heads h
+          ON h.doc_id = e.doc_id AND h.corpus = e.corpus
+          AND c.parser_version = h.head_parser_ver
+        WHERE e.tenant_id = ?
+          AND (lower(e.corpus) = lower(?) OR lower(e.corpus) LIKE '%' || lower(?) || '%' OR lower(?) = 'all')
+          AND COALESCE(h.is_deleted, false) IS FALSE
+          AND e.sha256 = h.head_sha256
+        """
+      projection = """
+        SELECT e.doc_id, e.sha256, COALESCE(e.mime_type, ''), c.chunk_index::BIGINT, \(textExpr),
+          e.doc_title, e.corpus, e.filename, e.source_uri
+        """
+    }
+
+    func run(_ filter: String, _ bindings: [CellValue]) async throws -> QueryTable {
+      try await engine.query("""
+        \(projection)
+        \(fromClause) \(filter)
+        ORDER BY 1, 2, 4 LIMIT \(limit)
+        """, bindings: scopeBindings + bindings,
+        budget: QueryBudget(maxRows: limit, maxBytes: 128 * 1024, timeoutSeconds: 10))
+    }
+
+    let identity = documentID.map { _ in " AND e.doc_id = ?" } ?? ""
+    let idParameter = documentID.map { [CellValue.string($0)] } ?? []
+    let hayExpr = level == 0
+      ? "nfc_normalize(lower(COALESCE(e.doc_title, '') || ' ' || COALESCE(e.filename, '') || ' ' || COALESCE(c.content_text, '')))"
+      : "nfc_normalize(lower(COALESCE(c.content_text, '') || ' ' || COALESCE(e.doc_title, '')))"
+    let predicates = words.map { _ in "contains(\(hayExpr), ?)" }
+    let parameters = idParameter + words.map(CellValue.string)
+    let conjunction = predicates.isEmpty ? "" : " AND " + predicates.joined(separator: " AND ")
+    var result = try await run(identity + conjunction, parameters)
+    var rounds = 1
+
+    if result.rows.isEmpty, maxRounds == 2, !words.isEmpty {
+      rounds = 2
+      let suggestions = (try? await pointers?.search(
+        query: query, tenant: tenant, domain: domain, limit: limit)) ?? []
+      let candidates = suggestions.prefix(limit).filter {
+        !$0.documentID.isEmpty && $0.documentID.utf8.count <= 256 && $0.ordinal >= 0
+          && $0.digest.wholeMatch(of: /[0-9a-f]{64}/) != nil
+      }
+      var alternatives = predicates
+      var values = parameters
+      if !candidates.isEmpty, level > 0 {
+        alternatives += candidates.map { _ in "(e.doc_id, e.sha256, c.chunk_index::BIGINT) = (?, ?, ?)" }
+        values += candidates.flatMap { [.string($0.documentID), .string($0.digest), .int64($0.ordinal)] }
+      }
+      let disjunction = identity + " AND (" + alternatives.joined(separator: " OR ") + ")"
+      result = try await run(disjunction, values)
+    }
+
+    return .object([
+      "level": .integer(Int64(level)),
+      "rounds": .integer(Int64(rounds)),
+      "truncated": .bool(result.truncated),
+      "hits": .array(result.rows.map { row in
+        let docID = row[0].textRepresentation
+        let sha256 = row[1].textRepresentation
+        let mimeOrKind = row[2].textRepresentation
+        let kind: String = mimeOrKind.isEmpty ? "document" : mimeOrKind
+        let sourceURI = row[8] == .null ? "" : row[8].textRepresentation
+        let isMediaCas = sourceURI.lowercased().contains("media-cas")
+        let casRef: JSONValue = isMediaCas && !sha256.isEmpty ? .string("cas:sha256:\(sha256)") : .null
+        let evidenceRef: String = isMediaCas && !sha256.isEmpty
+          ? "cas:sha256:\(sha256)"
+          : (docID.hasPrefix("doc:") ? docID : "doc:\(docID)")
+        var item: [String: JSONValue] = [
+          "document_id": row[0].jsonValue,
+          "doc_title": row[5].jsonValue,
+          "digest": row[1].jsonValue,
+          "kind": .string(kind),
+          "corpus": row[6].jsonValue,
+          "filename": row[7].jsonValue,
+          "cas_ref": casRef,
+          "evidence_ref": .string(evidenceRef),
+        ]
         if level > 0 {
           item["ordinal"] = row[3].jsonValue
           item["text"] = row[4].jsonValue

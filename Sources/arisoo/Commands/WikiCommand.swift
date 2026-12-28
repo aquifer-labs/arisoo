@@ -448,6 +448,85 @@ extension LiveMCPBackend {
     return .object(payload)
   }
 
+  func ingestMedia(arguments: [String: JSONValue], proposer: String?) async throws -> JSONValue {
+    let authenticatedProposer = try resolvedProposer(proposer)
+    guard let path = arguments["path"]?.stringValue, !path.isEmpty,
+      let domain = arguments["domain"]?.stringValue, TenantScope.isValidIdentifier(domain),
+      let title = arguments["title"]?.stringValue, !title.isEmpty
+    else {
+      throw ArisooError.invalidData("Expected non-empty path, domain, and title.")
+    }
+    try validateTenantDomain(domain)
+    guard let engine = executor as? ArisooEngine else {
+      throw ArisooError.executionFailed("A DuckDB engine is required for media ingest.")
+    }
+
+    let wikiParentCAS = URL(fileURLWithPath: config.resolvedPath(config.wiki.vaultPath))
+      .deletingLastPathComponent()
+      .appendingPathComponent("media-cas").path
+    let mediaCasPath: String
+    if let configured = config.wiki.mediaCasPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !configured.isEmpty
+    {
+      mediaCasPath = config.resolvedPath(configured)
+    } else if FileManager.default.fileExists(atPath: "/Volumes/t7_ssd/homelab-storage/dwh/media-cas") {
+      mediaCasPath = "/Volumes/t7_ssd/homelab-storage/dwh/media-cas"
+    } else {
+      mediaCasPath = wikiParentCAS
+    }
+
+    var allowedRoots: [String] = config.wiki.mediaSourceRoots.map { config.resolvedPath($0) }
+    if let icloud = config.wiki.icloudDocsRoot?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !icloud.isEmpty
+    {
+      allowedRoots.append(config.resolvedPath(icloud))
+    }
+    allowedRoots.append(mediaCasPath)
+    if allowedRoots.isEmpty {
+      throw ArisooError.invalidConfig("[wiki] media_source_roots or media_cas_path must be configured.")
+    }
+
+    let tags: [String]
+    if let arr = arguments["tags"]?.arrayValue {
+      tags = arr.compactMap(\.stringValue)
+    } else {
+      tags = []
+    }
+
+    // Target writable catalog: `lake_happyfox` (or tenant catalog when shared `lake` DSN is
+    // read-only `metabase_ro`); for `principalwater`, write directly to `lake.raw.docs__*`.
+    let sharedDSNIsRO = config.lake.catalogDSN.lowercased().contains("metabase_ro")
+      || (config.lake.passwordSecret?.lowercased().contains("metabase_ro") ?? false)
+    let targetCatalog: String
+    if case .tenant(let tid) = tenant {
+      if tid.lowercased() == "happyfox" || (sharedDSNIsRO && catalogAlias != config.lake.alias) {
+        targetCatalog = catalogAlias
+      } else {
+        targetCatalog = config.lake.alias
+      }
+    } else {
+      targetCatalog = config.lake.alias
+    }
+
+    let service = MediaIngestService(allowedSourceRoots: allowedRoots, mediaCasPath: mediaCasPath)
+    return try await service.ingest(
+      MediaIngestService.Request(
+        path: path,
+        tenant: tenant.label,
+        domain: domain,
+        title: title,
+        description: arguments["description"]?.stringValue,
+        tags: tags,
+        docDate: arguments["doc_date"]?.stringValue,
+        language: arguments["language"]?.stringValue ?? "en",
+        dryRun: arguments["dry_run"]?.boolValue ?? false,
+        proposer: authenticatedProposer
+      ),
+      catalog: targetCatalog,
+      engine: engine
+    )
+  }
+
   func ingestEvent(arguments: [String: JSONValue]) async throws -> JSONValue {
     try await ingestEvent(arguments: arguments, proposer: nil)
   }
