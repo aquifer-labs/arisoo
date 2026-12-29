@@ -277,7 +277,7 @@ public struct ArisooMCPServer: Sendable {
     sharedCatalogAlias: String = "lake",
     sharedAllowedSchemas: [String] = [],
     compatLegacyTools: Bool = false,
-    allowSharedWrite: Bool = false,
+    allowSharedWrite: Bool? = nil,
     profile: MCPAccessProfile? = nil,
     skills: [MCPSkill] = ArisooMCPServer.defaultSkills,
     taskStore: MCPTaskStore = MCPTaskStore()
@@ -287,11 +287,16 @@ public struct ArisooMCPServer: Sendable {
     if let profile {
       self.mode = profile.mode.allowsAuthorTools ? .author : .readOnly
       self.compatLegacyTools = compatLegacyTools || profile.compatDucklakeRO
-      self.allowSharedWrite = allowSharedWrite || profile.allowSharedWrite
     } else {
       self.mode = mode
       self.compatLegacyTools = compatLegacyTools
-      self.allowSharedWrite = allowSharedWrite
+    }
+    if let explicit = allowSharedWrite {
+      self.allowSharedWrite = explicit
+    } else if let profile {
+      self.allowSharedWrite = profile.allowSharedWrite
+    } else {
+      self.allowSharedWrite = false
     }
     self.deniedCatalogPrefixes = deniedCatalogPrefixes
     self.tenantCatalogAlias = tenantCatalogAlias

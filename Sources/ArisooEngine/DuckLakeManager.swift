@@ -119,23 +119,40 @@ public struct DuckLakeManager: Sendable {
     secretProvider: (any SecretProvider)?
   ) throws -> [String] {
     try tenantAttachStatements(
-      shared: shared, tenant: tenant, secretProvider: secretProvider, readOnly: false
+      shared: shared, tenant: tenant, secretProvider: secretProvider, readOnly: false,
+      sharedReadOnly: true
     )
   }
 
-  /// Sets the access mode of the tenant catalog. The shared catalog is always read-only.
+  /// Sets the access mode of the tenant catalog while keeping the shared catalog read-only.
   public static func tenantAttachStatements(
     shared: LakeConfig,
     tenant: TenantConfig,
     secretProvider: (any SecretProvider)?,
     readOnly: Bool
   ) throws -> [String] {
+    try tenantAttachStatements(
+      shared: shared, tenant: tenant, secretProvider: secretProvider, readOnly: readOnly,
+      sharedReadOnly: true
+    )
+  }
+
+  /// Sets the access modes of both the tenant catalog and the shared catalog.
+  public static func tenantAttachStatements(
+    shared: LakeConfig,
+    tenant: TenantConfig,
+    secretProvider: (any SecretProvider)?,
+    readOnly: Bool,
+    sharedReadOnly: Bool = true
+  ) throws -> [String] {
     var lake = shared
     lake.alias = tenant.catalogAlias
     lake.catalogDSN = tenant.catalogDSN
     lake.dataPath = tenant.dataPath
     lake.passwordSecret = tenant.passwordSecret
-    return try attachStatements(for: shared, secretProvider: secretProvider, readOnly: true)
+    return try attachStatements(
+      for: shared, secretProvider: secretProvider, readOnly: sharedReadOnly
+    )
       + attachStatements(
         for: lake, secretProvider: secretProvider, readOnly: readOnly, pgUser: tenant.pgUser,
         setTimeZone: false

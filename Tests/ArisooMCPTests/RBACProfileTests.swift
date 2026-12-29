@@ -846,4 +846,57 @@ struct RBACProfileTests {
     )
     #expect(refs == [SQLRelationReference(catalog: "lake", schema: "raw", table: "pet__schedules")])
   }
+
+  @Test func explicitAllowSharedWriteFalseOverridesProfileTrue() async throws {
+    let profile = MCPAccessProfile(
+      name: "happyfox_author",
+      mode: .author,
+      tenant: "happyfox",
+      allowSharedWrite: true,
+      allowedTools: ["author"]
+    )
+    let backend = RBACStubBackend(tenant: .tenant("happyfox"), catalogOutput: sampleCatalog)
+    let forcedROServer = ArisooMCPServer(
+      backend: backend,
+      deniedCatalogPrefixes: ["lake_principalwater"],
+      tenantCatalogAlias: "lake_happyfox",
+      sharedCatalogAlias: "lake",
+      allowSharedWrite: false,
+      profile: profile
+    )
+    let blocked = try await sendRPC(
+      forcedROServer,
+      method: "tools/call",
+      params: [
+        "name": .string("arisoo_execute_write"),
+        "arguments": .object([
+          "sql": .string("INSERT INTO lake.marts.notes VALUES (1)"),
+          "dry_run": .bool(true),
+          "reason": .string("should be blocked when shared DSN is metabase_ro"),
+        ]),
+      ]
+    )
+    #expect(blocked.objectValue?["result"]?.objectValue?["isError"]?.boolValue == true)
+
+    let defaultFromProfileServer = ArisooMCPServer(
+      backend: backend,
+      deniedCatalogPrefixes: ["lake_principalwater"],
+      tenantCatalogAlias: "lake_happyfox",
+      sharedCatalogAlias: "lake",
+      profile: profile
+    )
+    let allowed = try await sendRPC(
+      defaultFromProfileServer,
+      method: "tools/call",
+      params: [
+        "name": .string("arisoo_execute_write"),
+        "arguments": .object([
+          "sql": .string("INSERT INTO lake.marts.notes VALUES (1)"),
+          "dry_run": .bool(true),
+          "reason": .string("omitted allowSharedWrite falls back to profile.allowSharedWrite"),
+        ]),
+      ]
+    )
+    #expect(allowed.objectValue?["result"]?.objectValue?["isError"]?.boolValue != true)
+  }
 }

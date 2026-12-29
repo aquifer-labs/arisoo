@@ -314,6 +314,8 @@ public struct DocumentMediaResolver: Sendable {
     switch parsed.prefix {
     case "cas", "cas:sha256":
       preferredLabel = "media-cas"
+    case "doc":
+      preferredLabel = Self.extractDocSHAPrefix(from: parsed.body) != nil ? "media-cas" : nil
     case "icloud":
       preferredLabel = "icloud_docs"
     default:
@@ -325,11 +327,22 @@ public struct DocumentMediaResolver: Sendable {
     return preferred + others
   }
 
+  private static func extractDocSHAPrefix(from body: String) -> (domainHint: String?, shaPrefix: String)? {
+    let parts = body.split(separator: ":", omittingEmptySubsequences: false)
+    guard let last = parts.last, last.count >= 12, last.allSatisfy({ $0.isHexDigit }) else {
+      return nil
+    }
+    guard parts.count >= 2 else { return nil }
+    let domainHint = String(parts[parts.count - 2]).lowercased()
+    return (domainHint.isEmpty ? nil : domainHint, String(last).lowercased())
+  }
+
   private func findLocalFile(parsed: ParsedRef) -> (root: Root, url: URL)? {
     let cleanRef = parsed.body
     let normalizedLower = cleanRef.lowercased()
     let targetName = (cleanRef as NSString).lastPathComponent.lowercased()
     let targetStem = ((cleanRef as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased()
+    let docSHA = parsed.prefix == "doc" ? Self.extractDocSHAPrefix(from: cleanRef) : nil
     let looksLikeSHA = parsed.prefix == "cas:sha256"
       || (cleanRef.count >= 12 && cleanRef.allSatisfy { $0.isHexDigit })
     let candidateRoots = orderedRoots(for: parsed)
@@ -365,6 +378,7 @@ public struct DocumentMediaResolver: Sendable {
     // 2. Bounded recursive scan by exact filename / stem / sha256 (matches <hex>.*, <tenant>/<domain>/<hex>.*).
     let fm = FileManager.default
     var scanned = 0
+    var fallbackMatch: (root: Root, url: URL)?
     for root in candidateRoots {
       guard let rootReal = Self.canonicalPath(root.path) else { continue }
       let rootURL = URL(fileURLWithPath: rootReal, isDirectory: true)
@@ -393,17 +407,34 @@ public struct DocumentMediaResolver: Sendable {
           let stemLower = (name as NSString).deletingPathExtension.lowercased()
           let matchedByName = nameLower == targetName || (!targetStem.isEmpty && stemLower == targetStem)
           let matchedBySHA = looksLikeSHA && (stemLower == normalizedLower || stemLower.hasPrefix(normalizedLower))
-          if matchedByName || matchedBySHA {
+          let matchedByDocSHA = docSHA.map { stemLower.hasPrefix($0.shaPrefix) } ?? false
+          if matchedByName || matchedBySHA || matchedByDocSHA {
             if let targetReal = Self.canonicalPath(child.path),
               targetReal.hasPrefix(rootReal + "/")
             {
-              return (root, URL(fileURLWithPath: targetReal))
+              let match = (root, URL(fileURLWithPath: targetReal))
+              if let docSHA, matchedByDocSHA, !matchedByName && !matchedBySHA {
+                let parentLower = child.deletingLastPathComponent().lastPathComponent.lowercased()
+                if let domainHint = docSHA.domainHint {
+                  if parentLower == domainHint {
+                    return match
+                  }
+                  if fallbackMatch == nil {
+                    fallbackMatch = match
+                  }
+                  continue
+                }
+              }
+              return match
             }
           }
         }
       }
+      if root.label == "media-cas", let fallbackMatch {
+        return fallbackMatch
+      }
     }
-    return nil
+    return fallbackMatch
   }
 
   private struct IndexedDoc {

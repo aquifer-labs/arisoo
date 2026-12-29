@@ -78,11 +78,31 @@ enum MCPCommand {
     return (nil, tenant, mode, allowSharedWrite, compat)
   }
 
+  /// Returns true when the shared catalog DSN or password secret is bound to the read-only role.
+  static func sharedCatalogIsReadOnly(lake: LakeConfig) -> Bool {
+    lake.catalogDSN.lowercased().contains("metabase_ro")
+      || (lake.passwordSecret?.lowercased().contains("metabase_ro") ?? false)
+  }
+
+  /// Determines whether the shared catalog may be attached and written to for this MCP session.
+  static func effectiveSharedWrite(
+    readOnly: Bool,
+    allowSharedWrite: Bool,
+    lake: LakeConfig
+  ) -> Bool {
+    !readOnly && allowSharedWrite && !sharedCatalogIsReadOnly(lake: lake)
+  }
+
   static func run(args: [String]) async throws {
     let config = try ArisooCLI.loadConfig(from: args)
     let resolved = try resolveProfile(config: config, args: args)
     let tenant = resolved.tenant
     let isReadOnly = resolved.profile.map { !$0.mode.allowsWrites } ?? (resolved.mode == .readOnly)
+    let effectiveAllowSharedWrite = Self.effectiveSharedWrite(
+      readOnly: isReadOnly,
+      allowSharedWrite: resolved.allowSharedWrite,
+      lake: config.lake
+    )
 
     let catalogAlias: String
     var deniedPrefixes: [String] = []
@@ -103,6 +123,7 @@ enum MCPCommand {
       config: config,
       tenant: tenant,
       readOnly: isReadOnly,
+      sharedReadOnly: !effectiveAllowSharedWrite,
       secrets: secrets
     )
     defer {
@@ -116,7 +137,7 @@ enum MCPCommand {
       scheduler: nil,
       catalogAlias: catalogAlias,
       stateDir: config.lake.stateDirectory,
-      allowSharedWrite: resolved.allowSharedWrite
+      allowSharedWrite: effectiveAllowSharedWrite
     )
     let sharedAllowedSchemas: [String]
     if case .tenant(let tid) = tenant {
@@ -133,7 +154,7 @@ enum MCPCommand {
       sharedCatalogAlias: config.lake.alias,
       sharedAllowedSchemas: sharedAllowedSchemas,
       compatLegacyTools: resolved.compatLegacy,
-      allowSharedWrite: resolved.allowSharedWrite,
+      allowSharedWrite: effectiveAllowSharedWrite,
       profile: resolved.profile
     )
 
@@ -163,6 +184,7 @@ enum MCPCommand {
     config: ArisooConfig,
     tenant: TenantScope,
     readOnly: Bool,
+    sharedReadOnly: Bool,
     secrets: any SecretProvider
   ) throws -> ArisooEngine {
     var lake = config.lake
@@ -200,7 +222,8 @@ enum MCPCommand {
         shared: lake,
         tenant: resolvedTenant,
         secretProvider: secrets,
-        readOnly: readOnly
+        readOnly: readOnly,
+        sharedReadOnly: sharedReadOnly
       )
       allowedPaths.append(tenantDataPath)
     } else {

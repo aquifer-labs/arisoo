@@ -16,9 +16,11 @@ extension LiveMCPBackend {
     arguments: [String: JSONValue],
     proposer: String?
   ) async throws -> JSONValue {
-    guard let domain = arguments["domain"]?.stringValue, TenantScope.isValidIdentifier(domain),
+    guard let rawDomain = arguments["domain"]?.stringValue,
+      TenantScope.isValidIdentifier(rawDomain.lowercased()),
       tenant != .tenantTemplate
     else { throw ArisooError.tenantViolation("An authorized domain is required.") }
+    let domain = rawDomain.lowercased()
     if case .tenant(let id) = tenant {
       guard let scope = config.tenants[id],
         scope.domains.isEmpty || scope.domains.contains(where: { $0.lowercased() == domain })

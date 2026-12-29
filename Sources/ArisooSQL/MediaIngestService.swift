@@ -213,24 +213,24 @@ public struct MediaIngestService: Sendable {
     let destURL = destDir.appendingPathComponent(destFileName)
     let destPath = destURL.path
 
-    let lockKey = "\(catalog)|\(tenant)|\(domain)|\(sha256)"
-    let (deduplicated, ragIndexed): (Bool, Bool) = try await Self.lock.withLock(key: lockKey) {
-      if request.dryRun {
-        let fileExists = FileManager.default.fileExists(atPath: destPath)
-        return (fileExists, false)
+    let (deduplicated, ragIndexed): (Bool, Bool)
+    if request.dryRun {
+      let fileExists = FileManager.default.fileExists(atPath: destPath)
+      (deduplicated, ragIndexed) = (fileExists, false)
+    } else {
+      // 1. Atomic additive copy into tenant-isolated CAS path (per-file lock).
+      let fileDedup = try await Self.lock.withLock(key: "cas:\(tenant)|\(domain)|\(sha256)") {
+        try Self.atomicCopyAdditive(
+          from: sourceURL,
+          expectedSHA256: sha256,
+          expectedDev: validated.dev,
+          expectedIno: validated.ino,
+          toDirectory: destDir,
+          destURL: destURL
+        )
       }
 
-      // 1. Atomic additive copy into tenant-isolated CAS path.
-      let fileDedup = try Self.atomicCopyAdditive(
-        from: sourceURL,
-        expectedSHA256: sha256,
-        expectedDev: validated.dev,
-        expectedIno: validated.ino,
-        toDirectory: destDir,
-        destURL: destURL
-      )
-
-      // 2. Idempotent upsert into target catalog's wave2 docs__* tables.
+      // 2. Idempotent upsert into target catalog's docs__* tables (per-catalog DB lock).
       var metaObj: [String: JSONValue] = [
         "source_filename": .string(sourceURL.lastPathComponent),
         "parser_version": .string(Self.parserVersion),
@@ -247,26 +247,43 @@ public struct MediaIngestService: Sendable {
       }
       let metadataJSON = (try? JSONValue.object(metaObj).jsonString()) ?? "{}"
 
-      let dbDedup = try await Self.upsertWave2(
-        catalog: catalog,
-        engine: engine,
-        docID: docID,
-        tenant: tenant,
-        corpus: domain,
-        sourceURI: destPath,
-        filename: destFileName,
-        mimeType: mimeType,
-        sha256: sha256,
-        byteSize: validated.byteSize,
-        language: cleanLanguage,
-        docTitle: cleanTitle,
-        docDate: cleanDocDate,
-        pageCount: pageCount,
-        metadataJSON: metadataJSON,
-        chunks: chunks
-      )
+      let dbDedup = try await Self.lock.withLock(key: "db:\(catalog)") {
+        let schemaKind = try await Self.detectDocsSchema(catalog: catalog, engine: engine)
+        switch schemaKind {
+        case .wave2:
+          return try await Self.upsertWave2(
+            catalog: catalog,
+            engine: engine,
+            docID: docID,
+            tenant: tenant,
+            corpus: domain,
+            sourceURI: destPath,
+            filename: destFileName,
+            mimeType: mimeType,
+            sha256: sha256,
+            byteSize: validated.byteSize,
+            language: cleanLanguage,
+            docTitle: cleanTitle,
+            docDate: cleanDocDate,
+            pageCount: pageCount,
+            metadataJSON: metadataJSON,
+            chunks: chunks
+          )
+        case .legacy:
+          return try await Self.upsertLegacy(
+            catalog: catalog,
+            engine: engine,
+            docID: docID,
+            tenant: tenant,
+            domain: domain,
+            mimeType: mimeType,
+            sha256: sha256,
+            chunks: chunks
+          )
+        }
+      }
 
-      return (fileDedup && dbDedup, true)
+      (deduplicated, ragIndexed) = (fileDedup && dbDedup, true)
     }
 
     let encodedRef = casRef.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? casRef
@@ -276,8 +293,14 @@ public struct MediaIngestService: Sendable {
       ? .string("/api/docs/open?ref=\(encodedRef)&thumb=1")
       : .null
 
-    let recommendedContent = chunk0Lines.joined(separator: "\n")
+    let rawRecommendedContent = chunk0Lines.joined(separator: "\n")
       + (ocrPreview.isEmpty ? "" : "\n\nOCR preview: \(ocrPreview)")
+    let recommendedContent: String
+    if rawRecommendedContent.count > 1400 {
+      recommendedContent = String(rawRecommendedContent.prefix(1399)) + "…"
+    } else {
+      recommendedContent = rawRecommendedContent
+    }
 
     return .object([
       "dry_run": .bool(request.dryRun),
@@ -299,6 +322,7 @@ public struct MediaIngestService: Sendable {
       "resolve_url": .string(resolveURL),
       "thumb_url": thumbURL,
       "recommended_artesian_record": .object([
+        "scope": .string("shared"),
         "collection": .string("personal"),
         "project": .string("personal/\(tenant)/personal/\(domain)"),
         "record_kind": .string("record"),
@@ -563,7 +587,122 @@ public struct MediaIngestService: Sendable {
     }
   }
 
-  // MARK: - Wave2 DuckDB/DuckLake Upsert
+  // MARK: - Schema Detection & DuckDB/DuckLake Upsert
+
+  private enum DocsSchemaKind: Sendable {
+    case wave2
+    case legacy
+  }
+
+  private static func detectDocsSchema(
+    catalog: String,
+    engine: ArisooEngine
+  ) async throws -> DocsSchemaKind {
+    let sql = """
+      SELECT column_name FROM information_schema.columns
+      WHERE lower(table_catalog) = ?
+        AND lower(table_schema) = 'raw'
+        AND lower(table_name) = 'docs__evidence'
+      """
+    let res = try await engine.query(
+      sql,
+      bindings: [.string(catalog.lowercased())],
+      budget: QueryBudget(maxRows: 64, maxBytes: 8_192, timeoutSeconds: 4)
+    )
+    if res.rows.isEmpty {
+      return .wave2
+    }
+    let cols = Set(res.rows.compactMap { $0.first?.textRepresentation.lowercased() })
+    if cols.contains("doc_id") && cols.contains("tenant_id") && cols.contains("sha256") {
+      return .wave2
+    }
+    if cols.contains("document_id") && cols.contains("digest") && cols.contains("revoked")
+      && !cols.contains("doc_id")
+    {
+      return .legacy
+    }
+    throw ArisooError.invalidData(
+      "Unsupported raw.docs__evidence schema in catalog '\(catalog)'."
+    )
+  }
+
+  private static func upsertLegacy(
+    catalog: String,
+    engine: ArisooEngine,
+    docID: String,
+    tenant: String,
+    domain: String,
+    mimeType: String,
+    sha256: String,
+    chunks: [String]
+  ) async throws -> Bool {
+    let raw = ArisooEngine.sqlIdentifier(catalog) + ".raw"
+    let q = ArisooEngine.sqlSingleQuoted
+
+    // Check idempotency against legacy active head without modifying existing legacy tables.
+    let existing = try await engine.query("""
+      SELECT 1 FROM \(raw).docs__heads
+      WHERE tenant = ? AND domain = ? AND document_id = ? AND digest = ? AND revoked IS FALSE
+      LIMIT 1
+      """, bindings: [.string(tenant), .string(domain), .string(docID), .string(sha256)])
+    if existing.returnedRows > 0 {
+      return true
+    }
+
+    let chunkRows: [[CellValue]] = chunks.enumerated().map { idx, text in
+      [.int64(Int64(idx)), .string(text)]
+    }
+    let stageName = "media_legacy_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))"
+
+    try await engine.stageAndExecute(
+      rows: chunkRows,
+      stage: stageName,
+      prepare: """
+        CREATE TEMP TABLE \(stageName) (
+          ordinal BIGINT,
+          text VARCHAR
+        );
+        """,
+      write: """
+        INSERT INTO \(raw).docs__evidence (
+          tenant, domain, document_id, digest, kind, extracted_at, revoked
+        )
+        SELECT
+          \(q(tenant)), \(q(domain)), \(q(docID)), \(q(sha256)),
+          \(q(mimeType)), current_timestamp, false
+        WHERE NOT EXISTS (
+          SELECT 1 FROM \(raw).docs__evidence
+          WHERE tenant = \(q(tenant)) AND domain = \(q(domain))
+            AND document_id = \(q(docID)) AND digest = \(q(sha256)) AND revoked IS FALSE
+        );
+
+        INSERT INTO \(raw).docs__chunks (
+          tenant, domain, document_id, digest, ordinal, text
+        )
+        SELECT
+          \(q(tenant)), \(q(domain)), \(q(docID)), \(q(sha256)),
+          s.ordinal, s.text
+        FROM \(stageName) s
+        WHERE NOT EXISTS (
+          SELECT 1 FROM \(raw).docs__chunks c
+          WHERE c.tenant = \(q(tenant)) AND c.domain = \(q(domain))
+            AND c.document_id = \(q(docID)) AND c.digest = \(q(sha256)) AND c.ordinal = s.ordinal
+        );
+
+        INSERT INTO \(raw).docs__heads (
+          tenant, domain, document_id, digest, revoked
+        )
+        SELECT
+          \(q(tenant)), \(q(domain)), \(q(docID)), \(q(sha256)), false
+        WHERE NOT EXISTS (
+          SELECT 1 FROM \(raw).docs__heads h
+          WHERE h.tenant = \(q(tenant)) AND h.domain = \(q(domain))
+            AND h.document_id = \(q(docID)) AND h.digest = \(q(sha256)) AND h.revoked IS FALSE
+        );
+        """
+    )
+    return false
+  }
 
   private static func upsertWave2(
     catalog: String,

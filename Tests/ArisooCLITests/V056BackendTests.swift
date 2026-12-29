@@ -52,9 +52,9 @@ private func makeMockSession() -> URLSession {
 
 @Suite("Arisoo v0.5.6 Backend Tests", .serialized)
 struct V056BackendTests {
-  @Test("Version is 0.5.9 and PWA service worker cache is arisoo-shell-v14")
+  @Test("Version is 0.5.10 and PWA service worker cache is arisoo-shell-v14")
   func versionAndPWACache() {
-    #expect(ArisooVersion.current == "0.5.9")
+    #expect(ArisooVersion.current == "0.5.10")
     #expect(PWAAssets.serviceWorkerJS.contains("arisoo-shell-v14"))
   }
 

@@ -9,7 +9,7 @@ import PDFKit
 import Testing
 import UniformTypeIdentifiers
 
-@Suite("Arisoo v0.5.9 Multimodal RAG & Media-CAS Tests")
+@Suite("Arisoo v0.5.10 Multimodal RAG & Media-CAS Tests")
 struct V059MediaRAGTests {
 
   private func makeTempDir(_ prefix: String) throws -> URL {
@@ -412,5 +412,288 @@ struct V059MediaRAGTests {
     #expect(!FileManager.default.fileExists(atPath: missingPath))
     let hasTable = await EvidenceSearch.hasEvidenceTable(engine: engine, catalog: "lake")
     #expect(hasTable == false)
+  }
+
+  @Test("DuckLakeManager.tenantAttachStatements honors sharedReadOnly default, true, and false")
+  func testTenantAttachSharedReadOnly() throws {
+    let shared = LakeConfig(engine: .duckdb, alias: "lake", catalogDSN: "/tmp/shared.duckdb", dataPath: "/tmp/shared")
+    let tenant = TenantConfig(id: "principalwater", catalogDSN: "/tmp/pw.duckdb", dataPath: "/tmp/pw")
+
+    // Default (4-arg) -> shared READ_ONLY
+    let def = try DuckLakeManager.tenantAttachStatements(
+      shared: shared, tenant: tenant, secretProvider: nil, readOnly: false
+    ).filter { $0.hasPrefix("ATTACH") }
+    #expect(def.count == 2)
+    #expect(def[0].contains("READ_ONLY"))
+    #expect(!def[1].contains("READ_ONLY"))
+
+    // Explicit sharedReadOnly: true -> shared READ_ONLY
+    let explicitTrue = try DuckLakeManager.tenantAttachStatements(
+      shared: shared, tenant: tenant, secretProvider: nil, readOnly: false, sharedReadOnly: true
+    ).filter { $0.hasPrefix("ATTACH") }
+    #expect(explicitTrue[0].contains("READ_ONLY"))
+    #expect(!explicitTrue[1].contains("READ_ONLY"))
+
+    // Explicit sharedReadOnly: false -> shared writable
+    let explicitFalse = try DuckLakeManager.tenantAttachStatements(
+      shared: shared, tenant: tenant, secretProvider: nil, readOnly: false, sharedReadOnly: false
+    ).filter { $0.hasPrefix("ATTACH") }
+    #expect(!explicitFalse[0].contains("READ_ONLY"))
+    #expect(!explicitFalse[1].contains("READ_ONLY"))
+  }
+
+  @Test("MediaIngestService file-backed dual-catalog fresh, recovery, and idempotent ingest")
+  func testFileBackedDualCatalogMediaIngestAndRecovery() async throws {
+    let tmp = try makeTempDir("arisoo-v0510-dual")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let sharedDB = tmp.appendingPathComponent("shared.duckdb").path
+    let tenantDB = tmp.appendingPathComponent("pw.duckdb").path
+    let inbox = tmp.appendingPathComponent("inbox", isDirectory: true)
+    let casRoot = tmp.appendingPathComponent("media-cas", isDirectory: true)
+    try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+
+    let shared = LakeConfig(engine: .duckdb, alias: "lake", catalogDSN: sharedDB, dataPath: tmp.path)
+    let tenant = TenantConfig(
+      id: "principalwater", catalogAlias: "lake_principalwater",
+      catalogDSN: tenantDB, dataPath: tmp.path
+    )
+
+    // Build real attach statements using DuckLakeManager.tenantAttachStatements(sharedReadOnly: false)
+    let attach = try DuckLakeManager.tenantAttachStatements(
+      shared: shared, tenant: tenant, secretProvider: nil, readOnly: false, sharedReadOnly: false
+    )
+    #expect(attach.filter { $0.hasPrefix("ATTACH") }.allSatisfy { !$0.contains("READ_ONLY") })
+
+    let engine = try ArisooEngine(config: EngineConfig(
+      threads: 2, memoryLimit: "512MB", poolSize: 2, attachStatements: attach
+    ))
+    defer { Task { await engine.close() } }
+
+    let photo = inbox.appendingPathComponent("boiler.png")
+    try writeTestPNG(to: photo, text: "BOILER 2026")
+    let sha = try DocumentExtractor.digest(of: photo)
+    let recoveryPhoto = inbox.appendingPathComponent("recovery.png")
+    try writeTestPNG(to: recoveryPhoto, text: "RECOVERY 2026")
+    let recSHA = try DocumentExtractor.digest(of: recoveryPhoto)
+
+    let service = MediaIngestService(allowedSourceRoots: [inbox.path, casRoot.path], mediaCasPath: casRoot.path)
+
+    // (a) Fresh ingest -> CAS file + lake.raw.docs__* rows + EvidenceSearch hit
+    let fresh = try await service.ingest(
+      .init(path: photo.path, tenant: "principalwater", domain: "home", title: "Boiler Gauge"),
+      catalog: "lake", engine: engine
+    ).objectValue
+    #expect(fresh?["deduplicated"]?.boolValue == false)
+    #expect(fresh?["rag_indexed"]?.boolValue == true)
+    let casPath = try #require(fresh?["media_path"]?.stringValue)
+    #expect(FileManager.default.fileExists(atPath: casPath))
+    let search = EvidenceSearch(engine: engine, catalog: "lake")
+    let hits = try await search.search(query: "boiler gauge", tenant: "principalwater", domain: "home", level: 2, limit: 5)
+    #expect((hits.objectValue?["hits"]?.arrayValue ?? []).count >= 1)
+
+    // (b) Tadashi recovery case: pre-place CAS file on disk while DB has NO row yet
+    let recDir = casRoot.appendingPathComponent("principalwater/home", isDirectory: true)
+    try FileManager.default.createDirectory(at: recDir, withIntermediateDirectories: true)
+    let recCAS = recDir.appendingPathComponent("\(recSHA).png")
+    try FileManager.default.copyItem(at: recoveryPhoto, to: recCAS)
+    let recovered = try await service.ingest(
+      .init(path: recoveryPhoto.path, tenant: "principalwater", domain: "home", title: "Recovery Photo"),
+      catalog: "lake", engine: engine
+    ).objectValue
+    #expect(recovered?["deduplicated"]?.boolValue == false)
+    #expect(recovered?["rag_indexed"]?.boolValue == true)
+    let recCountBefore = try await engine.query(
+      "SELECT COUNT(*)::BIGINT FROM lake.raw.docs__heads WHERE doc_id = ?",
+      bindings: [CellValue.string("doc:home:\(recSHA.prefix(16))")]
+    )
+    #expect(recCountBefore.rows.first?.first == CellValue.int64(1))
+
+    // (c) Second run -> idempotent (deduplicated: true, row count stays 1)
+    let again = try await service.ingest(
+      .init(path: recoveryPhoto.path, tenant: "principalwater", domain: "home", title: "Recovery Photo"),
+      catalog: "lake", engine: engine
+    ).objectValue
+    #expect(again?["deduplicated"]?.boolValue == true)
+    let recCountAfter = try await engine.query(
+      "SELECT COUNT(*)::BIGINT FROM lake.raw.docs__heads WHERE doc_id = ?",
+      bindings: [CellValue.string("doc:home:\(recSHA.prefix(16))")]
+    )
+    #expect(recCountAfter.rows.first?.first == CellValue.int64(1))
+
+    // Suppress unused variable warning for sha.
+    #expect(sha.count == 64)
+  }
+
+  @Test("MediaIngestService supports legacy wave1 docs__* schema idempotently")
+  func testLegacyWave1SchemaUpsertAndSearch() async throws {
+    let tmp = try makeTempDir("arisoo-v0510-legacy")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let inbox = tmp.appendingPathComponent("inbox", isDirectory: true)
+    let casRoot = tmp.appendingPathComponent("media-cas", isDirectory: true)
+    try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+
+    let note = inbox.appendingPathComponent("invoice.md")
+    try "HappyFox vintage stove warranty receipt 2026".write(to: note, atomically: true, encoding: .utf8)
+
+    let engine = try ArisooEngine(config: EngineConfig(attachStatements: [
+      "ATTACH ':memory:' AS lake_happyfox",
+    ]))
+    defer { Task { await engine.close() } }
+
+    // Pre-seed legacy wave1 schema matching lake_happyfox.
+    try await engine.execute("""
+      CREATE SCHEMA lake_happyfox.raw;
+      CREATE TABLE lake_happyfox.raw.docs__evidence (
+        tenant VARCHAR, domain VARCHAR, document_id VARCHAR, digest VARCHAR, kind VARCHAR,
+        extracted_at TIMESTAMPTZ, revoked BOOLEAN NOT NULL DEFAULT false
+      );
+      CREATE TABLE lake_happyfox.raw.docs__chunks (
+        tenant VARCHAR, domain VARCHAR, document_id VARCHAR, digest VARCHAR,
+        ordinal BIGINT, text VARCHAR
+      );
+      CREATE TABLE lake_happyfox.raw.docs__heads (
+        tenant VARCHAR, domain VARCHAR, document_id VARCHAR, digest VARCHAR,
+        revoked BOOLEAN NOT NULL DEFAULT false
+      );
+      """)
+
+    let service = MediaIngestService(allowedSourceRoots: [inbox.path, casRoot.path], mediaCasPath: casRoot.path)
+    let first = try await service.ingest(
+      .init(path: note.path, tenant: "happyfox", domain: "home", title: "Stove Receipt"),
+      catalog: "lake_happyfox", engine: engine
+    ).objectValue
+    #expect(first?["deduplicated"]?.boolValue == false)
+    #expect(first?["rag_indexed"]?.boolValue == true)
+
+    let second = try await service.ingest(
+      .init(path: note.path, tenant: "happyfox", domain: "home", title: "Stove Receipt"),
+      catalog: "lake_happyfox", engine: engine
+    ).objectValue
+    #expect(second?["deduplicated"]?.boolValue == true)
+
+    let headsCount = try await engine.query("SELECT COUNT(*)::BIGINT FROM lake_happyfox.raw.docs__heads")
+    #expect(headsCount.rows.first?.first == CellValue.int64(1))
+
+    let search = EvidenceSearch(engine: engine, catalog: "lake_happyfox")
+    let hits = try await search.search(query: "stove warranty", tenant: "happyfox", domain: "home", level: 2, limit: 5)
+    #expect((hits.objectValue?["hits"]?.arrayValue ?? []).count >= 1)
+  }
+
+  @Test("MediaIngestService handles 4 concurrent ingests into the same catalog")
+  func testConcurrentFourFileIngest() async throws {
+    let tmp = try makeTempDir("arisoo-v0510-conc")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let inbox = tmp.appendingPathComponent("inbox", isDirectory: true)
+    let casRoot = tmp.appendingPathComponent("media-cas", isDirectory: true)
+    try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+
+    var files: [(URL, String)] = []
+    for i in 1...4 {
+      let url = inbox.appendingPathComponent("photo_\(i).md")
+      try "Concurrent batch document item number \(i) unique token batch_\(i)".write(
+        to: url, atomically: true, encoding: .utf8
+      )
+      files.append((url, "Batch Item \(i)"))
+    }
+
+    let dbPath = tmp.appendingPathComponent("conc.duckdb").path
+    let engine = try ArisooEngine(config: EngineConfig(
+      threads: 2, memoryLimit: "512MB", poolSize: 2,
+      attachStatements: ["ATTACH '\(dbPath)' AS \"lake\""]
+    ))
+    defer { Task { await engine.close() } }
+
+    let service = MediaIngestService(allowedSourceRoots: [inbox.path, casRoot.path], mediaCasPath: casRoot.path)
+    try await withThrowingTaskGroup(of: Bool.self) { group in
+      for (url, title) in files {
+        group.addTask {
+          let res = try await service.ingest(
+            .init(path: url.path, tenant: "principalwater", domain: "home", title: title),
+            catalog: "lake", engine: engine
+          ).objectValue
+          return res?["rag_indexed"]?.boolValue == true
+        }
+      }
+      var succeeded = 0
+      for try await ok in group where ok { succeeded += 1 }
+      #expect(succeeded == 4)
+    }
+
+    let count = try await engine.query("SELECT COUNT(*)::BIGINT FROM lake.raw.docs__heads")
+    #expect(count.rows.first?.first == CellValue.int64(4))
+  }
+
+  @Test("DocumentMediaResolver resolves doc:home:<sha16> from media-cas preferring domainHint")
+  func testDocSHAPrefixResolutionFromMediaCAS() async throws {
+    let tmp = try makeTempDir("arisoo-v0510-docsha")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let casRoot = tmp.appendingPathComponent("media-cas", isDirectory: true)
+    let wrongDir = casRoot.appendingPathComponent("happyfox/archive", isDirectory: true)
+    let rightDir = casRoot.appendingPathComponent("happyfox/home", isDirectory: true)
+    let docsRoot = tmp.appendingPathComponent("documents", isDirectory: true)
+    try FileManager.default.createDirectory(at: wrongDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: rightDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: docsRoot, withIntermediateDirectories: true)
+
+    let sha = "bc2c9f22ed3dc2fccae8f0919cf601afc98f6281cbd7096646c3fbf7edeb05a3"
+    let sha16 = String(sha.prefix(16))
+    let wrongFile = wrongDir.appendingPathComponent("\(sha).jpg")
+    let rightFile = rightDir.appendingPathComponent("\(sha).jpg")
+    try writeTestPNG(to: wrongFile, text: "WRONG")
+    try writeTestPNG(to: rightFile, text: "RIGHT")
+
+    // Intentionally put documents BEFORE media-cas to verify media-cas is preferred for doc:<domain>:<hex>.
+    let resolver = DocumentMediaResolver(roots: [
+      .init(label: "documents", path: docsRoot.path),
+      .init(label: "media-cas", path: casRoot.path),
+    ], catalogAlias: "lake")
+
+    let res = try await resolver.resolve(ref: "doc:home:\(sha16)", executor: nil)
+    #expect(res.found == true)
+    #expect(res.source == "media-cas")
+    #expect(res.name == "\(sha).jpg")
+    let opened = try await resolver.open(ref: "doc:home:\(sha16)", thumb: false, executor: nil)
+    let rightData = try Data(contentsOf: rightFile)
+    #expect(opened.data == rightData)
+  }
+
+  @Test("recommended_artesian_record caps content at 1400 chars and includes scope=shared")
+  func testRecommendedArtesianRecordCapAndScope() async throws {
+    let tmp = try makeTempDir("arisoo-v0510-rec")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let inbox = tmp.appendingPathComponent("inbox", isDirectory: true)
+    let casRoot = tmp.appendingPathComponent("media-cas", isDirectory: true)
+    try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+
+    let note = inbox.appendingPathComponent("long.md")
+    let longText = String(repeating: "Detailed manual specification line for home appliance. ", count: 60)
+    try longText.write(to: note, atomically: true, encoding: .utf8)
+
+    let engine = try ArisooEngine(config: EngineConfig(attachStatements: [
+      "ATTACH ':memory:' AS lake",
+    ]))
+    defer { Task { await engine.close() } }
+
+    let service = MediaIngestService(allowedSourceRoots: [inbox.path, casRoot.path], mediaCasPath: casRoot.path)
+    let res = try await service.ingest(
+      .init(
+        path: note.path,
+        tenant: "principalwater",
+        domain: "home",
+        title: "Long Manual",
+        description: String(repeating: "desc ", count: 500)
+      ),
+      catalog: "lake", engine: engine
+    ).objectValue
+    let rec = try #require(res?["recommended_artesian_record"]?.objectValue)
+    #expect(rec["scope"]?.stringValue == "shared")
+    let content = try #require(rec["content"]?.stringValue)
+    #expect(content.count <= 1400)
+    #expect(content.hasSuffix("…"))
   }
 }

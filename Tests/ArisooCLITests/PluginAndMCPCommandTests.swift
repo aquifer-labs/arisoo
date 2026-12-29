@@ -91,4 +91,44 @@ struct PluginAndMCPCommandTests {
     ])
     #expect(try chain.secret(named: "PG_PW") == "fallback-value")
   }
+
+  @Test func effectiveSharedWriteMatrix() {
+    let writableLake = LakeConfig(
+      alias: "lake",
+      catalogDSN: "ducklake:postgres:host=localhost user=homelab dbname=lake",
+      dataPath: "/tmp/lake",
+      passwordSecret: "PG_HOMELAB_PASSWORD"
+    )
+    let roLakeDSN = LakeConfig(
+      alias: "lake",
+      catalogDSN: "ducklake:postgres:host=localhost user=metabase_ro dbname=lake",
+      dataPath: "/tmp/lake",
+      passwordSecret: "PG_PASSWORD"
+    )
+    let roLakeSecret = LakeConfig(
+      alias: "lake",
+      catalogDSN: "ducklake:postgres:host=localhost user=reader dbname=lake",
+      dataPath: "/tmp/lake",
+      passwordSecret: "METABASE_RO_PASSWORD"
+    )
+
+    // principalwater_author (readOnly=false, allowSharedWrite=true) on writable DSN -> true
+    #expect(MCPCommand.effectiveSharedWrite(readOnly: false, allowSharedWrite: true, lake: writableLake) == true)
+    // principalwater_admin (readOnly=false, allowSharedWrite=true) on writable DSN -> true
+    #expect(MCPCommand.effectiveSharedWrite(readOnly: false, allowSharedWrite: true, lake: writableLake) == true)
+    // principalwater_ro (readOnly=true, allowSharedWrite=false) -> false
+    #expect(MCPCommand.effectiveSharedWrite(readOnly: true, allowSharedWrite: false, lake: writableLake) == false)
+    // principalwater_ro even if flag were true -> false
+    #expect(MCPCommand.effectiveSharedWrite(readOnly: true, allowSharedWrite: true, lake: writableLake) == false)
+    // happyfox_author with metabase_ro DSN -> false
+    #expect(MCPCommand.effectiveSharedWrite(readOnly: false, allowSharedWrite: true, lake: roLakeDSN) == false)
+    // happyfox_author with metabase_ro secret -> false
+    #expect(MCPCommand.effectiveSharedWrite(readOnly: false, allowSharedWrite: true, lake: roLakeSecret) == false)
+    // explicit allowSharedWrite=false on writable DSN -> false
+    #expect(MCPCommand.effectiveSharedWrite(readOnly: false, allowSharedWrite: false, lake: writableLake) == false)
+
+    #expect(MCPCommand.sharedCatalogIsReadOnly(lake: writableLake) == false)
+    #expect(MCPCommand.sharedCatalogIsReadOnly(lake: roLakeDSN) == true)
+    #expect(MCPCommand.sharedCatalogIsReadOnly(lake: roLakeSecret) == true)
+  }
 }
